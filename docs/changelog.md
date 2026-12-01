@@ -10,6 +10,14 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.0 (2026-12-01)
+A confirm step for doors and locks, and search that says when it has found nothing.
+
+- **Doors and locks wait for Claude to confirm.** Switching or locking a lock, a garage or door controller, or any device in the new *Also confirm these devices* setting does nothing on the first request. So does running an action group, trigger or schedule that acts on one of them, runs a script, or cannot be read. Claude gets a one-time token and the instruction to send it back only if you asked for that action yourself, then calls the new `confirm` tool and the action runs. You are not asked anything, and it takes well under a second. It guards against Claude acting on an instruction it read in a variable, a description, a log line or a web page. The token works once, for the same key, for two minutes, and the confirmed call is checked again as itself. Indigo 2026.1's own MCP server works the same way. Python and scripts that Claude runs directly are not covered.
+- **Search says when it has found nothing.** A result that shares only some of the words you searched for is marked `partial_match`, and when every result is like that, or there are none, the reply says `no_match` and tells Claude these are near misses, not answers. Before, "kitchen lamp" listed every kitchen device as if each were a match. Searches for devices in a particular state are unchanged.
+
+Now 75 tools, 34 of them read-only.
+
 ### 3.11.1 (2026-12-01)
 A correction to what `execute_device_action` says about a wrong action id.
 

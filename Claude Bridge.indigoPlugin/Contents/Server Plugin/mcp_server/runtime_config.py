@@ -21,6 +21,10 @@ _DEFAULTS = {
     # call passes confirm=true. Default False, and it must stay False: a
     # missing key has to read as "not allowed", never as "not yet decided".
     "allow_destructive_delete": False,
+    # The confirm step (security/confirm_gate.py). On unless the owner turns it
+    # off; the device list adds to the locks and doors found by type.
+    "confirm_step_enabled": True,
+    "confirm_devices": "",
 }
 
 _config = {}

@@ -143,6 +143,24 @@ No Anthropic API key is needed: Claude Code uses your own Claude account.</Label
         <Description>Leave this off unless you are actively tidying up, and turn it off again afterwards</Description>
     </Field>
 
+    <Field id="separator_confirm" type="separator"/>
+
+    <Field id="confirm_label" type="label" fontSize="regular" alignWithControl="false" alignText="left">
+        <Label>CONFIRM STEP</Label>
+    </Field>
+    <Field id="confirm_help" type="label" fontSize="small" alignWithControl="false">
+        <Label>Guards against Claude acting on an instruction it read rather than one you gave. A lock, a garage or door controller, any device listed below, and any action group, trigger or schedule that acts on one or runs a script, does nothing on the first call. Claude gets a one-time token and sends it back only if you asked for that action yourself. You are not asked anything, and the extra step takes well under a second. Code that Claude runs directly (Python, scripts) is not covered.</Label>
+    </Field>
+    <Field type="checkbox" id="confirm_step_enabled" defaultValue="true">
+        <Label>Ask Claude to confirm locks, doors and the devices listed below:</Label>
+    </Field>
+    <Field type="textfield" id="confirm_devices" defaultValue="">
+        <Label>Also confirm these devices:</Label>
+    </Field>
+    <Field id="confirm_devices_help" type="label" fontSize="small" alignWithControl="true">
+        <Label>Device ids, separated by commas. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac.</Label>
+    </Field>
+
     <Field id="separator_dotfiles" type="separator"/>
 
     <Field id="dotfiles_label" type="label" fontSize="regular" alignWithControl="false" alignText="left">

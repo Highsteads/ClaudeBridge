@@ -49,6 +49,13 @@ Only a key with **admin** can create, list or delete webhooks. The [Security](se
 |---|---|
 | **Allow Claude to delete devices, variables and automations** | Off when you install the plugin. While it is off, Claude cannot delete a device, variable, trigger, schedule, action group or folder, whatever key it has, and the refusal goes in the Event Log. Turning it on is not enough by itself — each delete must also be confirmed in the request. Leave it off unless you are tidying up, and turn it off again afterwards. Deleting a script is not covered, because that only moves the script to a `_backups/_archived` folder, where you can get it back. |
 
+### Confirm step
+
+| Setting | What it does |
+|---|---|
+| **Ask Claude to confirm locks, doors and the devices listed below** | On when you install the plugin. A lock, a garage or door controller, any device in the list below, and any action group, trigger or schedule that acts on one or runs a script does nothing on the first request. Claude gets a one-time token and sends it back only if you asked for that action yourself, so an instruction it merely read (in a variable, a description, a log line or a web page) cannot open a door. You are not asked anything. See [Security](security.md#the-confirm-step). |
+| **Also confirm these devices** | Device ids, separated by commas. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac. Saving refuses anything that is not the id of a device. |
+
 ### History database (PostgreSQL only)
 
 Leave these blank unless your SQL Logger uses PostgreSQL **and** `device_history` and `variable_history` cannot log in with the SQL Logger's own settings, which they try first.

@@ -5,15 +5,16 @@ nav_order: 3
 
 # What it does
 
-Claude Bridge gives Claude **74 tools**, enough to read and change almost anything on your Indigo server. This page goes through them by what they let Claude do. You never need to name a tool — you ask in your own words and Claude picks the right one. Every tool is listed by name in the [Tool reference](tools.md), and the [How it works](how-it-works.md#read-write-and-admin) page explains the read, write and admin permissions mentioned below.
+Claude Bridge gives Claude **75 tools**, enough to read and change almost anything on your Indigo server. This page goes through them by what they let Claude do. You never need to name a tool — you ask in your own words and Claude picks the right one. Every tool is listed by name in the [Tool reference](tools.md), and the [How it works](how-it-works.md#read-write-and-admin) page explains the read, write and admin permissions mentioned below.
 
 ## Devices
 
-- **Find any device** by name (whole or part, capitals optional), by id, by type — relay, dimmer, sensor, thermostat, fan, sprinkler — by the plugin it belongs to, by folder, or by its current state. Asking for "light" finds your lamps and dimmers, and "plug" finds your sockets. Long lists come a page at a time, sorted by name.
+- **Find any device** by name (whole or part, capitals optional), by id, by type — relay, dimmer, sensor, thermostat, fan, sprinkler — by the plugin it belongs to, by folder, or by its current state. Asking for "light" finds your lamps and dimmers, and "plug" finds your sockets. Long lists come a page at a time, sorted by name. When nothing is called what you asked for, Claude is told the closest results are near misses, not answers.
 - **Read a device in full** — every state and setting, as it is right now.
 - **Switch devices** on, off or over, set brightness, brighten and dim, set a colour or colour temperature, ask a device for its status, and beep or ping it. Claude can use the device's name, and if a name could mean two devices, nothing is switched and Claude is shown both instead.
 - **Switch something for a set time** — "turn the fan on for ten minutes" or "switch that off in half an hour" is one request. Indigo's own timer does the timing, so it happens even after the conversation has ended, and Claude can cancel a waiting one on a single device without disturbing anything else.
 - **Fans, sprinklers and locks** — fan speeds, a sprinkler's programme and zones, and locking and unlocking. Locks need **admin**, because they are the security of the house.
+- **A confirm step for doors and locks.** Locks, garage and door controllers, and any device you list wait for Claude to confirm that you asked for the action yourself, so an instruction it read somewhere cannot open a door. You are not asked anything. See [Security](security.md#the-confirm-step).
 - **Turn a device's communication off and on**, rename it, copy it and move it to another folder.
 - **Zero the energy total** on a plug that measures energy, to start a fresh measurement. This needs **admin**, because the old figure cannot be put back.
 - **Run a plugin's own device actions**, the ones under **Device → Actions** in Indigo that belong to a particular plugin. This needs **admin**.

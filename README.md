@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.11.1
+**Version:** 3.12.0
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -11,7 +11,7 @@
 
 ## What it does
 
-This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assistant, see and control your [Indigo](https://www.indigodomo.com) system from an ordinary conversation. You ask "which lights are on?", "turn the fan on for ten minutes" or "why didn't the bathroom light go off last night?", and Claude looks at the real state of your house, does what you asked, and reads the result back to check it worked. It gives Claude **74 tools** to do that with.
+This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assistant, see and control your [Indigo](https://www.indigodomo.com) system from an ordinary conversation. You ask "which lights are on?", "turn the fan on for ten minutes" or "why didn't the bathroom light go off last night?", and Claude looks at the real state of your house, does what you asked, and reads the result back to check it worked. It gives Claude **75 tools** to do that with.
 
 - **Answers questions about your house** from the live state of every device, variable, trigger, schedule and action group, and from the event log, including entries older than the Indigo window shows.
 - **Controls your devices** — on, off, brightness, colour, thermostats, fans, sprinklers and locks — by name, and can switch something on for a set time and off again.
@@ -53,6 +53,14 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.0 (2026-12-01)
+A confirm step for doors and locks, and search that says when it has found nothing.
+
+- **Doors and locks wait for Claude to confirm.** Switching or locking a lock, a garage or door controller, or any device in the new *Also confirm these devices* setting does nothing on the first request. So does running an action group, trigger or schedule that acts on one of them, runs a script, or cannot be read. Claude gets a one-time token and the instruction to send it back only if you asked for that action yourself, then calls the new `confirm` tool and the action runs. You are not asked anything, and it takes well under a second. It guards against Claude acting on an instruction it read in a variable, a description, a log line or a web page. The token works once, for the same key, for two minutes, and the confirmed call is checked again as itself. Indigo 2026.1's own MCP server works the same way. Python and scripts that Claude runs directly are not covered.
+- **Search says when it has found nothing.** A result that shares only some of the words you searched for is marked `partial_match`, and when every result is like that, or there are none, the reply says `no_match` and tells Claude these are near misses, not answers. Before, "kitchen lamp" listed every kitchen device as if each were a match. Searches for devices in a particular state are unchanged.
+
+Now 75 tools, 34 of them read-only.
+
 ### 3.11.1 (2026-12-01)
 A correction to what `execute_device_action` says about a wrong action id.
 
@@ -69,14 +77,6 @@ A new tool, `list_plugin_actions`, shows what `execute_device_action` can call b
 - **A hidden action with no dialog is not reported as taking nothing.** Hidden actions are called from code and often read props that their XML never declares, so the reply says to check the plugin's own documentation.
 
 Now 74 tools, 33 of them read-only.
-
-### 3.10.1 (2026-11-21)
-`explain_device_changes` now finds the trigger behind a change that left no line in the event log.
-
-- **It looks at what the triggers watch.** When nothing logged near a change links to the device, it checks the SQL Logger history of each device that a trigger able to change it fires on: a device-state trigger's device, or a device named in a plugin event's settings, such as an activity group. If that device changed in the moments before, the trigger is named as the likely cause, with the time gap as evidence and marked heuristic. Where two triggers fire on the same device, the one whose name or action fits the change ("on" for a switch-on, "off" for a switch-off) wins, and an equal match is listed beside it.
-- **Measured on a real kitchen light** whose triggers are hidden from the event log and whose switch-on script logs nothing: a 3:36am switch-on that had no evidence at all now names the presence trigger, which fired 0.2 seconds before. Over a week, 44 of the newest 50 changes are now explained, up from 26.
-
-Still 73 tools, 32 of them read-only.
 
 ## Authors & licence
 

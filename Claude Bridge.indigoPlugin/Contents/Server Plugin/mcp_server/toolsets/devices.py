@@ -229,7 +229,10 @@ def _resolve_types(device_types) -> Tuple[Optional[List[str]], Optional[Dict[str
       reads={"device", "variable", "action_group"},
       description=("Search for Indigo entities using natural language. Results are slim by "
                    "default (id, name, state, lastChanged). Use detail='full' only when you "
-                   "need complete device properties such as Z-Wave config or plugin props."),
+                   "need complete device properties such as Z-Wave config or plugin props. "
+                   "A hit that shares only some of the query's words is marked "
+                   "partial_match; when every hit is partial, or none came back, the reply "
+                   "carries no_match: true, so treat those as near misses, not answers."),
       properties={
           "query": string("Natural language search query"),
           "device_types": {"type": "array", "items": {"type": "string"},

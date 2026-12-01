@@ -65,6 +65,30 @@ says the contents are to go too. Putting the Z-Wave controller into exclusion mo
 (`zwave` with `action="enter_exclusion"`) is behind the same two conditions: it removes the next
 device whose button is pressed from the network, and getting it back means pairing it again.
 
+## The confirm step
+
+A key's scope says who may do something. It cannot say whether a particular unlock was asked for
+by you or by text Claude read: a variable's value, a device description, a log line or a web page.
+That second case is a prompt injection, and the confirm step is the guard against it.
+
+These do nothing on the first call: switching, locking or setting a lock, a garage or door
+controller (Indigo's `Lock`, `GarageController` and `DoorController` sub-types, or a device whose
+settings say it is a lock), a device marked `MCPMustConfirm`, or a device in the
+*Also confirm these devices* list; and running an action group, trigger or schedule whose steps act
+on one of those, run a script, or cannot be read. The reply carries `confirmationRequired: true`, a
+token and the instruction to confirm only if the user asked for that action in their own message.
+Claude then calls `confirm` with the token, and the call runs. You are not asked anything.
+
+- A token works once, only for the key it was issued to, and expires after two minutes.
+- The confirmed call is checked again as itself (rate limit, scope, the delete gate, its
+  arguments), so `confirm` grants nothing the original call lacked.
+- Reading a device, polling it, beeping or pinging it is never held up.
+- Indigo 2026.1's own MCP server uses the same design, so a client sees one convention.
+
+It is not a sandbox. `execute_indigo_python`, `run_script` and `raw_server_request` can reach any
+device by design and are not covered: they need admin, which is the guard there. The step relies on
+Claude judging where a request came from, which makes a mistake much less likely, not impossible.
+
 ## Running code
 
 `execute_indigo_python` runs arbitrary Python inside the plugin's Indigo context. It is admin scope,

@@ -48,6 +48,7 @@ from .external_tools import ExternalToolManager, manifest_fingerprint
 from .security.scope_manager import (register_dynamic_scope, required_scope_for,
                                      unregister_dynamic_scopes)
 from .security import change_log as change_log_mod
+from .security import confirm_gate
 from .security.origin_guard import OriginGuard
 from .security.secret_redactor import SecretRedactor
 from . import protocol_era as era
@@ -1185,6 +1186,21 @@ class MCPHandler:
         session_id = headers.get("mcp-session-id", "")
         no_cache   = "no-cache" in (headers.get("cache-control") or "").lower()
 
+        # ── A confirmed call becomes the call it confirms ────────────────
+        # The token stands for one exact call made earlier by this same key.
+        # From here on it goes through every check as that call (rate limit,
+        # scope, delete gate, arguments), so `confirm` itself grants nothing.
+        confirmed = False
+        if tool_name == "confirm":
+            entry, why = self._confirm_store().take(tool_args.get("token"), bearer)
+            if entry is None:
+                return self._tool_result(
+                    msg_id, tool_name,
+                    json.dumps({"success": False, "error": why}), is_error=True)
+            tool_name, tool_args, confirmed = entry["tool"], dict(entry["args"]), True
+            if tool_name not in self._tools:
+                return self._json_error(msg_id, -32602, f"Unknown tool: {tool_name}")
+
         # ── Rate limit (admin scope gets 10x by default) ─────────────────
         # Key on the bearer first (stable per credential) so a session-rotating
         # client shares one bucket per token rather than escaping the limit.
@@ -1284,6 +1300,28 @@ class MCPHandler:
         except Exception as exc:
             self.logger.warning(f"⛔ Could not read the arguments for {tool_name}: {exc}")
             return self._json_error(msg_id, -32602, f"Invalid arguments for {tool_name}: {exc}")
+
+        # ── Confirm step (3.12.0) ────────────────────────────────────────
+        # Locks, garage and door controllers, the devices the owner lists, and
+        # automations that reach them do nothing on the first call: the reply
+        # is a token, and the client must call `confirm` with it. Fails closed:
+        # if the check itself breaks on a gated tool, the call waits.
+        if not confirmed and tool_name in confirm_gate.GATED_TOOLS:
+            store = getattr(self, "indidb_store", None)
+            reader = getattr(store, "get_structure", None) or (lambda kind, eid: None)
+            try:
+                detail = confirm_gate.check(tool_name, tool_args, reader)
+            except Exception as exc:                            # noqa: BLE001
+                self.logger.warning(f"Confirm step: could not check {tool_name}: {exc}")
+                detail = {"reason": "Claude Bridge could not check this call",
+                          "action": tool_name}
+            if detail:
+                token = self._confirm_store().issue(bearer, tool_name, tool_args)
+                self._log_change(bearer, tool_name, tool_args, "awaiting confirmation")
+                return self._tool_result(
+                    msg_id, tool_name,
+                    json.dumps(confirm_gate.challenge(token, tool_name, detail)),
+                    is_error=False)
 
         start = time.time()
         ok = False
@@ -1404,6 +1442,15 @@ class MCPHandler:
                 error=error, job_id=job_id, scope=required)
         except Exception as exc:        # noqa: BLE001
             self.logger.debug(f"Change log: could not record {tool_name}: {exc}")
+
+    def _confirm_store(self) -> "confirm_gate.PendingStore":
+        """The pending-confirmation tokens, made on first use (a test skeleton
+        built without __init__ gets one too)."""
+        store = getattr(self, "_confirm_pending", None)
+        if store is None:
+            store = confirm_gate.PendingStore()
+            self._confirm_pending = store
+        return store
 
     @staticmethod
     def _change_outcome(result: Any, ok: bool, failure: Optional[str]):

@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.5
 # Date:        01-12-2026
-# Version:     3.11.1
+# Version:     3.12.0
 
 try:
     import indigo
@@ -119,6 +119,9 @@ class Plugin(indigo.PluginBase):
         # effect while the gate still held the old value.
         self.allow_destructive_delete = as_bool(
             plugin_prefs.get("allow_destructive_delete"), False)
+        # The confirm step (3.12.0): on by default, plus the owner's device list.
+        self.confirm_step_enabled = as_bool(plugin_prefs.get("confirm_step_enabled"), True)
+        self.confirm_devices = str(plugin_prefs.get("confirm_devices", "") or "")
         # Plugin-provided tools (v2.26.0): may the tools another plugin marks as
         # writes make changes? Read through the handler's supplier at every
         # call, so a Configure save applies at once. Default on, as the
@@ -289,6 +292,8 @@ class Plugin(indigo.PluginBase):
         # mcp_server/runtime_config.py).
         runtime_config.configure(
             allow_destructive_delete = self.allow_destructive_delete,
+            confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
+            confirm_devices          = getattr(self, "confirm_devices", ""),
         )
 
         # Initialize data provider
@@ -1158,6 +1163,17 @@ class Plugin(indigo.PluginBase):
             except (ValueError, TypeError):
                 errors_dict[fld] = "Must be a whole number"
 
+        # Confirm list: device ids only, each one a real device. A typo would
+        # otherwise leave the device it meant unprotected without a word.
+        bad = []
+        raw = str(values_dict.get("confirm_devices", "") or "")
+        for word in raw.replace(";", ",").replace("\n", ",").replace(",", " ").split():
+            if not word.isdigit() or int(word) not in indigo.devices:
+                bad.append(word)
+        if bad:
+            errors_dict["confirm_devices"] = ("Not a device id here: " + ", ".join(bad[:5])
+                                              + ". Use the number shown as the device's ID.")
+
         return (len(errors_dict) == 0, values_dict, errors_dict)
 
     ########################################
@@ -1496,6 +1512,8 @@ class Plugin(indigo.PluginBase):
             # the string 'false', and bool('false') is True.
             self.allow_destructive_delete = as_bool(
                 values_dict.get("allow_destructive_delete"), False)
+            self.confirm_step_enabled = as_bool(values_dict.get("confirm_step_enabled"), True)
+            self.confirm_devices = str(values_dict.get("confirm_devices", "") or "")
             self.external_tools_allow_writes = as_bool(
                 values_dict.get("external_tools_allow_writes"), True)
 
@@ -1550,6 +1568,8 @@ class Plugin(indigo.PluginBase):
             # for why this does not go through os.environ).
             runtime_config.configure(
                 allow_destructive_delete = self.allow_destructive_delete,
+                confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
+                confirm_devices          = getattr(self, "confirm_devices", ""),
             )
 
             self.logger.info(

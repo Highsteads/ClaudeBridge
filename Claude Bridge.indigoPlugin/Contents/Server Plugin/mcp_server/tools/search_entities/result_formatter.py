@@ -6,6 +6,11 @@ from typing import Dict, Any, List, Optional
 from ...common.json_encoder import filter_json, KEYS_TO_KEEP_MINIMAL_DEVICES
 
 
+
+# A score at or above this means the name, description or device type matches
+# what was asked (see EntityIndex._score); below it, only some words do.
+STRONG_MATCH = 0.6
+
 class ResultFormatter:
     """Formats search results for different output requirements."""
     
@@ -50,7 +55,30 @@ class ResultFormatter:
         # Add results for each entity type
         for entity_type, entities in results.items():
             formatted["results"][entity_type] = self._format_entity_list(entity_type, entities, minimal_fields)
-        
+
+        # Honest "not found" (3.12.0). A hit scoring under STRONG_MATCH shares
+        # only some of the query's words: "kitchen lamp" finds every kitchen
+        # device at 0.25. Those are near misses, and when they are all there
+        # is, say so rather than present the best of them as the answer. A
+        # state query is left alone: its hits are justified by the state filter.
+        if not state_detected:
+            strong = 0
+            for entries in formatted["results"].values():
+                for entry in entries:
+                    if (entry.get("relevance_score") or 0) < STRONG_MATCH:
+                        entry["partial_match"] = True
+                    else:
+                        strong += 1
+            if strong == 0:
+                formatted["no_match"] = True
+                if total_count:
+                    formatted["note"] = (
+                        f"Nothing is named or described as '{query}'. These share only some "
+                        f"of its words, so they are near misses, not answers. Check with the "
+                        f"user before acting on one.")
+                else:
+                    formatted["note"] = f"Nothing matched '{query}'."
+
         return formatted
     
     def _create_summary(
