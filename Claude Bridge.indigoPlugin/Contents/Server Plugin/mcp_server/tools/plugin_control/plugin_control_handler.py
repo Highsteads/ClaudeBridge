@@ -424,6 +424,195 @@ class PluginControlHandler(BaseToolHandler):
             self.log_tool_outcome("execute_device_action", False, error_msg)
             return {"success": False, "error": error_msg}
 
+    def list_plugin_actions(
+        self,
+        plugin_id: Optional[str] = None,
+        device_id: Optional[Any] = None,
+        action_type_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """What execute_device_action can call, read from the plugin's Actions.xml.
+
+        Indigo has no API that lists a plugin's actions, and executeAction does
+        nothing, with no error, when the id is wrong or a device action gets no
+        device. So the ids, whether each needs a device, and the fields each
+        takes come from the bundle's own XML. Given a device, the list narrows
+        to the actions whose deviceFilter fits it.
+        """
+        self.log_incoming_request(
+            "list_plugin_actions",
+            {"plugin_id": plugin_id, "device_id": device_id,
+             "action_type_id": action_type_id},
+        )
+        if not indigo:
+            return {"success": False, "error": "Indigo module not available"}
+
+        device = None
+        if device_id is not None:
+            device, err = self._resolve_device(device_id)
+            if err:
+                return {"success": False, "error": err}
+            if not device.pluginId:
+                return {"success": False,
+                        "error": (f"Device {device.id} ('{device.name}') is not owned by a "
+                                  f"plugin, so it has no plugin actions. Use the built-in "
+                                  f"device tools instead.")}
+
+        if not plugin_id and device is None:
+            return {"success": False,
+                    "error": "Pass plugin_id (bundle id or name) or device_id."}
+
+        try:
+            plugins = self._get_cached_plugins(include_disabled=True)
+        except Exception as exc:                                   # noqa: BLE001
+            return {"success": False, "error": f"Could not list installed plugins: {exc}"}
+
+        if plugin_id:
+            entry, err = self._match_plugin(plugins, str(plugin_id).strip())
+            if err:
+                return {"success": False, "error": err,
+                        "suggestion": "Use list_plugins to see installed plugin ids"}
+            if device is not None and device.pluginId != entry["id"]:
+                return {"success": False,
+                        "error": (f"Device {device.id} ('{device.name}') belongs to "
+                                  f"'{device.pluginId}', not '{entry['id']}'. Leave "
+                                  f"plugin_id out to use the device's own plugin.")}
+        else:
+            entry = next((p for p in plugins if p["id"] == device.pluginId), None)
+            if entry is None:
+                return {"success": False,
+                        "error": (f"Device {device.id} ('{device.name}') belongs to "
+                                  f"'{device.pluginId}', which is not installed, so "
+                                  f"nothing can run its actions.")}
+
+        pid = entry["id"]
+        plugin = indigo.server.getPlugin(pid)
+        running = self._is_running(plugin)
+        try:
+            enabled = bool(plugin.isEnabled())
+        except Exception:                                          # noqa: BLE001
+            enabled = entry.get("enabled")
+
+        reply: Dict[str, Any] = {
+            "success": True,
+            "plugin_id": pid,
+            "plugin_name": entry.get("name", ""),
+            "version": entry.get("version", ""),
+            "enabled": enabled,
+            "running": running,
+        }
+        notes: List[str] = []
+        if running is False:
+            notes.append("The plugin is not running, so execute_device_action will refuse "
+                         "these until it is started.")
+        if pid == _OWN_PLUGIN_ID:
+            notes.append("These are Claude Bridge's own actions: execute_device_action "
+                         "refuses them, because they would run inside the plugin answering "
+                         "the request.")
+
+        declared = plugin_actions.read_plugin_actions(entry.get("path", ""))
+        if not declared["available"]:
+            if declared["reason"] == "the plugin declares no Actions.xml":
+                reply.update(count=0, actions=[], reason="The plugin declares no actions.")
+                if notes:
+                    reply["notes"] = notes
+                return reply
+            return {"success": False, "plugin_id": pid,
+                    "error": f"Could not read this plugin's actions: {declared['reason']}"}
+
+        actions = declared["actions"]
+        if action_type_id:
+            action_type_id = str(action_type_id).strip()
+            if action_type_id not in actions:
+                return {"success": False, "plugin_id": pid,
+                        "error": f"'{action_type_id}' is not an action this plugin declares.",
+                        "available_actions": sorted(actions)}
+
+        listed: List[Dict[str, Any]] = []
+        left_out = 0
+        for aid in sorted(actions):
+            if action_type_id and aid != action_type_id:
+                continue
+            meta = actions[aid]
+            item: Dict[str, Any] = {
+                "action_type_id": aid,
+                "name": meta.get("name", ""),
+                "needs_device": meta.get("device_action", False),
+            }
+            if meta.get("device_filter"):
+                item["device_filter"] = meta["device_filter"]
+            if meta.get("ui_path") == "hidden":
+                # Not in the client's menus; meant to be called from code.
+                item["hidden"] = True
+            elif meta.get("ui_path"):
+                item["menu"] = meta["ui_path"]
+            item["props"] = meta.get("field_details", [])
+            if meta.get("uses_template"):
+                item["props_note"] = ("The dialog is pulled in from a template file, so some "
+                                      "fields may be missing from this list.")
+            elif not meta.get("has_config_ui") and meta.get("ui_path") == "hidden":
+                # A visible action with no dialog takes nothing; a hidden one is
+                # called from code and often reads props its XML never declares.
+                item["props_note"] = ("Hidden action with no dialog: it may still read props "
+                                      "that the XML does not declare. The plugin's own "
+                                      "documentation says which.")
+            if device is not None:
+                if not meta.get("device_action"):
+                    if action_type_id:
+                        # Asked for by id: show it, and say it takes no device.
+                        notes.append(f"'{action_type_id}' is a plugin-level action: call it "
+                                     f"with plugin_id and no device_id.")
+                        listed.append(item)
+                    else:
+                        left_out += 1
+                    continue
+                fits = plugin_actions.device_filter_matches(
+                    meta["device_filter"], pid, device.pluginId,
+                    getattr(device, "deviceTypeId", ""))
+                if fits is False and not action_type_id:
+                    left_out += 1
+                    continue
+                item["fits_device"] = fits
+            listed.append(item)
+
+        reply["count"] = len(listed)
+        reply["actions"] = listed
+        if device is not None:
+            reply["device"] = {"id": device.id, "name": device.name,
+                               "type": getattr(device, "deviceTypeId", "")}
+            if left_out:
+                notes.append(f"{left_out} action(s) left out: plugin-level ones, and device "
+                             f"actions whose deviceFilter does not fit this device type.")
+            if any(a.get("fits_device") is None for a in listed):
+                notes.append("fits_device null means the deviceFilter names an Indigo "
+                             "class or another plugin, which this tool cannot judge.")
+            if action_type_id and listed and listed[0].get("fits_device") is False:
+                notes.append(f"'{action_type_id}' is declared for other device types "
+                             f"({listed[0].get('device_filter')}), not this one.")
+        notes.append("Call one with execute_device_action: device_id for an action that "
+                     "needs a device, props as strings except a checkbox (true/false).")
+        reply["notes"] = notes
+        return reply
+
+    @staticmethod
+    def _match_plugin(plugins: List[Dict], wanted: str):
+        """Bundle id, or a display name: exact first, then one partial match.
+        Returns (entry, error); two or more partial matches is a refusal."""
+        for p in plugins:
+            if p["id"] == wanted:
+                return p, ""
+        low = wanted.lower()
+        for p in plugins:
+            if p["id"].lower() == low or str(p.get("name", "")).lower() == low:
+                return p, ""
+        hits = [p for p in plugins if low in str(p.get("name", "")).lower()
+                or low in p["id"].lower()]
+        if len(hits) == 1:
+            return hits[0], ""
+        if hits:
+            names = ", ".join(sorted(f"{p.get('name')} ({p['id']})" for p in hits))
+            return None, f"'{wanted}' matches several plugins: {names}. Give the bundle id."
+        return None, f"No installed plugin matches '{wanted}'."
+
     # How long the request thread waits for a plugin action. It is Indigo's
     # web-server thread too, so the same cap as a plugin-provided tool's call
     # (external_tools/dispatch.py) and a long Python run (exec_lock).

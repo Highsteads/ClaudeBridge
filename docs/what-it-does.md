@@ -5,7 +5,7 @@ nav_order: 3
 
 # What it does
 
-Claude Bridge gives Claude **73 tools**, enough to read and change almost anything on your Indigo server. This page goes through them by what they let Claude do. You never need to name a tool — you ask in your own words and Claude picks the right one. Every tool is listed by name in the [Tool reference](tools.md), and the [How it works](how-it-works.md#read-write-and-admin) page explains the read, write and admin permissions mentioned below.
+Claude Bridge gives Claude **74 tools**, enough to read and change almost anything on your Indigo server. This page goes through them by what they let Claude do. You never need to name a tool — you ask in your own words and Claude picks the right one. Every tool is listed by name in the [Tool reference](tools.md), and the [How it works](how-it-works.md#read-write-and-admin) page explains the read, write and admin permissions mentioned below.
 
 ## Devices
 
@@ -17,6 +17,7 @@ Claude Bridge gives Claude **73 tools**, enough to read and change almost anythi
 - **Turn a device's communication off and on**, rename it, copy it and move it to another folder.
 - **Zero the energy total** on a plug that measures energy, to start a fresh measurement. This needs **admin**, because the old figure cannot be put back.
 - **Run a plugin's own device actions**, the ones under **Device → Actions** in Indigo that belong to a particular plugin. This needs **admin**.
+- **See which actions a plugin offers** before running one: their names, whether each needs a device, and the settings each takes. Give a device and Claude lists only the actions that suit it.
 - **Whole-house commands** — Indigo's own all-lights-on, all-lights-off and all-off. These reach only devices Indigo talks to directly, such as Z-Wave. Devices that belong to plugins, such as Zigbee2MQTT or Shelly ones, do not hear them, and Claude tells you so.
 
 ## Heating

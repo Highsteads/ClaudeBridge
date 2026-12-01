@@ -130,12 +130,35 @@ def restart_plugin(ctx, plugin_id, wait_seconds=None):
     return ctx.plugin_control_handler.restart_plugin(plugin_id, wait_seconds=wait_seconds)
 
 
+@tool("list_plugin_actions", scope="read",
+      description=(
+          "List what execute_device_action can call on a plugin, read from its own "
+          "Actions.xml: each action's id, name, whether it needs a device (and which device "
+          "types, from deviceFilter), whether it is hidden from the client's menus, and the "
+          "fields it takes, with type, label, default and a fixed menu's choices. Indigo has "
+          "no API that lists these, and a wrong id or a device action sent without its "
+          "device does nothing with no error, so look here first. Give device_id to see only "
+          "the actions that fit that device; action_type_id to see one. Also reports whether "
+          "the plugin is running. Plugin ids or names both work."),
+      properties={
+          "plugin_id": string("Plugin bundle id or name (e.g. 'Timers and Pesters'). "
+                              "Taken from the device when only device_id is given."),
+          "device_id": id_or_name("A device id or exact name: list only the actions "
+                                  "that can run on it"),
+          "action_type_id": string("Show just this action"),
+      })
+def list_plugin_actions(ctx, plugin_id=None, device_id=None, action_type_id=None):
+    return ctx.plugin_control_handler.list_plugin_actions(
+        plugin_id=plugin_id, device_id=device_id, action_type_id=action_type_id)
+
+
 @tool("execute_device_action", scope="admin", invalidates={"device"},
       description=(
           "Run a plugin's own custom action from its Actions.xml — the actions that appear "
           "under Device -> Actions in the Indigo client, which no built-in tool can reach. Give "
           "device_id for a device action (Indigo marks those with deviceFilter) or plugin_id "
-          "alone for a plugin-level action. props carries the action's ConfigUI fields. The "
+          "alone for a plugin-level action. props carries the action's ConfigUI fields; "
+          "list_plugin_actions shows the ids, which need a device, and the fields. The "
           "call is checked against the plugin's Actions.xml first, so an unknown action id, a "
           "device action with no device, or a stopped owning plugin come back as errors — "
           "Indigo itself returns cleanly and does nothing in all three cases. A plugin action "

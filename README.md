@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.10.1
+**Version:** 3.11.0
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -11,7 +11,7 @@
 
 ## What it does
 
-This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assistant, see and control your [Indigo](https://www.indigodomo.com) system from an ordinary conversation. You ask "which lights are on?", "turn the fan on for ten minutes" or "why didn't the bathroom light go off last night?", and Claude looks at the real state of your house, does what you asked, and reads the result back to check it worked. It gives Claude **73 tools** to do that with.
+This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assistant, see and control your [Indigo](https://www.indigodomo.com) system from an ordinary conversation. You ask "which lights are on?", "turn the fan on for ten minutes" or "why didn't the bathroom light go off last night?", and Claude looks at the real state of your house, does what you asked, and reads the result back to check it worked. It gives Claude **74 tools** to do that with.
 
 - **Answers questions about your house** from the live state of every device, variable, trigger, schedule and action group, and from the event log, including entries older than the Indigo window shows.
 - **Controls your devices** — on, off, brightness, colour, thermostats, fans, sprinklers and locks — by name, and can switch something on for a set time and off again.
@@ -53,6 +53,16 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.11.0 (2026-12-01)
+A new tool, `list_plugin_actions`, shows what `execute_device_action` can call before you call it.
+
+- **It reads the plugin's own Actions.xml.** Indigo has no way to list a plugin's actions, and a wrong action id, or a device action sent without its device, does nothing and reports no error. The tool lists each action's id and name, whether it needs a device and which device types it is for, whether it is hidden from the client's menus, and the fields it takes, with each field's type, label, default and, for a fixed menu, its choices. A menu filled at run time names where its choices come from, and a field the plugin fills in itself is marked hidden.
+- **Give it a device and it lists only what fits.** With `device_id` it finds the owning plugin and keeps the actions whose device filter matches that device's type. A filter it cannot judge from the device, such as an Indigo device class, is listed and marked unknown rather than dropped.
+- **It accepts a plugin's name as well as its bundle id**, refuses a name that matches more than one plugin, and says when the plugin is not running, since `execute_device_action` would then refuse.
+- **A hidden action with no dialog is not reported as taking nothing.** Hidden actions are called from code and often read props that their XML never declares, so the reply says to check the plugin's own documentation.
+
+Now 74 tools, 33 of them read-only.
+
 ### 3.10.1 (2026-11-21)
 `explain_device_changes` now finds the trigger behind a change that left no line in the event log.
 
@@ -70,14 +80,6 @@ Two new tools answer "what turns this on?" and "what did turn it on, and when?" 
 - **What neither can see is said in the reply**: a plugin that keeps the id in its own code, HomeKit, Alexa, Apple Shortcuts, apps and the switch on the wall.
 
 Now 73 tools, 32 of them read-only.
-
-### 3.9.2 (2026-11-20)
-`zwave` now reads what Indigo really answers, and says plainly when Z-Wave is turned off.
-
-- **A waited configuration set reports its acknowledgement.** With `wait_for_ack` on, `zwave(action="set_config_parameter")` looked for a `Success` flag, but Indigo answers a waited set with `cmdSuccess`, `endpoint`, `nodeId` and `queuedForNextWake` (measured against a real Z-Wave stick), so the tool reported "Indigo returned no acknowledgement flag". It now reads `cmdSuccess` and passes Indigo's own reply back in `detail`. If Indigo reports a set as queued for a sleeping device's next wake (`queuedForNextWake`, not yet seen on a real device), the tool says `queued`. A `Success` reply is still read, and that is what Indigo answers for a ping.
-- **Z-Wave turned off is a refusal, not a red Error.** With Interfaces > Z-Wave turned off, Indigo refused each call we measured (a configuration set, a raw send, and the calls behind `stop_optimize` and `exit_inclusion_exclusion`) with an `InterfaceError` "interface Z-Wave is not enabled", and sent nothing. Claude Bridge logged that as an Error and passed back Indigo's bare words. Now any tool that meets exactly that error says the interface is turned off and where to turn it back on, carries `refused`, and logs a warning. Only `set_config_parameter`, `stop_optimize` and `exit_inclusion_exclusion` also say nothing was sent, as the others were not measured. Any other `InterfaceError`, a database one included, is still an Error.
-
-Still 71 tools, 30 of them read-only.
 
 ## Authors & licence
 

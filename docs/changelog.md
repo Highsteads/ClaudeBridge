@@ -10,6 +10,16 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.11.0 (2026-12-01)
+A new tool, `list_plugin_actions`, shows what `execute_device_action` can call before you call it.
+
+- **It reads the plugin's own Actions.xml.** Indigo has no way to list a plugin's actions, and a wrong action id, or a device action sent without its device, does nothing and reports no error. The tool lists each action's id and name, whether it needs a device and which device types it is for, whether it is hidden from the client's menus, and the fields it takes, with each field's type, label, default and, for a fixed menu, its choices. A menu filled at run time names where its choices come from, and a field the plugin fills in itself is marked hidden.
+- **Give it a device and it lists only what fits.** With `device_id` it finds the owning plugin and keeps the actions whose device filter matches that device's type. A filter it cannot judge from the device, such as an Indigo device class, is listed and marked unknown rather than dropped.
+- **It accepts a plugin's name as well as its bundle id**, refuses a name that matches more than one plugin, and says when the plugin is not running, since `execute_device_action` would then refuse.
+- **A hidden action with no dialog is not reported as taking nothing.** Hidden actions are called from code and often read props that their XML never declares, so the reply says to check the plugin's own documentation.
+
+Now 74 tools, 33 of them read-only.
+
 ### 3.10.1 (2026-11-21)
 `explain_device_changes` now finds the trigger behind a change that left no line in the event log.
 

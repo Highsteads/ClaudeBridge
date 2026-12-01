@@ -4,9 +4,10 @@
 # Description: Read a plugin's Actions.xml so a caller can be told what is
 #              callable BEFORE dispatching, and refused when the call would
 #              silently do nothing.
-# Author:      CliveS & Claude Opus 5
-# Date:        06-09-2026 08:26 BST
-# Version:     1.0
+# Author:      CliveS & Claude Opus 5.5
+# Date:        01-12-2026
+# Version:     1.1   (01-12-2026: field details, hidden actions and
+#                    deviceFilter matching for list_plugin_actions)
 
 """
 Why this exists at all.
@@ -73,6 +74,10 @@ def parse_actions_xml(xml_text: str) -> Dict[str, Dict[str, Any]]:
         action_id = node.get("id")
         if not action_id:
             continue
+        if len(node) == 0:
+            # A menu separator (<Action id="sep1" uiPath="DeviceActions"/>) is
+            # an empty element: nothing to call.
+            continue
         fields: List[str] = []
         for field in node.findall(".//Field"):
             if field.get("type") in _NON_INPUT_FIELD_TYPES:
@@ -82,15 +87,90 @@ def parse_actions_xml(xml_text: str) -> Dict[str, Dict[str, Any]]:
                 fields.append(fid)
         name_node = node.find("Name")
         cb_node = node.find("CallbackMethod")
+        config_ui = node.find("ConfigUI")
         actions[action_id] = {
             "name": (name_node.text or "").strip() if name_node is not None else "",
             "device_action": bool(node.get("deviceFilter")),
             "device_filter": node.get("deviceFilter") or "",
             "fields": fields,
+            "field_details": [_field_detail(f) for f in node.findall(".//Field")
+                              if f.get("id") and f.get("type") not in _NON_INPUT_FIELD_TYPES],
             "callback": (cb_node.text or "").strip() if cb_node is not None else "",
             "ui_path": node.get("uiPath") or "",
+            "has_config_ui": config_ui is not None,
+            # A ConfigUI pulled in from another file: its fields exist but are
+            # not in this XML, so an empty field list does not mean "no props".
+            "uses_template": config_ui is not None and config_ui.find(".//Template") is not None,
         }
     return actions
+
+
+def _text(node) -> str:
+    return (node.text or "").strip() if node is not None else ""
+
+
+def _field_detail(field) -> Dict[str, Any]:
+    """One input field as a caller needs it: what to send and what it accepts.
+
+    Indigo stores every ConfigUI value as a string except a checkbox, so the
+    type is reported so the caller knows which. A <List> with <Option>s is a
+    fixed menu and its values are listed; a <List class=...> is filled at run
+    time (from Indigo's own objects or the plugin's callback) and only its
+    source can be named.
+    """
+    detail: Dict[str, Any] = {
+        "id": field.get("id"),
+        "type": field.get("type") or "",
+        "label": _text(field.find("Label")),
+    }
+    if field.get("defaultValue") is not None:
+        detail["default"] = field.get("defaultValue")
+    if (field.get("hidden") or "").lower() == "true":
+        # Set by the plugin itself, never by the person filling the dialog.
+        detail["hidden"] = True
+    if (field.get("secure") or "").lower() == "true":
+        detail["secure"] = True
+    list_node = field.find("List")
+    if list_node is not None:
+        options = [{"value": o.get("value"), "text": _text(o)}
+                   for o in list_node.findall("Option") if o.get("value") is not None]
+        if options:
+            detail["options"] = options
+        elif list_node.get("class"):
+            source = {"class": list_node.get("class")}
+            for attr in ("filter", "method"):
+                if list_node.get(attr):
+                    source[attr] = list_node.get(attr)
+            detail["options_from"] = source
+    return detail
+
+
+def device_filter_matches(device_filter: str, plugin_id: str,
+                          device_plugin_id: str, device_type_id: str) -> Optional[bool]:
+    """Does a device fit an action's deviceFilter?
+
+    True or False for the forms that can be judged from the device alone:
+    "self" (any device of this plugin) and "self.<typeId>" (that device type),
+    and a comma list of them. None for anything else (an Indigo class such as
+    "indigo.relay", or another plugin's id), which the caller reports as
+    unknown rather than guessing.
+    """
+    parts = [p.strip() for p in (device_filter or "").split(",") if p.strip()]
+    if not parts:
+        return None
+    judged = False
+    for part in parts:
+        if part == "self":
+            judged = True
+            if device_plugin_id == plugin_id:
+                return True
+        elif part.startswith("self."):
+            judged = True
+            if device_plugin_id == plugin_id and part[5:] == device_type_id:
+                return True
+        else:
+            return None
+    return False if judged else None
 
 
 def read_plugin_actions(plugin_folder_path: str) -> Dict[str, Any]:
