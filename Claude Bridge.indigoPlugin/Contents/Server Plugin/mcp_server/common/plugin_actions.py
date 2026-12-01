@@ -23,7 +23,9 @@ ways that are indistinguishable from success at the call site:
      whole of the long-standing "Email+ drops its props" folklore — the props
      arrive intact, the DEVICE is what was missing.
 
-  2. A misspelt actionTypeId reaches no callback and also returns None.
+  2. A misspelt actionTypeId reaches no callback. With waitUntilDone=False it
+     returns None and does nothing; with True Indigo raises InvalidAction and
+     the owning plugin logs an Error (measured 01-12-2026, Timers and Pesters).
 
 Neither raises. So the only way to give a caller a real answer is to read the
 plugin's own Actions.xml and check the call against it first.
@@ -235,8 +237,9 @@ def check_call(
         return {
             "ok": False,
             "error": (f"'{action_type_id}' is not an action this plugin declares. "
-                      f"Indigo does not raise for an unknown action id — the call "
-                      f"would return cleanly and do nothing."),
+                      f"Sent to Indigo it would do nothing: without waiting it returns "
+                      f"silently, and waiting it raises InvalidAction and logs an Error "
+                      f"in the plugin's name. list_plugin_actions shows the real ids."),
             "warnings": warnings,
             "action": None,
         }

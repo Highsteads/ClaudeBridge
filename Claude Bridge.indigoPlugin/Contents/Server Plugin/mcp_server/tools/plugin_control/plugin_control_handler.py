@@ -249,9 +249,11 @@ class PluginControlHandler(BaseToolHandler):
     ) -> Dict[str, Any]:
         """Invoke a plugin's own Actions.xml action, with the guards Indigo lacks.
 
-        The bare `executeAction` call has three silent-failure modes, and this
-        method exists to convert each into an error the caller can act on:
-        an unknown action id, a device action called with no device, and an
+        The bare `executeAction` call has three failure modes that do nothing,
+        and this method converts each into an error the caller can act on: an
+        unknown action id (silent without waiting; with waitUntilDone Indigo
+        raises InvalidAction and the owning plugin logs an Error, measured
+        01-12-2026), a device action called with no device (silent), and an
         owning plugin that is not running (a stopped plugin swallows every
         action and the caller sees no exception at all).
         """

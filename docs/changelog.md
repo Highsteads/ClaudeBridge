@@ -10,6 +10,13 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.11.1 (2026-12-01)
+A correction to what `execute_device_action` says about a wrong action id.
+
+- **Indigo does not always stay silent about one.** Measured on Timers and Pesters: sent without waiting, an action id the plugin does not have returns nothing and does nothing, but sent waiting for the result, which is how `execute_device_action` sends it, Indigo raises an error and the plugin logs an Error line. The refusal, the tool's description and the code notes said Indigo never raises. They now say what it really does. Claude Bridge still refuses the call before it reaches Indigo, so nothing changes in use.
+
+Still 74 tools, 33 of them read-only.
+
 ### 3.11.0 (2026-12-01)
 A new tool, `list_plugin_actions`, shows what `execute_device_action` can call before you call it.
 

@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.11.0
+**Version:** 3.11.1
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,13 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.11.1 (2026-12-01)
+A correction to what `execute_device_action` says about a wrong action id.
+
+- **Indigo does not always stay silent about one.** Measured on Timers and Pesters: sent without waiting, an action id the plugin does not have returns nothing and does nothing, but sent waiting for the result, which is how `execute_device_action` sends it, Indigo raises an error and the plugin logs an Error line. The refusal, the tool's description and the code notes said Indigo never raises. They now say what it really does. Claude Bridge still refuses the call before it reaches Indigo, so nothing changes in use.
+
+Still 74 tools, 33 of them read-only.
+
 ### 3.11.0 (2026-12-01)
 A new tool, `list_plugin_actions`, shows what `execute_device_action` can call before you call it.
 
@@ -70,16 +77,6 @@ Now 74 tools, 33 of them read-only.
 - **Measured on a real kitchen light** whose triggers are hidden from the event log and whose switch-on script logs nothing: a 3:36am switch-on that had no evidence at all now names the presence trigger, which fired 0.2 seconds before. Over a week, 44 of the newest 50 changes are now explained, up from 26.
 
 Still 73 tools, 32 of them read-only.
-
-### 3.10.0 (2026-11-21)
-Two new tools answer "what turns this on?" and "what did turn it on, and when?" in one call each.
-
-- **`who_controls` lists everything that can change a device.** Every schedule, trigger and action group that acts on it, directly or through action groups that run other action groups, each with when it fires (a schedule's time and next run, a trigger's event), its conditions, whether it is enabled, and what it does to the device, such as "turn off after 120 seconds". It also looks where no lookup did before: control page buttons that act on the device, script files that mention it together with the schedules that run them as linked scripts, other devices whose settings hold its id (a group or a watchdog, say), and plugin settings files that hold it. What only watches the device, or checks it in a condition, is listed apart. Anything found by matching the id or name as text is marked heuristic.
-- **`explain_device_changes` gives each change its likely cause.** It reads up to a fortnight of the event log for one device, lists each change with its day and what happened, names the trigger, schedule or action group most likely behind it, and sums them up by cause with the times. Only an automation linked to the device is named as a cause, never one that merely ran nearby. Where the automation is set to stay out of the event log, a script's own line naming the device counts as the evidence, and the reply names the hidden automations that could have run it. A change with neither is counted as manual or outside Indigo. `between` ("19:30-20:30", which may cross midnight) and `contains` ("on", "off") narrow it down, and the paired "sent" and "received" lines of one change count once.
-- **Devices whose plugin never logs them by name still work.** When the event log has no change lines for a device, `explain_device_changes` reads its on/off and brightness from the SQL Logger history instead, and says so.
-- **What neither can see is said in the reply**: a plugin that keeps the id in its own code, HomeKit, Alexa, Apple Shortcuts, apps and the switch on the wall.
-
-Now 73 tools, 32 of them read-only.
 
 ## Authors & licence
 
