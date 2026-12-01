@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.12.0
+**Version:** 3.12.1
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,11 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.1 (2026-12-01)
+*Also confirm these devices* is now a list of your devices to pick from, where 3.12.0 asked you to type device ids into a box too narrow to show more than two of them. A list typed into 3.12.0 is carried over at start-up, already selected. Nothing else changes.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.0 (2026-12-01)
 A confirm step for doors and locks, and search that says when it has found nothing.
 
@@ -67,16 +72,6 @@ A correction to what `execute_device_action` says about a wrong action id.
 - **Indigo does not always stay silent about one.** Measured on Timers and Pesters: sent without waiting, an action id the plugin does not have returns nothing and does nothing, but sent waiting for the result, which is how `execute_device_action` sends it, Indigo raises an error and the plugin logs an Error line. The refusal, the tool's description and the code notes said Indigo never raises. They now say what it really does. Claude Bridge still refuses the call before it reaches Indigo, so nothing changes in use.
 
 Still 74 tools, 33 of them read-only.
-
-### 3.11.0 (2026-12-01)
-A new tool, `list_plugin_actions`, shows what `execute_device_action` can call before you call it.
-
-- **It reads the plugin's own Actions.xml.** Indigo has no way to list a plugin's actions, and a wrong action id, or a device action sent without its device, does nothing and reports no error. The tool lists each action's id and name, whether it needs a device and which device types it is for, whether it is hidden from the client's menus, and the fields it takes, with each field's type, label, default and, for a fixed menu, its choices. A menu filled at run time names where its choices come from, and a field the plugin fills in itself is marked hidden.
-- **Give it a device and it lists only what fits.** With `device_id` it finds the owning plugin and keeps the actions whose device filter matches that device's type. A filter it cannot judge from the device, such as an Indigo device class, is listed and marked unknown rather than dropped.
-- **It accepts a plugin's name as well as its bundle id**, refuses a name that matches more than one plugin, and says when the plugin is not running, since `execute_device_action` would then refuse.
-- **A hidden action with no dialog is not reported as taking nothing.** Hidden actions are called from code and often read props that their XML never declares, so the reply says to check the plugin's own documentation.
-
-Now 74 tools, 33 of them read-only.
 
 ## Authors & licence
 

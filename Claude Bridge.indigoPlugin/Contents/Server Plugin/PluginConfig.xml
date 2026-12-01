@@ -154,11 +154,12 @@ No Anthropic API key is needed: Claude Code uses your own Claude account.</Label
     <Field type="checkbox" id="confirm_step_enabled" defaultValue="true">
         <Label>Ask Claude to confirm locks, doors and the devices listed below:</Label>
     </Field>
-    <Field type="textfield" id="confirm_devices" defaultValue="">
+    <Field type="list" id="confirm_devices" rows="10">
         <Label>Also confirm these devices:</Label>
+        <List class="indigo.devices"/>
     </Field>
     <Field id="confirm_devices_help" type="label" fontSize="small" alignWithControl="true">
-        <Label>Device ids, separated by commas. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac.</Label>
+        <Label>Command-click to pick several. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac.</Label>
     </Field>
 
     <Field id="separator_dotfiles" type="separator"/>

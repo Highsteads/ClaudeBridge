@@ -54,7 +54,7 @@ Only a key with **admin** can create, list or delete webhooks. The [Security](se
 | Setting | What it does |
 |---|---|
 | **Ask Claude to confirm locks, doors and the devices listed below** | On when you install the plugin. A lock, a garage or door controller, any device in the list below, and any action group, trigger or schedule that acts on one or runs a script does nothing on the first request. Claude gets a one-time token and sends it back only if you asked for that action yourself, so an instruction it merely read (in a variable, a description, a log line or a web page) cannot open a door. You are not asked anything. See [Security](security.md#the-confirm-step). |
-| **Also confirm these devices** | Device ids, separated by commas. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac. Saving refuses anything that is not the id of a device. |
+| **Also confirm these devices** | A list of your devices: Command-click to pick several. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac. If a picked device is later deleted, saving tells you to pick again. |
 
 ### History database (PostgreSQL only)
 

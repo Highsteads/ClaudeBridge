@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.5
 # Date:        01-12-2026
-# Version:     3.12.0
+# Version:     3.12.1
 
 try:
     import indigo
@@ -77,6 +77,23 @@ from plugin_utils import as_bool
 
 
 ################################################################################
+
+def confirm_ids_text(value) -> str:
+    """The confirm list as "id, id, ...", whatever form the pref is in.
+
+    3.12.0 stored it as typed text; from 3.12.1 the dialog is a device list,
+    which saves a list of id strings. Both read the same here, so the gate
+    (security/confirm_gate.listed_device_ids) always gets text.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return ", ".join(str(v).strip() for v in value if str(v).strip())
+    except TypeError:
+        return str(value)
+
 class Plugin(indigo.PluginBase):
     ########################################
     def __init__(
@@ -121,7 +138,7 @@ class Plugin(indigo.PluginBase):
             plugin_prefs.get("allow_destructive_delete"), False)
         # The confirm step (3.12.0): on by default, plus the owner's device list.
         self.confirm_step_enabled = as_bool(plugin_prefs.get("confirm_step_enabled"), True)
-        self.confirm_devices = str(plugin_prefs.get("confirm_devices", "") or "")
+        self.confirm_devices = confirm_ids_text(plugin_prefs.get("confirm_devices"))
         # Plugin-provided tools (v2.26.0): may the tools another plugin marks as
         # writes make changes? Read through the handler's supplier at every
         # call, so a Configure save applies at once. Default on, as the
@@ -280,12 +297,28 @@ class Plugin(indigo.PluginBase):
         return urls
 
     ########################################
+    def _migrate_confirm_devices(self) -> None:
+        """3.12.0 saved the confirm list as typed text; the dialog is now a
+        device list, which shows nothing selected for a text value and would
+        empty the list on the next save. Turn the text into a list once."""
+        raw = self.pluginPrefs.get("confirm_devices")
+        if not isinstance(raw, str):
+            return
+        ids = [w for w in raw.replace(";", ",").replace("\n", ",").replace(",", " ").split()
+               if w.isdigit()]
+        as_list = indigo.List()
+        for did in ids:
+            as_list.append(did)
+        self.pluginPrefs["confirm_devices"] = as_list
+        self.confirm_devices = confirm_ids_text(as_list)
+
     def startup(self) -> None:
         """
         Called after __init__ when the plugin is starting up.
         """
         self.logger.info(f"Claude Bridge v{self.pluginVersion} ready")
         self._purge_orphan_prefs()
+        self._migrate_confirm_devices()
 
         # Publish runtime config to the in-process store so downstream MCP
         # modules can read it without anything going through os.environ (see
@@ -1166,13 +1199,12 @@ class Plugin(indigo.PluginBase):
         # Confirm list: device ids only, each one a real device. A typo would
         # otherwise leave the device it meant unprotected without a word.
         bad = []
-        raw = str(values_dict.get("confirm_devices", "") or "")
-        for word in raw.replace(";", ",").replace("\n", ",").replace(",", " ").split():
+        for word in confirm_ids_text(values_dict.get("confirm_devices")).replace(",", " ").split():
             if not word.isdigit() or int(word) not in indigo.devices:
                 bad.append(word)
         if bad:
-            errors_dict["confirm_devices"] = ("Not a device id here: " + ", ".join(bad[:5])
-                                              + ". Use the number shown as the device's ID.")
+            errors_dict["confirm_devices"] = ("No longer a device: " + ", ".join(bad[:5])
+                                              + ". Pick the devices again.")
 
         return (len(errors_dict) == 0, values_dict, errors_dict)
 
@@ -1513,7 +1545,7 @@ class Plugin(indigo.PluginBase):
             self.allow_destructive_delete = as_bool(
                 values_dict.get("allow_destructive_delete"), False)
             self.confirm_step_enabled = as_bool(values_dict.get("confirm_step_enabled"), True)
-            self.confirm_devices = str(values_dict.get("confirm_devices", "") or "")
+            self.confirm_devices = confirm_ids_text(values_dict.get("confirm_devices"))
             self.external_tools_allow_writes = as_bool(
                 values_dict.get("external_tools_allow_writes"), True)
 

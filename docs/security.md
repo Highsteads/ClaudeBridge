@@ -74,7 +74,7 @@ That second case is a prompt injection, and the confirm step is the guard agains
 These do nothing on the first call: switching, locking or setting a lock, a garage or door
 controller (Indigo's `Lock`, `GarageController` and `DoorController` sub-types, or a device whose
 settings say it is a lock), a device marked `MCPMustConfirm`, or a device in the
-*Also confirm these devices* list; and running an action group, trigger or schedule whose steps act
+*Also confirm these devices* list in Configure; and running an action group, trigger or schedule whose steps act
 on one of those, run a script, or cannot be read. The reply carries `confirmationRequired: true`, a
 token and the instruction to confirm only if the user asked for that action in their own message.
 Claude then calls `confirm` with the token, and the call runs. You are not asked anything.

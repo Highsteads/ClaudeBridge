@@ -10,6 +10,11 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.1 (2026-12-01)
+*Also confirm these devices* is now a list of your devices to pick from, where 3.12.0 asked you to type device ids into a box too narrow to show more than two of them. A list typed into 3.12.0 is carried over at start-up, already selected. Nothing else changes.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.0 (2026-12-01)
 A confirm step for doors and locks, and search that says when it has found nothing.
 

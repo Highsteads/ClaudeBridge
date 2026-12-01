@@ -285,3 +285,25 @@ def test_nothing_found_says_no_match():
 def test_a_state_query_is_not_flagged():
     out = _fmt([0.25], state=True)
     assert "no_match" not in out and "partial_match" not in out["results"]["devices"][0]
+
+
+# ── The device list setting (3.12.1) ─────────────────────────────────────────
+
+def test_confirm_ids_text_reads_text_and_list_forms():
+    from conftest import load_plugin_module
+    mod = load_plugin_module()
+    assert mod.confirm_ids_text(None) == ""
+    assert mod.confirm_ids_text("1556331297, 814381805") == "1556331297, 814381805"
+    assert mod.confirm_ids_text(["1556331297", "814381805"]) == "1556331297, 814381805"
+
+
+def test_saved_text_list_is_moved_to_list_form_once():
+    from conftest import load_plugin_module
+    mod = load_plugin_module()
+    p = object.__new__(mod.Plugin)
+    p.pluginPrefs = {"confirm_devices": "1556331297, 814381805\n58134337"}
+    p._migrate_confirm_devices()
+    assert list(p.pluginPrefs["confirm_devices"]) == ["1556331297", "814381805", "58134337"]
+    assert p.confirm_devices == "1556331297, 814381805, 58134337"
+    p._migrate_confirm_devices()                       # already a list: left alone
+    assert list(p.pluginPrefs["confirm_devices"]) == ["1556331297", "814381805", "58134337"]
