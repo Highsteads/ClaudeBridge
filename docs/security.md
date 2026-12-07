@@ -211,8 +211,12 @@ refused by name: back-references, conditionals, lookahead and lookbehind, atomic
 possessive repeats, and anything a later Python adds. It also refuses a pattern longer than 100
 characters, a count above 1000, and a repeat of something that can match nothing, such as
 `(?:)*` or `(a?)+`. It then works out, for one starting point in the text, an upper bound on the
-steps the search can take: repeats one after another multiply, alternatives add, and a group
-repeated n times multiplies its own cost n times over. A pattern over the limit is refused. One
+ways the search can go and the characters each way must test: repeats one after another
+multiply, alternatives add, a group repeated n times multiplies its own cost n times over, and a
+repeat such as `[a-z]{20}` counts the 20 characters it must test before it can end. A class
+that lists characters beyond U+FFFF (emoji and the like) is slower, because the engine tests
+each of them in turn, twice under `(?i)`, so a class may list at most 8 of them and each one is
+charged. A pattern over the limit is refused. One
 saving is allowed, because it can be proved: a repeat of one kind of character followed by a
 character it can never match (`[a-z]+ `, `colou?r`, `\d+\.`) can end in only one place. It is
 given only when the check can prove the two never match the same character, letters beyond the
@@ -221,10 +225,15 @@ too wide to check. In practice one `.*` in the middle of a pattern is fine and t
 `.*door.*` and `^(Kitchen|Hall|Landing) .*Light$` work and `.*kitchen.*light` does not, and a
 repeat of varying length inside another repeat works only when each round ends at such a
 character, as in
-`(\d+\.){3}\d+` or `^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$`. A test generates 20,000 patterns
-across everything the check allows, nesting, flags and empty alternatives included, climbs from
-them towards slower ones, and times each against awkward 200-character values, ordinary English
-and text in other alphabets among them. None takes 50 milliseconds.
+`(\d+\.){3}\d+` or `^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$`. A number such as `^\d+(\.\d+)?$` is
+refused for that reason, and the refusal suggests `^-?[\d.]+$` or the `gt`, `lt` and `eq`
+operators instead. The bound covers one starting point, and the search tries up to 200, so the
+limit itself was set by timing rather than worked out. A test generates 20,000 patterns across
+everything the check allows, nesting, flags, empty alternatives and classes of characters beyond
+U+FFFF included, climbs from them towards slower ones, and times each against awkward
+200-character values: ordinary English, text in other alphabets, and runs of the last character
+each class in the pattern lists. It fails if any takes 50 milliseconds. That is a search, so it
+shows the limit holds for every pattern it tried, not for every pattern there is.
 
 When `execute_indigo_python` or `run_script` fails, the reply keeps its traceback, output and
 error text, so Claude can see what went wrong without going to the event log. Any credential

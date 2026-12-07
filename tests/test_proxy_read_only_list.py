@@ -7,10 +7,11 @@
 #              drops a tool a later page no longer marks read-only; a replay
 #              after a re-handshake still uses it. A reply cut off inside its
 #              headers is answered as an empty reply, with "may or may not
-#              have run" for a call that is not safe to repeat (audit F5, F6).
+#              have run" for a call that is not safe to repeat (audit F5, F6),
+#              after a re-handshake as well as on the first send (audit G5).
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.0
+# Version:     1.1
 
 import importlib.util
 import json
@@ -195,3 +196,15 @@ def test_a_reply_cut_inside_its_headers_for_a_read_only_call_has_no_caveat(run):
     _, _, replies = run(policy, [_list(1), _call("home_status")], [_tools(home_status=True)])
     message = replies[-1].get("error", {}).get("message", "")
     assert "may or may not" not in message
+
+
+def test_a_reply_cut_inside_its_headers_after_a_re_handshake_says_it_may_have_run(run):
+    def policy(method, tool, count):
+        if method == "tools/call":
+            return {1: "404", 2: "cut_headers"}.get(count, "reply")
+        return "reply"
+    _, seen, replies = run(policy, [INIT, _list(1), _call("device_control")],
+                           [_tools(home_status=True)])
+    assert len([s for s in seen if s[0] == "tools/call"]) == 2   # the 404, then the replay
+    message = replies[-1]["error"]["message"]
+    assert "empty reply" in message and "may or may not have run" in message

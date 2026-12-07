@@ -32,8 +32,13 @@ except ImportError:                     # pragma: no cover - older Pythons
 #    `work`, how many engine steps it can take itself. In a sequence each
 #    item is entered once for every way through the items before it, so work
 #    is the sum of (ways before) x (work of the item), and ways multiply. An
-#    alternation adds its branches. A repeat of one character costs one scan
-#    and leaves in (rounds it may take) ways. Any other repeat walks a tree of
+#    alternation adds its branches. Work is counted in character tests, and
+#    one test costs what _char_cost says (a class listing characters above
+#    U+FFFF tests them one by one, and may list at most
+#    REGEX_MAX_SLOW_MEMBERS). A repeat of one character tests every
+#    character it must take before it can leave (its lower count, so
+#    [a-z]{66} costs 67 tests) and leaves in (rounds it may take) ways; the
+#    characters past that are paid for by the ways. Any other repeat walks a tree of
 #    rounds: with c ways through its body it enters the body 1 + c + ... +
 #    c^(n-1) times and leaves in c^lo + ... + c^n ways, n being its top count
 #    (REGEX_MAX_VALUE when open-ended). Nothing comes after the pattern's last
@@ -53,6 +58,7 @@ REGEX_MAX_PATTERN = 100
 REGEX_MAX_VALUE = 200
 REGEX_MAX_COUNT = 1000
 REGEX_MAX_WORK = 10000
+REGEX_MAX_SLOW_MEMBERS = 8               # class members above U+FFFF (_char_cost)
 _CAP = 10 ** 15                         # every bound is capped here; far above the limit
 _CACHE_ENTRIES = 256                    # each key at most REGEX_MAX_PATTERN characters
 _UNCHECKABLE = ("the regex pattern could not be checked, so it is refused; write it "
@@ -80,6 +86,12 @@ _REFUSED_NAMES = {
 }
 _TOO_SLOW_NESTED = ("a repeat inside a repeat, such as (a+)+, or an alternation inside "
                     "one, such as (a|ab)*, can take minutes to run")
+_TOO_SLOW_GROUPED = ("the regex pattern has a repeat whose length can vary (*, +, ? or {m,n}) "
+                     "inside a group that is optional or repeated, such as (\\.\\d+)? or "
+                     "(,\\d+)* (a repeat inside a repeat, like (a+)+), which can take seconds "
+                     "or minutes to run; write it as one class instead, such as ^-?[\\d.]+$ "
+                     "for a number, ^[\\d,]+$ for a list or ^[A-Za-z ]+$ for words, or compare "
+                     "numbers with the gt, gte, lt, lte or eq operators instead of regex")
 _TOO_SLOW_ROW = ("the regex pattern has too many repeats whose length can vary (*, +, ? "
                  "or {m,n}) one after another, which can take seconds to run; use fewer, "
                  "or anchor them with a fixed character after each, as in [a-z]+ ")
@@ -184,6 +196,30 @@ def _delimited(items, index, state, scoped=False) -> bool:
     return _disjoint(body[0], items[index + 1], state)
 
 
+def _char_cost(item, icase) -> int:
+    """What one character test by this one-character item costs, in units of
+    one plain test. The engine keeps a class's members up to U+FFFF in a
+    table, one look-up however many there are, and \\d \\s \\w cost about
+    the same (measured). A member above U+FFFF cannot go in the table, so the
+    engine tries each such character or range in turn, and twice under (?i)
+    (as the character's lower case, then its upper case). So a class may list
+    at most REGEX_MAX_SLOW_MEMBERS of them, and each is charged."""
+    if str(item[0]) != "IN":
+        return 1
+    slow = 0
+    for member_op, member in item[1]:
+        name = str(member_op)
+        if name == "LITERAL" and member > 0xFFFF:
+            slow += 1
+        elif name == "RANGE" and member[1] > 0xFFFF:
+            slow += 1
+    if slow > REGEX_MAX_SLOW_MEMBERS:
+        raise _Refused(f"a class may list at most {REGEX_MAX_SLOW_MEMBERS} characters or "
+                       "ranges beyond U+FFFF (emoji and the like), because each one is "
+                       "tested in turn for every character searched")
+    return 1 + slow * (2 if icase else 1)
+
+
 def _cap(value: int) -> int:
     return value if value < _CAP else _CAP
 
@@ -200,9 +236,12 @@ def _geometric(base: int, low: int, high: int) -> int:
     return total
 
 
-def _cost(items, state, scoped, seen):
+def _cost(items, state, scoped, seen, icase=None):
     """(ways, work) for a sequence of parsed items at one start position.
-    Raises _Refused for anything the model does not cover."""
+    `icase` is whether (?i) is in force here. Raises _Refused for anything
+    the model does not cover."""
+    if icase is None:
+        icase = bool(state.flags & re.IGNORECASE)
     items = list(items)
     ways, work = 1, 0
     for index, (op, arg) in enumerate(items):
@@ -211,18 +250,20 @@ def _cost(items, state, scoped, seen):
             what = _REFUSED_NAMES.get(name, f"the construct {name.lower()}")
             raise _Refused(f"{what} is not allowed in a regex filter")
         if name in _ONE_CHAR:
-            i_ways, i_work = 1, 1
+            i_ways, i_work = 1, _char_cost((op, arg), icase)
         elif name == "AT":
             if str(arg) not in _ANCHORS:
                 raise _Refused(f"the anchor {str(arg).lower()} is not allowed in a regex filter")
             i_ways, i_work = 1, 1
         elif name == "SUBPATTERN":
             _group, add_flags, del_flags, body = arg
-            i_ways, i_work = _cost(body, state, scoped or bool(add_flags or del_flags), seen)
+            inner = (icase or bool(add_flags & re.IGNORECASE)) and not del_flags & re.IGNORECASE
+            i_ways, i_work = _cost(body, state, scoped or bool(add_flags or del_flags), seen,
+                                   inner)
         elif name == "BRANCH":
             i_ways, i_work = 0, 0
             for alt in arg[1]:
-                a_ways, a_work = _cost(alt, state, scoped, seen)
+                a_ways, a_work = _cost(alt, state, scoped, seen, icase)
                 i_ways, i_work = _cap(i_ways + a_ways), _cap(i_work + a_work)
             i_work = max(i_work, 1)
         else:                           # MAX_REPEAT or MIN_REPEAT
@@ -238,15 +279,23 @@ def _cost(items, state, scoped, seen):
             top = REGEX_MAX_VALUE if open_ended else min(high, REGEX_MAX_VALUE)
             body = list(body)
             if len(body) == 1 and str(body[0][0]) in _ONE_CHAR:
-                # One scan; then each way out runs what follows, or one way
-                # only when the next character is proved apart from this one.
+                # One scan, which tests every character it takes before it
+                # can leave: the first `low` always, each costing what one
+                # test of this item costs (_char_cost). Then each way out runs
+                # what follows, or one way only when the next character is
+                # proved apart from this one, and the scan tests them all.
                 span = max(top - low + 1, 0)
+                per_char = _char_cost(body[0], icase)
                 if _delimited(items, index, state, scoped):
-                    i_ways, i_work = min(span, 1), span + 1
+                    i_ways, i_work = min(span, 1), _cap((top + 1) * per_char)
                 else:
-                    i_ways, i_work = span, 1
+                    i_ways, i_work = span, _cap((min(low, top) + 1) * per_char)
             else:
-                b_ways, b_work = _cost(body, state, scoped, seen)
+                inner: set = set()
+                b_ways, b_work = _cost(body, state, scoped, inner, icase)
+                seen |= inner
+                if "varying" in inner:
+                    seen.add("grouped")
                 if b_ways > 1 and top > 1:
                     seen.add("nested")
                 entries = _geometric(b_ways, 0, top - 1)
@@ -299,6 +348,8 @@ def _regex_problem(pattern: Any) -> Optional[str]:
     except _Refused as why:
         return str(why)
     if work > REGEX_MAX_WORK:
+        if "grouped" in seen:
+            return _TOO_SLOW_GROUPED
         return _TOO_SLOW_NESTED if "nested" in seen else _TOO_SLOW_ROW
     # Compiled only once the pattern is known to be cheap, so a huge count
     # or a slow shape never reaches the compiler.

@@ -10,10 +10,13 @@
 #              and a property test generates patterns over the whole allowed
 #              grammar, hill-climbs towards slower ones, and times each
 #              against adversarial 200-character values. None may take 50 ms.
+#              The grammar includes classes of characters above U+FFFF, which
+#              the engine tests one by one, and each pattern is also timed on
+#              runs of the last thing each of its classes lists (audit G1).
 #              Set CLAUDEBRIDGE_REGEX_SOAK=1 for a run five times bigger.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     2.0
+# Version:     2.1
 
 import os
 import random
@@ -74,7 +77,30 @@ BYPASSES = {
           "(?:\\b){10000000}!", "a+(?:){3131}(?<=e)$", "(?:a{0}){5000}x",
           "(?:(?=a)){5000}x", "(?i:(?:[a-z]+E){6})!"],
 }
+
+
+def _cased_astral(count):
+    """The first `count` characters above U+FFFF that have a lower case whose
+    upper case is the character again, as audit G built its class."""
+    found = []
+    for code in range(0x10000, 0x110000):
+        c = chr(code)
+        if c.lower() != c and c.lower().upper() == c:
+            found.append(c)
+            if len(found) == count:
+                return "".join(found)
+    raise AssertionError("not enough cased astral characters")
+
+
+# Audit G (G1): a class of 75 astral capitals is tested member by member,
+# twice under (?i), and a scan of 66 characters was counted as one test.
+AUDIT_G_ASTRAL = "(?i).{0,74}.{0,65}[" + _cased_astral(75) + "]{66}$"
+BYPASSES["G"] = [AUDIT_G_ASTRAL, "(?i).{0,74}.{0,65}[a-z]{66}$",
+                 ".{0,74}.{0,65}[" + _cased_astral(9) + "]{66}$",
+                 "(?i).{0,69}.{0,69}[a-z]{200}$"]
 ALL_BYPASSES = [p for group in BYPASSES.values() for p in group]
+ASTRAL_8 = _cased_astral(8)
+LONG_BMP = "".join(chr(0x100 + 7 * i) for i in range(30))   # up to U+FFFF: one table
 
 
 def _search_ms(compiled, value, cap_s=2.0):
@@ -116,10 +142,46 @@ def _alarm_handler():
         signal.signal(signal.SIGALRM, old)
 
 
-def _slowest_ms(pattern, values=VALUES):
+def _own_values(pattern):
+    """Values that make a class slow: for each of the last few characters and
+    classes in the pattern, the last thing it lists, repeated 199 times as it
+    is, in lower case, upper case and the other case, then a character that
+    ends the run (audit G1). A linear class walks all its members for these."""
+    chars = []
+
+    def walk(items):
+        for op, arg in items:
+            name = str(op)
+            if name == "LITERAL":
+                chars.append(arg)
+            elif name == "IN":
+                listed = [m for o, m in arg if str(o) in ("LITERAL", "RANGE")]
+                if listed:
+                    chars.append(listed[-1] if isinstance(listed[-1], int) else listed[-1][1])
+            elif name == "SUBPATTERN":
+                walk(arg[3])
+            elif name == "BRANCH":
+                for alt in arg[1]:
+                    walk(alt)
+            elif name in ("MAX_REPEAT", "MIN_REPEAT"):
+                walk(arg[2])
+    walk(sf._re_parser.parse(pattern))
+    out = []
+    for code in list(dict.fromkeys(reversed(chars)))[:3]:
+        c = chr(code)
+        for run in dict.fromkeys((c, c.lower(), c.upper(), c.swapcase())):
+            if len(run) == 1:
+                out.append(run * 199 + "!")
+    return out
+
+
+def _slowest_ms(pattern, values=None):
     """The slowest value for this pattern, each slow one the best of three so
-    a scheduling hiccup is not read as the pattern."""
+    a scheduling hiccup is not read as the pattern. By default the shared
+    values and the pattern's own runs (_own_values)."""
     compiled = re.compile(pattern)
+    if values is None:
+        values = VALUES + _own_values(pattern)
     worst = 0.0
     for value in values:
         best = _search_ms(compiled, value)
@@ -275,6 +337,93 @@ def test_a_scoped_flag_reaches_each_alternative():
     assert regex_problem("(?:[a-z]+E|q)" * 4 + "!") is None
 
 
+def test_alternatives_add_their_work_not_only_their_ways():
+    # Each branch alone is allowed; four of them are not. Taking the work of
+    # the slowest branch alone would allow the four (audit G, G5).
+    branch = ".{0,49}.{0,49}%s"
+    assert regex_problem(branch % "a") is None
+    assert regex_problem("(?:" + "|".join(branch % c for c in "abcd") + ")") is not None
+
+
+def test_an_open_ended_repeat_counts_for_every_character_searched():
+    # .* may take all 200 characters; counted as 100 it would pass (G5).
+    assert regex_problem(".{0,100}.{0,49}x") is None
+    assert regex_problem(".*.{0,49}x") is not None
+    assert regex_problem(".{0,200}.{0,49}x") is not None
+
+
+# ── G1: what one character test costs ───────────────────────────────────────
+
+def test_the_audit_g_pattern_is_refused_for_its_class():
+    assert len(AUDIT_G_ASTRAL) == sf.REGEX_MAX_PATTERN
+    why = regex_problem(AUDIT_G_ASTRAL)
+    assert why and "at most 8" in why and "beyond U+FFFF" in why
+
+
+def test_a_class_may_list_eight_characters_or_ranges_beyond_u_ffff():
+    assert regex_problem("[" + _cased_astral(8) + "]+!") is None
+    assert "at most 8" in regex_problem("[" + _cased_astral(9) + "]+!")
+    assert "at most 8" in regex_problem("[^" + _cased_astral(9) + "]")
+    nine = "".join(chr(0x10400 + 16 * i) + "-" + chr(0x10405 + 16 * i) for i in range(9))
+    assert "at most 8" in regex_problem("[" + nine + "]")
+    # Characters up to U+FFFF share one table, so a long class of them is fine.
+    assert regex_problem("[" + LONG_BMP + "]+!") is None
+
+
+def test_each_member_beyond_u_ffff_is_charged_and_twice_under_ignorecase():
+    item = list(sf._re_parser.parse("[" + _cased_astral(8) + "]"))[0]
+    assert sf._char_cost(item, False) == 9 and sf._char_cost(item, True) == 17
+    for plain in ("a", "[a-z\\d]", "[" + LONG_BMP + "]", ".", "[^a]", "\\w"):
+        assert sf._char_cost(list(sf._re_parser.parse(plain))[0], True) == 1
+    # The case flag counts whether it is global or set by a group.
+    cls = "[" + _cased_astral(8) + "]{5}$"
+    assert regex_problem(".{0,99}" + cls) is None
+    assert regex_problem("(?i).{0,99}" + cls) is not None
+    assert regex_problem("(?i:.{0,99}" + cls + ")") is not None
+    assert regex_problem("(?i)(?-i:.{0,99}" + cls + ")") is None
+
+
+def test_a_scan_is_charged_for_the_characters_it_must_take():
+    # [a-z]{66} tests 66 characters before it can leave; counted as one test
+    # this took 83 ms under (?i) (G1).
+    assert regex_problem("(?i).{0,74}.{0,65}[a-z]{66}$") is not None
+    assert regex_problem("(?i).{0,74}.{0,65}[a-z]$") is None
+    assert _slowest_ms("(?i).{0,74}.{0,65}[a-z]$") < LIMIT_MS
+
+
+@pytest.mark.parametrize("pattern", [
+    "(?i).{0,10}.{0,20}[\U00010400\U00010401]{6}$", ".{0,99}[" + _cased_astral(8) + "]{5}$",
+    "(?i).{0,99}[" + _cased_astral(8) + "]{2}$", "(?i).{0,20}.{0,20}[" + LONG_BMP + "]{5}$",
+    "(?i)[" + _cased_astral(8) + "]{0,200}!",
+])
+def test_allowed_patterns_with_slow_classes_stay_fast(pattern):
+    assert regex_problem(pattern) is None, pattern
+    assert _slowest_ms(pattern) < LIMIT_MS
+
+
+# ── G4: a refusal says what to change ───────────────────────────────────────
+
+@pytest.mark.parametrize("pattern", [r"^\d+(\.\d+)?$", r"^-?\d+(\.\d+)?$", r"^\d+(,\d+)*$",
+                                     r"^[A-Z][a-z]+( [A-Z][a-z]+)*$"])
+def test_a_repeat_inside_an_optional_group_is_named_with_a_way_round(pattern):
+    why = regex_problem(pattern)
+    assert why and "inside a group that is optional or repeated" in why
+    assert "^-?[\\d.]+$" in why and "gt, gte, lt, lte or eq" in why
+
+
+@pytest.mark.parametrize("pattern", [r"^-?[\d.]+$", r"^[\d,]+$", r"^[A-Za-z ]+$"])
+def test_the_ways_round_the_refusal_suggests_are_allowed(pattern):
+    assert regex_problem(pattern) is None
+
+
+def test_only_the_first_200_characters_of_a_long_value_are_searched():
+    def hit(value):
+        return StateFilter.matches_state({"name": value, "states": {}},
+                                         {"name": {"regex": "Z"}})
+    assert hit("a" * 150 + "Z" + "a" * 9_849) is True
+    assert hit("a" * 300 + "Z" + "a" * 9_699) is False
+
+
 @pytest.mark.parametrize("pattern", [
     "(?i:[a-z]+E)", "(?i)[a-z]+E", "(?s:.+\n)", "\\w+\u0100", "[a-z\u0100]+\u0100",
     "[\u0100-\u017f]+\u0101", "\\w+\\d", "\\S+\\w", "[^a]+b", "[^ab]+c", "[\\s1]+\\d",
@@ -355,15 +504,22 @@ def test_an_allowed_pattern_with_large_counts_compiles_fast():
 # ── (c) the property test over the whole allowed grammar ────────────────────
 
 LITERALS = ["a", "b", "e", "E", "x", "!", ",", "\\.", "1", " ", "\n", "-", "_", ":", "\u0100",
-            "\u00e9", "\u0130", "\u017f", "\u212a", "K", "k", "\u4e2d"]
+            "\u00e9", "\u0130", "\u017f", "\u212a", "K", "k", "\u4e2d", "\U00010400",
+            "\U00010428", "\U0001f600"]
 CLASSES = ["[a-z]", "[A-Z]", "[a-z ,]", "[^a]", "[^ab]", "[^\n]", "\\w", "\\W", "\\s", "\\S",
            "\\d", "\\D", "[\\w.-]", "[\\d.]", "[0-9a-f]", "[\u0100-\u017f]", "[\u00c0-\u024f]",
-           "[^\\W\\d]", "[a-zA-Z]", "[\\s1]", "[ae]", "."]
+           "[^\\W\\d]", "[a-zA-Z]", "[\\s1]", "[ae]", ".",
+           # Classes the engine cannot keep in one table, and long ones (G1).
+           "[\U00010400\U00010401]", "[" + ASTRAL_8 + "]", "[^" + ASTRAL_8 + "]",
+           "[a\U00010400-\U00010410\U0001f600]", "[" + LONG_BMP + "]", "[^" + LONG_BMP + "]",
+           "[" + "".join(chr(0x100 + 20 * i) + "-" + chr(0x105 + 20 * i) for i in range(10)) + "]",
+           "[\\d\\s\\w\\D\\S\\W\\d\\w]"]
 ANCHORS = ["^", "$", "\\A", "\\Z", "\\b", "\\B"]
 GROUPS = ["(", "(?:", "(?i:", "(?s:", "(?m:", "(?x:", "(?a:", "(?-i:", "(?s-i:", "(?ai:"]
 GLOBALS = ["", "", "", "(?i)", "(?s)", "(?m)", "(?a)", "(?is)", "(?ai)", "(?x)"]
 SEEDS = [".*", ".+", "(.|.)", "(?:.|.)", "(|)", "(a|a)", "a*", "\\w+", ".?", "(?:a|ab)",
-         "\\s*", "(.|a|.)", "[a-z]+", "e+", "(?i:e+)"]
+         "\\s*", "(.|a|.)", "[a-z]+", "e+", "(?i:e+)", ".{0,74}", ".{0,40}", "[a-z]{66}",
+         "[" + ASTRAL_8 + "]{20}", "[" + LONG_BMP + "]{30}"]
 
 
 def _quantifier(rng):
