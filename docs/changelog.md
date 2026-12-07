@@ -10,6 +10,16 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.13 (2026-12-07)
+Found by driving another plugin, Simon's Majordomo, through Claude Bridge on a real Indigo 2025.2 server.
+
+- **A list in a plugin's answer comes back as a list.** `execute_device_action` turned every list inside a plugin's reply into Indigo's printed text (`automations : (list)`, `Item : (dict)` and so on), because Indigo's own list type is not a Python list. Claude now gets a proper list, at any depth, as `raw_server_request` already did.
+- **A long value is not sent back in full.** A value of more than 200 characters given to an action, such as a 250 KB automation, came back whole in the reply and went into the Event Log whole, as one line. Both now show its start and its length. The plugin still gets all of it.
+- **The reply points at the plugin's answer.** When a plugin returns something, the note now says its answer is in `plugin_returned`, instead of saying a plugin action reports success "not by returning a value".
+- **A password inside a value stays out of the Event Log.** The log line for an action hid a value whose own name says password, key or PIN, but not one held inside it, such as a `password` inside a group of settings or an `apiKey` inside JSON text. Those are now hidden too, the same way the device and settings tools hide them.
+
+Still 75 tools: 34 read, 20 write, 21 admin.
+
 ### 3.12.12 (2026-12-07)
 - **A count of tokens is shown.** A device state or setting whose name says token was always hidden as `********`, so the Octopus Happy Hour token count on the Battery Manager (`happyHourTokens`, 4) and its `happyHourTokensRequired` setting could not be read. A token used as a password is a long string of letters and numbers, and a count is a number, so a value whose name says token and nothing else of a credential is now shown when it holds a number or text of one to four digits. `accessToken`, `apiToken`, a token named with another credential word (`pinToken`, `bearerToken`, `tokenSecret`), and any field the plugin marks `secure` stay hidden.
 

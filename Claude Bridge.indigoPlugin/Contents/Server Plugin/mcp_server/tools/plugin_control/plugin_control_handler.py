@@ -4,6 +4,7 @@ Plugin Control Handler
 Provides MCP tools for managing Indigo plugins.
 """
 
+import json
 import logging
 import threading
 import time
@@ -20,12 +21,56 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...common import plugin_actions
 from ...common.exec_lock import MAX_WAIT_SECONDS
+from ...common.indigo_plain import to_plain
 from ..base_handler import BaseToolHandler
 from .plugin_scanner import PluginScanner
 
 # Restarting ClaudeBridge from within its own MCP session tears down the very
 # connection serving the request (IWS goes dark for several minutes). Refuse it.
 _OWN_PLUGIN_ID = "com.clives.indigoplugin.claudebridge"
+
+# How much of one prop value the reply echoes back and the event log line
+# shows. The plugin always gets the whole value: this only stops a large one
+# (a 250 KB automation spec, measured 07-12-2026 with Majordomo) coming back
+# in full in the reply and landing in the event log as a 250,000-character line.
+_ECHO_LIMIT = 200
+
+
+def _echo_value(value: Any) -> Any:
+    """One prop value as the reply echoes it: whole when short, else its start and size."""
+    if isinstance(value, str):
+        if len(value) <= _ECHO_LIMIT:
+            return value
+        return (f"{value[:_ECHO_LIMIT]}... ({len(value)} characters in all, "
+                f"shortened here; the plugin got all of it)")
+    try:
+        text = json.dumps(value, default=str)
+    except (TypeError, ValueError):
+        text = str(value)
+    if len(text) <= _ECHO_LIMIT:
+        return value
+    return (f"{text[:_ECHO_LIMIT]}... ({len(text)} characters as JSON in all, "
+            f"shortened here; the plugin got all of it)")
+
+
+def _log_value(value: Any) -> str:
+    """One prop value as the event log line shows it, never longer than the limit and a note.
+
+    The prop's own name is checked by the caller (_is_secret_prop). A
+    credential can also sit inside the value - {"cfg": {"password": ...}} or
+    JSON text holding an apiKey - so the value goes through the same nested
+    masker the device and settings tools use before it is printed. If that
+    check fails, the value is not printed at all.
+    """
+    from ...common.device_props import mask_tree
+    try:
+        value = mask_tree(value)
+    except Exception:                                              # noqa: BLE001
+        return "<not shown: it could not be checked for credentials>"
+    text = repr(value)
+    if len(text) <= _ECHO_LIMIT:
+        return text
+    return f"{text[:_ECHO_LIMIT]}... ({len(text)} characters)"
 
 
 def _is_secret_prop(key: Any) -> bool:
@@ -413,7 +458,7 @@ class PluginControlHandler(BaseToolHandler):
             # Actions.xml has a userPin field, and this line lands in the event
             # log file on disk, where query_event_log and Log_Error_Watch read it.
             prop_desc = ", ".join(
-                f"{k}={'***' if _is_secret_prop(k) else repr(v)}"
+                f"{k}={'***' if _is_secret_prop(k) else _log_value(v)}"
                 for k, v in sorted((props or {}).items()))
             indigo.server.log(
                 f"execute_device_action: '{action_type_id}'{target} via {plugin_id}"
@@ -438,7 +483,7 @@ class PluginControlHandler(BaseToolHandler):
                 "action_type_id": action_type_id,
                 "device_id": dev_id,
                 "device_name": device.name if device is not None else None,
-                "props_sent": dict(props or {}),
+                "props_sent": {k: _echo_value(v) for k, v in (props or {}).items()},
                 "wait_until_done": bool(wait_until_done),
                 "validated_against_actions_xml": validated,
                 # Most actions return nothing. A None here means "the plugin's
@@ -449,6 +494,12 @@ class PluginControlHandler(BaseToolHandler):
                          "state, not by returning a value — re-read the device if "
                          "you need proof the effect landed."),
             }
+            if returned is not None:
+                # Some plugins answer: Majordomo's read-only actions return
+                # their whole reply this way, and nothing else changes.
+                result["note"] = ("Dispatched, and the plugin answered: its reply is in "
+                                  "plugin_returned. Where the action should also change a "
+                                  "device, re-read the device for proof the effect landed.")
             if not validated:
                 # Nothing could check the id or the device need, and Indigo
                 # drops a wrong one without a word.
@@ -458,6 +509,8 @@ class PluginControlHandler(BaseToolHandler):
                                   "without a device would have done nothing, with no error. "
                                   "Re-read the device or the plugin's state to see whether "
                                   "anything happened.")
+                if returned is not None:
+                    result["note"] += " The plugin did answer: its reply is in plugin_returned."
             if action_meta:
                 result["action"] = {
                     "name": action_meta.get("name", ""),
@@ -798,17 +851,16 @@ class PluginControlHandler(BaseToolHandler):
 
     @staticmethod
     def _plain(value):
-        """Make a plugin's return value JSON-safe (it may be an indigo.Dict)."""
-        if value is None or isinstance(value, (bool, int, float, str)):
-            return value
-        try:
-            if hasattr(value, "items"):
-                return {str(k): PluginControlHandler._plain(v) for k, v in value.items()}
-            if isinstance(value, (list, tuple)):
-                return [PluginControlHandler._plain(v) for v in value]
-        except Exception:                                          # noqa: BLE001
-            pass
-        return str(value)
+        """Make a plugin's return value JSON-safe, at any depth.
+
+        indigo.Dict and indigo.List are not dict or list subclasses. The old
+        version here knew a dict by items() and a list by isinstance, so every
+        indigo.List in a reply came back as Indigo's printed text
+        ("automations : (list) / Item : (dict) ...") instead of a JSON list
+        (measured 07-12-2026 with Majordomo's list action on Indigo 2025.2).
+        to_plain knows each by behaviour, as raw_server_request already does.
+        """
+        return to_plain(value)
 
     def get_plugin_status(self, plugin_id: str, include_prefs: bool = False) -> Dict[str, Any]:
         """
