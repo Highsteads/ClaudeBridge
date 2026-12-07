@@ -46,7 +46,9 @@ END_MARKER = "<!-- END TOOL TABLE -->"
 
 # Display order + heading for each scope tier.
 SCOPE_ORDER = [
-    ("read", "Read tools", "Pure queries — no state change. Require the `read` scope."),
+    ("read", "Read tools", "Queries that change nothing, with one exception: `confirm` "
+                           "carries out a call the confirm step held, which needed its own "
+                           "scope first. Require the `read` scope."),
     ("write", "Write tools", "Modify Indigo state. Require `write` (or `admin`)."),
     (
         "admin",

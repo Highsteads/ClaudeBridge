@@ -281,7 +281,7 @@ def _is_number(value):
 
 # ── Running ──────────────────────────────────────────────────────────────────
 
-@tool("action_execute_group", scope="write",
+@tool("action_execute_group", scope="write", actuates="automation",
       invalidates={"action_group", "device", "variable"},
       description="Execute an action group, by ID or exact name",
       properties={"action_group_id": id_or_name("The action group's ID, or its exact name "
@@ -301,6 +301,7 @@ def action_execute_group(ctx, action_group_id, delay=None):
 
 
 @tool("execute_schedule_now", scope="write", invalidates={"schedule", "device", "variable"},
+      actuates="automation",
       description=("Execute a schedule immediately. ignore_conditions=True bypasses the "
                    "schedule's own conditions."),
       properties={"schedule_id": id_or_name("Schedule ID"),
@@ -312,7 +313,7 @@ def execute_schedule_now(ctx, schedule_id, ignore_conditions=None):
         schedule_id, ignore_conditions=coerce_bool(ignore_conditions, default=False))
 
 
-@tool("fire_trigger", scope="write", invalidates={"device", "variable"},
+@tool("fire_trigger", scope="write", invalidates={"device", "variable"}, actuates="automation",
       description=("Execute a single Indigo trigger directly by ID or name "
                    "(indigo.trigger.execute). Use this when you want to invoke a specific "
                    "trigger's actions without going through the event system used by "
@@ -324,6 +325,7 @@ def fire_trigger(ctx, trigger_id):
 
 
 @tool("fire_indigo_event", scope="write", invalidates={"device", "variable"},
+      actuates="automation",
       description=("Fire all Indigo Triggers of type 'Claude Bridge → Claude Event' with a "
                    "structured payload. Use this to drive Indigo automations from a Claude tool "
                    "call. Inside the user's Trigger actions, the payload is available via "

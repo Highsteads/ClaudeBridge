@@ -371,7 +371,8 @@ def summarise(entries: Iterable[Dict[str, Any]], max_chars: int = 200) -> List[D
 
 
 _OUTCOME_WORDS = {"ok": "done", "failed": "failed", "refused": "refused",
-                  "running": "started in the background"}
+                  "running": "started in the background",
+                  "awaiting confirmation": "held for the confirm step"}
 
 
 def describe(entry: Dict[str, Any]) -> str:

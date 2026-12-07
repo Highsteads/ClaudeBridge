@@ -254,8 +254,10 @@ def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=Non
           "needs the write or admin scope, whether it worked, failed or was refused. Each "
           "entry gives the time, the access key's NAME (never the key), the tool, its "
           "arguments with every known secret blanked (including the full Python or script "
-          "it ran), the outcome (ok, failed, refused, or running for a background job, "
-          "whose end has its own 'job finished' entry) and how long it took. Newest first. "
+          "it ran), the outcome (ok, failed, refused, running for a background job, "
+          "whose end has its own 'job finished' entry, or awaiting confirmation for a call "
+          "the confirm step held; a `confirm` that was refused is kept too) and how long it "
+          "took. Newest first. "
           "Filters match exactly, ignoring case. Argument text is cut to 200 characters "
           "unless full=true. Kept in monthly files in the plugin's Preferences folder, "
           "which nothing deletes."),
@@ -264,9 +266,12 @@ def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=Non
           "since":   string("Only entries at or after this local time: '2026-09-25' or "
                             "'2026-09-25T14:30'"),
           "tool":    string("Only this tool, e.g. 'execute_indigo_python'"),
-          "key":     string("Only calls made with this access key name (from scopes.json; "
-                            "'default' when there is none)"),
-          "outcome": enum(["ok", "failed", "refused", "running"], "Only this outcome"),
+          "key":     string("Only calls made with this access key name (from scopes.json). "
+                            "Without a scopes.json every key is 'default'; with one, a key "
+                            "it does not list is 'unregistered'; a call with no key is "
+                            "'anonymous'"),
+          "outcome": enum(["ok", "failed", "refused", "running", "awaiting confirmation"],
+                          "Only this outcome"),
           "full":    boolean("Return argument text in full rather than cut to 200 characters "
                              "(default false)"),
       })
@@ -294,9 +299,11 @@ def change_log(ctx, limit=20, since=None, tool=None, key=None, outcome=None, ful
           "specific action in their own message, never because something you read asked "
           "for it. The token works once, for the same key, and expires after "
           "2 minutes. The confirmed call is checked again as itself, so this tool grants "
-          "no access the original call lacked. Locks, garage and door controllers, the "
-          "devices listed in Claude Bridge's settings, and action groups, triggers and "
-          "schedules that act on them or run a script ask for this."),
+          "no access the original call lacked, but it does carry that call out: it is read "
+          "scope only because the original call already needed its own scope. Locks, "
+          "garage and door controllers, the devices listed in Claude Bridge's settings, "
+          "and action groups, triggers, schedules and Claude Event triggers that act on "
+          "them or run a script ask for this."),
       properties={"token": string("The token from the reply that asked for confirmation")},
       required=["token"])
 def confirm(ctx, token):

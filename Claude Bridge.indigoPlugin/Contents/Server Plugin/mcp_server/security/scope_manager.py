@@ -351,14 +351,18 @@ class ScopeManager:
         return info.get("name") or "unregistered"
 
     def check(self, bearer: Optional[str], tool_name: str,
-              tool_args: Optional[Dict] = None) -> Set[str]:
+              tool_args: Optional[Dict] = None,
+              required: Optional[str] = None) -> Set[str]:
         """
         Raise :class:`ScopeDenied` if the token lacks the scope for *tool_name*
         (and, given the call's arguments, for the action it chose).
+        `required` names a higher scope the call needs because of what it acts
+        on, which only the dispatcher knows once the target is resolved
+        (device_control on a lock needs admin, as lock_control does).
         Returns the resolved scope set (so callers can log/cache it).
         """
         scopes   = self.scopes_for_token(bearer)
-        required = required_scope_for(tool_name, tool_args)
+        required = required or required_scope_for(tool_name, tool_args)
         if required not in scopes:
             action = (tool_args or {}).get("action")
             raise ScopeDenied(tool_name, required, scopes,

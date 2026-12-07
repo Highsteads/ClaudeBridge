@@ -149,7 +149,7 @@ No Anthropic API key is needed: Claude Code uses your own Claude account.</Label
         <Label>CONFIRM STEP</Label>
     </Field>
     <Field id="confirm_help" type="label" fontSize="small" alignWithControl="false">
-        <Label>Guards against Claude acting on an instruction it read rather than one you gave. A lock, a garage or door controller, any device listed below, and any action group, trigger or schedule that acts on one or runs a script, does nothing on the first call. Claude gets a one-time token and sends it back only if you asked for that action yourself. You are not asked anything, and the extra step takes well under a second. Code that Claude runs directly (Python, scripts) is not covered.</Label>
+        <Label>Guards against Claude acting on an instruction it read rather than one you gave. A lock, a garage or door controller, any device listed below, and any action group, trigger or schedule that acts on one or runs a script, does nothing on the first call. Claude gets a one-time token and sends it back only if you asked for that action yourself. You are not asked anything, and the extra step takes well under a second. It is a second look, not a lock: code and menu items Claude runs directly, and writes that make a trigger fire, are not covered, so it is a real barrier only for a key without admin. The Security page in the guide has the full list.</Label>
     </Field>
     <Field type="checkbox" id="confirm_step_enabled" defaultValue="true">
         <Label>Ask Claude to confirm locks, doors and the devices listed below:</Label>

@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.12.1
+**Version:** 3.12.2
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,20 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.2 (2026-12-07)
+The confirm step now holds what it said it held. A full review of 3.12.1 found ways round it, and this release closes them. If you rely on the step, update.
+
+- **A loosely named lock no longer slips past.** The step looked a device up more strictly than the tool that then acted on it, and read "I cannot find that" as "nothing to confirm". So a lock asked for by part of its name ("front door" for *Front Door Lock*), or by an id written as `123.0`, was unlocked on the first request. The step and the tool now find the target the same way, once, and a target the step cannot find is refused before anything runs. The same fault let an action group, trigger or schedule through when its id was written oddly or its name differed in case.
+- **More routes are held.** `fire_indigo_event` waits when a Claude Event trigger it would run acts on a protected device or runs a script. `all_devices` waits when it would switch one. `execute_device_action` waits when the values it sends name a protected device, where before only the device it was aimed at was checked.
+- **A lock needs an admin key however it is asked for.** `device_control` could switch a lock on, off or over with a read-write key, although `lock_control` needs admin. It now needs admin for a lock too, whether or not the confirm step is switched on.
+- **When the step cannot tell, it waits.** An error while finding the target, an action step it does not recognise, or a database file it cannot read now holds the call. Before, some of these let it through.
+- **The reply shows what will run.** It names the exact device or automation and, for an automation, what its steps act on. The confirmed call then runs on that same object, where before a name was looked up a second time.
+- **Tokens.** A refused confirm is written to the change log and the event log, without its token. A confirm stopped by the rate limit keeps its token. A token still expires after two minutes if the Mac sleeps in between. `change_log` can be filtered for calls that are waiting.
+- **Other plugins' tools can ask for the step.** A tool another plugin supplies can set `"confirm": true` in its manifest and is then always held. One that does not ask is not held, and the security page now says so.
+- **The security page says plainly what the step does not cover**: the three admin tools that run code, a change that makes one of your triggers fire, and a copy of a protected device. The step guards against a mistaken or planted request. It is not a lock on an admin key.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.1 (2026-12-01)
 *Also confirm these devices* is now a list of your devices to pick from, where 3.12.0 asked you to type device ids into a box too narrow to show more than two of them. A list typed into 3.12.0 is carried over at start-up, already selected. Nothing else changes.
 
@@ -65,13 +79,6 @@ A confirm step for doors and locks, and search that says when it has found nothi
 - **Search says when it has found nothing.** A result that shares only some of the words you searched for is marked `partial_match`, and when every result is like that, or there are none, the reply says `no_match` and tells Claude these are near misses, not answers. Before, "kitchen lamp" listed every kitchen device as if each were a match. Searches for devices in a particular state are unchanged.
 
 Now 75 tools, 34 of them read-only.
-
-### 3.11.1 (2026-12-01)
-A correction to what `execute_device_action` says about a wrong action id.
-
-- **Indigo does not always stay silent about one.** Measured on Timers and Pesters: sent without waiting, an action id the plugin does not have returns nothing and does nothing, but sent waiting for the result, which is how `execute_device_action` sends it, Indigo raises an error and the plugin logs an Error line. The refusal, the tool's description and the code notes said Indigo never raises. They now say what it really does. Claude Bridge still refuses the call before it reaches Indigo, so nothing changes in use.
-
-Still 74 tools, 33 of them read-only.
 
 ## Authors & licence
 

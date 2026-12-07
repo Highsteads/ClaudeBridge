@@ -10,6 +10,20 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.2 (2026-12-07)
+The confirm step now holds what it said it held. A full review of 3.12.1 found ways round it, and this release closes them. If you rely on the step, update.
+
+- **A loosely named lock no longer slips past.** The step looked a device up more strictly than the tool that then acted on it, and read "I cannot find that" as "nothing to confirm". So a lock asked for by part of its name ("front door" for *Front Door Lock*), or by an id written as `123.0`, was unlocked on the first request. The step and the tool now find the target the same way, once, and a target the step cannot find is refused before anything runs. The same fault let an action group, trigger or schedule through when its id was written oddly or its name differed in case.
+- **More routes are held.** `fire_indigo_event` waits when a Claude Event trigger it would run acts on a protected device or runs a script. `all_devices` waits when it would switch one. `execute_device_action` waits when the values it sends name a protected device, where before only the device it was aimed at was checked.
+- **A lock needs an admin key however it is asked for.** `device_control` could switch a lock on, off or over with a read-write key, although `lock_control` needs admin. It now needs admin for a lock too, whether or not the confirm step is switched on.
+- **When the step cannot tell, it waits.** An error while finding the target, an action step it does not recognise, or a database file it cannot read now holds the call. Before, some of these let it through.
+- **The reply shows what will run.** It names the exact device or automation and, for an automation, what its steps act on. The confirmed call then runs on that same object, where before a name was looked up a second time.
+- **Tokens.** A refused confirm is written to the change log and the event log, without its token. A confirm stopped by the rate limit keeps its token. A token still expires after two minutes if the Mac sleeps in between. `change_log` can be filtered for calls that are waiting.
+- **Other plugins' tools can ask for the step.** A tool another plugin supplies can set `"confirm": true` in its manifest and is then always held. One that does not ask is not held, and the security page now says so.
+- **The security page says plainly what the step does not cover**: the three admin tools that run code, a change that makes one of your triggers fire, and a copy of a protected device. The step guards against a mistaken or planted request. It is not a lock on an admin key.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.1 (2026-12-01)
 *Also confirm these devices* is now a list of your devices to pick from, where 3.12.0 asked you to type device ids into a box too narrow to show more than two of them. A list typed into 3.12.0 is carried over at start-up, already selected. Nothing else changes.
 

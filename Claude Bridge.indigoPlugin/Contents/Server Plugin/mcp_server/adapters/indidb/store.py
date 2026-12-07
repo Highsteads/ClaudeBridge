@@ -79,6 +79,13 @@ class IndiDbStructureStore:
             return None
         return getattr(snapshot, attr).get(entity_id)
 
+    def current_file_failing(self) -> bool:
+        """True while the newest database file seen has failed to parse, so
+        what get_structure returns is from an older file. The confirm step
+        holds an automation then rather than judge it on old steps."""
+        with self._lock:
+            return self._failed_key is not None
+
     def get_all_structures(self, kind: str) -> Dict[int, dict]:
         snapshot = self._refresh_if_stale()
         attr = _KIND_TO_ATTR.get(kind)

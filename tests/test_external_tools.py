@@ -211,7 +211,9 @@ def test_entries_are_prefixed_shaped_like_builtins_and_credited(tmp_path):
     entries = _manager().rescan(builtin_names=set(), plugin_list=[_bundle(tmp_path, PID, _text())])
     assert set(entries) == {"widgets_get_status", "widgets_set_mode"}
     e = entries["widgets_get_status"]
-    assert set(e) == {"description", "inputSchema", "function", "external_provider", "write"}
+    assert set(e) == {"description", "inputSchema", "function", "external_provider", "write",
+                      "confirm"}
+    assert e["confirm"] is False
     assert e["description"].endswith("[provided by the Widgets plugin]")
     assert e["inputSchema"] == MANIFEST["tools"][0]["inputSchema"]
     assert e["external_provider"] == PID and e["write"] is False

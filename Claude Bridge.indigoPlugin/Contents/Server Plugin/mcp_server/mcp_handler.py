@@ -1186,24 +1186,11 @@ class MCPHandler:
         session_id = headers.get("mcp-session-id", "")
         no_cache   = "no-cache" in (headers.get("cache-control") or "").lower()
 
-        # ── A confirmed call becomes the call it confirms ────────────────
-        # The token stands for one exact call made earlier by this same key.
-        # From here on it goes through every check as that call (rate limit,
-        # scope, delete gate, arguments), so `confirm` itself grants nothing.
-        confirmed = False
-        if tool_name == "confirm":
-            entry, why = self._confirm_store().take(tool_args.get("token"), bearer)
-            if entry is None:
-                return self._tool_result(
-                    msg_id, tool_name,
-                    json.dumps({"success": False, "error": why}), is_error=True)
-            tool_name, tool_args, confirmed = entry["tool"], dict(entry["args"]), True
-            if tool_name not in self._tools:
-                return self._json_error(msg_id, -32602, f"Unknown tool: {tool_name}")
-
         # ── Rate limit (admin scope gets 10x by default) ─────────────────
         # Key on the bearer first (stable per credential) so a session-rotating
         # client shares one bucket per token rather than escaping the limit.
+        # Checked before a `confirm` spends its token, so a confirm that is
+        # told to retry still has a token to retry with.
         scopes = self.scope_manager.scopes_for_token(bearer)
         try:
             self.rate_limiter.check(bearer or session_id or "anonymous", scopes)
@@ -1213,6 +1200,28 @@ class MCPHandler:
                 msg_id, -32099,
                 f"Rate limit exceeded: {rle.window}={rle.limit}; retry in {int(rle.retry_after)}s"
             )
+
+        # ── A confirmed call becomes the call it confirms ────────────────
+        # The token stands for one exact call made earlier by this same key.
+        # From here on it goes through every check as that call (scope,
+        # delete gate, arguments), so `confirm` itself grants nothing.
+        confirmed = False
+        if tool_name == "confirm":
+            entry, why = self._confirm_store().take(tool_args.get("token"), bearer)
+            if entry is None:
+                # Never the token itself: it is a credential for one call.
+                self.logger.warning(
+                    f"⛔ Confirm refused for key "
+                    f"'{self.scope_manager.name_for_token(bearer)}': {why}")
+                self._log_change(bearer, "confirm", {}, "refused", error=why, always=True)
+                return self._tool_result(
+                    msg_id, tool_name,
+                    json.dumps({"success": False, "error": why}), is_error=True)
+            tool_name, tool_args, confirmed = entry["tool"], dict(entry["args"]), True
+            if tool_name not in self._tools:
+                self._log_change(bearer, tool_name, tool_args, "refused",
+                                 error="the confirmed tool no longer exists")
+                return self._json_error(msg_id, -32602, f"Unknown tool: {tool_name}")
 
         # ── Scope gate ──────────────────────────────────────────────────
         try:
@@ -1301,27 +1310,77 @@ class MCPHandler:
             self.logger.warning(f"⛔ Could not read the arguments for {tool_name}: {exc}")
             return self._json_error(msg_id, -32602, f"Invalid arguments for {tool_name}: {exc}")
 
-        # ── Confirm step (3.12.0) ────────────────────────────────────────
+        # ── What the call acts on, and the confirm step ─────────────────
+        # A tool that declares `actuates=` has its target worked out here, once,
+        # with the tool's own resolver, and runs with that object's id: so the
+        # confirm step judges exactly what the tool will act on, and a token
+        # stores the id, not a name that could mean something else later.
+        target = None
+        target_error = None
+        if spec is not None and spec.actuates:
+            try:
+                target = confirm_gate.resolve_target(self, tool_name, tool_args)
+            except Exception as exc:                            # noqa: BLE001
+                target_error = exc
+                self.logger.warning(f"Confirm step: could not resolve the target of "
+                                    f"{tool_name}: {exc}")
+            if target is not None:
+                if target.refusal is not None:
+                    self._log_change(bearer, tool_name, tool_args, "failed",
+                                     error=str(target.refusal.get("error")))
+                    return self._tool_result(msg_id, tool_name, json.dumps(target.refusal),
+                                             is_error=True)
+                tool_args = target.args
+
+            # Switching a lock through device_control is locking or unlocking
+            # it, which needs admin as lock_control does. Applies with the
+            # confirm step on or off.
+            needed = confirm_gate.device_control_scope(tool_name, tool_args, target)
+            if needed:
+                try:
+                    self.scope_manager.check(bearer, tool_name, tool_args, required=needed)
+                except ScopeDenied as sd:
+                    self.logger.warning(
+                        f"⛔ Scope denied for '{tool_name}' on a lock "
+                        f"(token='{self.scope_manager.name_for_token(bearer)}', has={sd.granted})")
+                    self._log_change(bearer, tool_name, tool_args, "refused", error=str(sd))
+                    return self._json_error(
+                        msg_id, -32099, f"{sd} (switching a lock is locking or unlocking it)")
+
         # Locks, garage and door controllers, the devices the owner lists, and
         # automations that reach them do nothing on the first call: the reply
         # is a token, and the client must call `confirm` with it. Fails closed:
-        # if the check itself breaks on a gated tool, the call waits.
-        if not confirmed and tool_name in confirm_gate.GATED_TOOLS:
-            store = getattr(self, "indidb_store", None)
-            reader = getattr(store, "get_structure", None) or (lambda kind, eid: None)
-            try:
-                detail = confirm_gate.check(tool_name, tool_args, reader)
-            except Exception as exc:                            # noqa: BLE001
-                self.logger.warning(f"Confirm step: could not check {tool_name}: {exc}")
-                detail = {"reason": "Claude Bridge could not check this call",
-                          "action": tool_name}
-            if detail:
-                token = self._confirm_store().issue(bearer, tool_name, tool_args)
-                self._log_change(bearer, tool_name, tool_args, "awaiting confirmation")
-                return self._tool_result(
-                    msg_id, tool_name,
-                    json.dumps(confirm_gate.challenge(token, tool_name, detail)),
-                    is_error=False)
+        # if the check itself breaks, or the target could not be worked out,
+        # the call waits.
+        detail = None
+        if not confirmed and confirm_gate.is_enabled():
+            if spec is not None and spec.actuates:
+                store = getattr(self, "indidb_store", None)
+                reader = getattr(store, "get_structure", None) or (lambda kind, eid: None)
+                failing = getattr(store, "current_file_failing", None)
+                if target_error is not None:
+                    detail = {"reason": "Claude Bridge could not work out what this call "
+                                        "acts on", "action": tool_name}
+                else:
+                    try:
+                        detail = confirm_gate.check(tool_name, tool_args, target, reader,
+                                                    plugin=getattr(self, "plugin", None),
+                                                    parse_failing=failing)
+                    except Exception as exc:                    # noqa: BLE001
+                        self.logger.warning(f"Confirm step: could not check {tool_name}: {exc}")
+                        detail = {"reason": "Claude Bridge could not check this call",
+                                  "action": tool_name}
+            elif spec is None and self._tools[tool_name].get("confirm"):
+                provider = self._tools[tool_name].get("external_provider")
+                detail = {"reason": f"the plugin that provides it ({provider}) asks for every "
+                                    f"call to be confirmed", "action": tool_name}
+        if detail:
+            token = self._confirm_store().issue(bearer, tool_name, tool_args)
+            self._log_change(bearer, tool_name, tool_args, "awaiting confirmation")
+            return self._tool_result(
+                msg_id, tool_name,
+                json.dumps(confirm_gate.challenge(token, tool_name, detail, tool_args)),
+                is_error=False)
 
         start = time.time()
         ok = False
@@ -1341,6 +1400,8 @@ class MCPHandler:
                 tool_name, tool_args, _compute, no_cache=no_cache,
                 cache_ok=self._result_ok,
             )
+            if target is not None and target.match:
+                result = self._with_match_note(result, target.match)
             # A result that carries an error is a FAILED call. The earlier
             # except-only handling never saw it (the tool swallowed its own
             # exception and returned an error dict), so telemetry counted it as a
@@ -1423,16 +1484,18 @@ class MCPHandler:
     def _log_change(self, bearer: Optional[str], tool_name: str, tool_args: Any,
                     outcome: str, *, error: Optional[str] = None,
                     duration_ms: Optional[int] = None,
-                    job_id: Optional[str] = None) -> None:
+                    job_id: Optional[str] = None, always: bool = False) -> None:
         """Record a call in the change log when it needs write or admin
-        (3.4.0). Never raises: bookkeeping must not cost the caller a reply."""
+        (3.4.0), or when `always` (a refused `confirm`, which is a read tool
+        but may be another key trying a token). Never raises: bookkeeping
+        must not cost the caller a reply."""
         log = getattr(self, "change_log", None)   # absent on a test skeleton
         if log is None:
             return
         try:
             args = tool_args if isinstance(tool_args, dict) else {}
             required = required_scope_for(tool_name, args)
-            if not change_log_mod.is_change(required):
+            if not always and not change_log_mod.is_change(required):
                 return
             if outcome != "refused" and change_log_mod.is_collect_only(tool_name, args):
                 return
@@ -1442,6 +1505,23 @@ class MCPHandler:
                 error=error, job_id=job_id, scope=required)
         except Exception as exc:        # noqa: BLE001
             self.logger.debug(f"Change log: could not record {tool_name}: {exc}")
+
+    @staticmethod
+    def _with_match_note(result: Any, match: Dict[str, Any]) -> Any:
+        """Add back the note a device tool gives when it resolved a name
+        (matched_device, match_score). The dispatcher now resolves the name
+        and hands the tool the id, so the tool no longer adds it itself."""
+        if not isinstance(result, str):
+            return result
+        try:
+            obj = json.loads(result)
+        except ValueError:
+            return result
+        if not isinstance(obj, dict):
+            return result
+        for key, value in match.items():
+            obj.setdefault(key, value)
+        return safe_json_dumps(obj)
 
     def _confirm_store(self) -> "confirm_gate.PendingStore":
         """The pending-confirmation tokens, made on first use (a test skeleton

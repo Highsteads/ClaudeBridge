@@ -28,7 +28,9 @@ So the plugin opens no new door on your network. The work happens on your own Ma
 
 Every one of the plugin's tools is marked as one of three kinds:
 
-- **Read** tools only look. They list, search and report, and change nothing.
+- **Read** tools only look. They list, search and report, and change nothing. The one exception is
+  `confirm`, which carries out a call the [confirm step](security.md#the-confirm-step) held, once
+  that call has passed its own scope check.
 - **Write** tools change things in the house: switch devices, set variables and thermostats, run action groups, fire triggers, enable and disable automations.
 - **Admin** tools do things that cannot be taken back, or that reach outside the house: deleting, writing and running scripts and Python code, locking and unlocking doors, restarting plugins, sending e-mail, event webhooks and changing the Z-Wave network.
 

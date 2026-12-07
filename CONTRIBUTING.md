@@ -119,6 +119,13 @@ def list_widgets(ctx, limit=50):
    other way — in the Indigo client, or by `execute_indigo_python` — reaches
    the index through the plugin's Indigo change callbacks, which mark it for a
    rebuild on the next search.) The buckets are listed in `registry.py`.
+   `actuates="device"` or `actuates="automation"` for a tool that switches,
+   locks or sets a device, or runs an action group, trigger or schedule: it
+   puts the tool through the confirm step, which also needs an entry in
+   `confirm_gate._TARGETS` saying which argument names the target. A write or
+   admin tool that does neither must be listed, with its reason, in
+   `confirm_gate.NOT_COVERED` (and in docs/security.md) or in the `HARMLESS`
+   list in `tests/test_confirm_gate.py`, or the suite fails.
 5. **Docs** — `python3 scripts/generate_tool_doc.py --write` rewrites the
    table in `docs/tools.md` **and every tool count written in prose** across
    `README.md`, `docs/*.md` and the site description in `docs/_config.yml`.

@@ -242,10 +242,15 @@ def test_telemetry_records_response_bytes(tmp_path):
 
 # ── An action that needs more than its tool's scope ───────────────────────────
 
-def test_a_write_key_cannot_reset_an_energy_total(tmp_path):
+def test_a_write_key_cannot_reset_an_energy_total(tmp_path, monkeypatch):
     """device_control is a write tool, but reset_energy zeroes a kWh total that
     cannot be put back, so that one action needs admin."""
+    from types import SimpleNamespace
     from mcp_server import registry
+    from mcp_server.security import confirm_gate
+    lamp = SimpleNamespace(id=5, name="Lamp", subType="", ownerProps={}, pluginProps={},
+                           globalProps={})
+    monkeypatch.setattr(confirm_gate, "indigo", SimpleNamespace(devices={5: lamp}))
     spec = registry.spec_for("device_control")
     seen = []
     h = _make_handler(tmp_path, scopes_data={"tokens": {

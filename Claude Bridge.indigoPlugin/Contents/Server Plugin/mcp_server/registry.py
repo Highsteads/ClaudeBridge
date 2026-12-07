@@ -83,6 +83,11 @@ class ToolSpec:
     # the actions behind the delete gate.
     action_scopes: Tuple[Tuple[str, str], ...] = ()
     destructive_actions: FrozenSet[str] = frozenset()
+    # What a call can move in the house: "device" for a tool that switches,
+    # locks or sets a device, "automation" for one that runs an action group,
+    # trigger or schedule. A tool that declares it goes through the confirm
+    # step (security/confirm_gate.py), so a new one cannot skip it unnoticed.
+    actuates: Optional[str] = None
 
     @property
     def gated(self) -> bool:
@@ -114,7 +119,10 @@ REGISTRY: Dict[str, ToolSpec] = {}
 
 _ALLOWED_META = {"cacheable", "reads", "invalidates", "sensitive", "redact",
                  "destructive", "refresh_search", "redact_output", "action_scopes",
-                 "destructive_actions"}
+                 "destructive_actions", "actuates"}
+
+# The values `actuates` may take (see ToolSpec.actuates).
+ACTUATES = ("device", "automation")
 
 # The argument a multi-action tool chooses its action with. action_scopes and
 # destructive_actions are keyed on its value.
@@ -171,6 +179,12 @@ def tool(name: str, *, description: str, scope: str,
     if meta.get("destructive") and destructive_actions:
         raise ValueError(f"tool {name!r}: destructive=True already gates every action")
 
+    actuates = meta.get("actuates")
+    if actuates is not None and actuates not in ACTUATES:
+        raise ValueError(f"tool {name!r}: actuates must be one of {ACTUATES}, got {actuates!r}")
+    if actuates is not None and scope == "read":
+        raise ValueError(f"tool {name!r}: a read tool cannot actuate anything")
+
     if meta.get("destructive"):
         from .security import delete_gate
         props["confirm"] = {"type": "boolean",
@@ -205,6 +219,7 @@ def tool(name: str, *, description: str, scope: str,
             redact_output=bool(meta.get("redact_output", False)),
             action_scopes=action_scopes,
             destructive_actions=destructive_actions,
+            actuates=actuates,
         )
         return func
     return _register
@@ -255,6 +270,11 @@ def search_refresh_names() -> FrozenSet[str]:
 
 def redact_output_names() -> FrozenSet[str]:
     return _flagged("redact_output")
+
+
+def actuating_names() -> FrozenSet[str]:
+    """Every tool that declares `actuates`: the ones the confirm step checks."""
+    return frozenset(n for n, s in load().items() if s.actuates)
 
 
 def clear_all_names() -> FrozenSet[str]:

@@ -45,6 +45,9 @@ class ExternalTool:
     write: bool
     timeout_seconds: int
     action_id: str
+    # The provider asks for Claude Bridge's confirm step on every call: the
+    # first call returns a token and nothing runs until `confirm`.
+    confirm: bool = False
 
 
 @dataclass
@@ -161,6 +164,10 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
         if not isinstance(write, bool):
             raise ManifestError(f"tools[{i}].write must be true or false")
 
+        confirm = raw.get("confirm", False)
+        if not isinstance(confirm, bool):
+            raise ManifestError(f"tools[{i}].confirm must be true or false")
+
         timeout = raw.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
         if isinstance(timeout, bool) or not isinstance(timeout, int):
             raise ManifestError(f"tools[{i}].timeout_seconds must be an integer")
@@ -177,6 +184,7 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
             write=write,
             timeout_seconds=timeout,
             action_id=action_id,
+            confirm=confirm,
         ))
 
     return ProviderManifest(plugin_id=plugin_id, display_name=display_name,

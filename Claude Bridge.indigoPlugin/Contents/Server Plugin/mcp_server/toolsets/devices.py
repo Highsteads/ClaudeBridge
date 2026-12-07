@@ -476,7 +476,7 @@ _ACTION_ARGS = {
 
 
 # reset_energy needs admin: the kWh total it zeroes cannot be put back.
-@tool("device_control", scope="write", invalidates={"device"},
+@tool("device_control", scope="write", invalidates={"device"}, actuates="device",
       action_scopes={"reset_energy": "admin"},
       description=(
           "Control one device, by id or by name. action: on / off (optional delay, and "
@@ -488,7 +488,8 @@ _ACTION_ARGS = {
           "device), beep (to find it physically), ping (reachability), reset_energy (zero "
           "the kWh total — the old total is returned but cannot be restored). A name must "
           "match exactly or match one device confidently, otherwise nothing is switched and "
-          "the candidates come back."),
+          "the candidates come back. Switching a lock this way is locking or unlocking it, so "
+          "it needs the admin scope, as lock_control does."),
       properties={
           "device": DEVICE,
           "action": enum(_DEVICE_ACTIONS, "What to do"),
@@ -578,7 +579,7 @@ _HVAC_MODES = ["heat", "cool", "auto", "off", "programHeat", "programCool", "pro
                "programAuto"]
 
 
-@tool("thermostat_control", scope="write", invalidates={"device"},
+@tool("thermostat_control", scope="write", invalidates={"device"}, actuates="device",
       description=("Change a thermostat or TRV (e.g. RAMSES, Evohome). Give any combination "
                    "of heat_setpoint, cool_setpoint, heat_delta, cool_delta (step up with a "
                    "positive number, down with a negative one), hvac_mode and fan_mode. "
@@ -644,7 +645,7 @@ def thermostat_control(ctx, device, heat_setpoint=None, cool_setpoint=None, heat
     return _with_match({"success": True, "device_id": device_id, "done": done}, match)
 
 
-@tool("speed_control", scope="write", invalidates={"device"},
+@tool("speed_control", scope="write", invalidates={"device"}, actuates="device",
       description=("Set a fan or speed-control device. Give exactly one of level (0-100 "
                    "percent), index (0 off, 1 low, 2 medium, 3 high on a four-speed device, where the "
                    "top index is the device's speedIndexCount minus one) or step (+1 or -1 to "
@@ -682,7 +683,7 @@ def speed_control(ctx, device, level=None, index=None, step=None):
 _SPRINKLER_ACTIONS = ("run", "stop", "pause", "resume", "next_zone", "previous_zone", "set_zone")
 
 
-@tool("sprinkler_control", scope="write", invalidates={"device"},
+@tool("sprinkler_control", scope="write", invalidates={"device"}, actuates="device",
       description=("Drive a sprinkler device: run the programme, stop, pause, resume, "
                    "next_zone, previous_zone, or set_zone with zone (1-based)."),
       properties={
@@ -715,7 +716,7 @@ _BROADCASTS = {"lights_on": "all_lights_on", "lights_off": "all_lights_off",
                "all_off": "all_devices_off"}
 
 
-@tool("all_devices", scope="write", invalidates={"device"},
+@tool("all_devices", scope="write", invalidates={"device"}, actuates="device",
       description=("Send one of Indigo's native broadcasts: lights_on, lights_off or all_off. "
                    "They reach native-protocol devices (Z-Wave/Insteon/X10) ONLY — devices owned "
                    "by plugins (zigbee2mqtt, Shelly, Tasmota) are NOT affected, so switch those "
@@ -728,7 +729,7 @@ def all_devices(ctx, action):
     return getattr(ctx.extended_tools_handler, _BROADCASTS[action])()
 
 
-@tool("lock_control", scope="admin", invalidates={"device"},
+@tool("lock_control", scope="admin", invalidates={"device"}, actuates="device",
       description=("Lock or unlock a Z-Wave or other lock device. Indigo's lock and unlock "
                    "commands take no PIN. The reply says whether the lock has reported the "
                    "new state yet (confirmed). ADMIN scope: this is physical security."),

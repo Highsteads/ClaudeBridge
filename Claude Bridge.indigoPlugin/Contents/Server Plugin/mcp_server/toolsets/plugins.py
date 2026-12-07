@@ -152,7 +152,7 @@ def list_plugin_actions(ctx, plugin_id=None, device_id=None, action_type_id=None
         plugin_id=plugin_id, device_id=device_id, action_type_id=action_type_id)
 
 
-@tool("execute_device_action", scope="admin", invalidates={"device"},
+@tool("execute_device_action", scope="admin", invalidates={"device"}, actuates="device",
       description=(
           "Run a plugin's own custom action from its Actions.xml — the actions that appear "
           "under Device -> Actions in the Indigo client, which no built-in tool can reach. Give "

@@ -98,6 +98,7 @@ class ExternalToolManager:
                     "function":          self._make_function(m, tool),
                     "external_provider": m.plugin_id,
                     "write":             tool.write,
+                    "confirm":           tool.confirm,
                 }
         return entries
 

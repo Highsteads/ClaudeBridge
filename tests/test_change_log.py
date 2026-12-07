@@ -293,10 +293,10 @@ def test_the_python_claude_ran_is_kept(tmp_path):
 
 def test_a_failed_call_records_its_error(tmp_path):
     h = _handler(tmp_path, {
-        "fire_trigger": _tool(lambda **kw: '{"success": false, "error": "no such trigger"}',
-                              {"trigger": {"type": "string"}}),
+        "set_enabled": _tool(lambda **kw: '{"success": false, "error": "no such trigger"}',
+                             {"trigger_id": {"type": "string"}}),
     })
-    _call(h, "fire_trigger", {"trigger": "Nope"})
+    _call(h, "set_enabled", {"trigger_id": "Nope"})
     (e,) = _entries(h.change_log)
     assert e["outcome"] == "failed" and e["error"] == "no such trigger"
     h.change_log.stop()
@@ -305,8 +305,8 @@ def test_a_failed_call_records_its_error(tmp_path):
 def test_a_call_that_raises_records_the_exception(tmp_path):
     def boom(**kw):
         raise RuntimeError("the device went away")
-    h = _handler(tmp_path, {"fire_trigger": _tool(boom, {"trigger": {"type": "string"}})})
-    _call(h, "fire_trigger", {"trigger": "X"})
+    h = _handler(tmp_path, {"set_enabled": _tool(boom, {"trigger_id": {"type": "string"}})})
+    _call(h, "set_enabled", {"trigger_id": "X"})
     (e,) = _entries(h.change_log)
     assert e["outcome"] == "failed" and "the device went away" in e["error"]
     h.change_log.stop()
@@ -344,10 +344,10 @@ def test_a_running_job_is_recorded_with_its_id_and_a_collect_call_is_not(tmp_pat
 
 
 def test_a_handler_without_a_change_log_still_answers(tmp_path):
-    h = _handler(tmp_path, {"fire_trigger": _tool(lambda **kw: "{}", {"trigger": {"type": "string"}})})
+    h = _handler(tmp_path, {"set_enabled": _tool(lambda **kw: "{}", {"trigger_id": {"type": "string"}})})
     h.change_log.stop()
     del h.change_log
-    resp = _call(h, "fire_trigger", {"trigger": "X"})
+    resp = _call(h, "set_enabled", {"trigger_id": "X"})
     assert "error" not in resp
 
 
@@ -357,11 +357,11 @@ def test_the_writer_is_off_the_request_thread(tmp_path):
     def slow_values():
         gate.wait(5)
         return {}
-    h = _handler(tmp_path, {"fire_trigger": _tool(lambda **kw: "{}", {"trigger": {"type": "string"}})})
+    h = _handler(tmp_path, {"set_enabled": _tool(lambda **kw: "{}", {"trigger_id": {"type": "string"}})})
     h.change_log.stop()
     h.change_log = cl.ChangeLog(str(tmp_path / "slow"), secret_values=slow_values, logger=_LOGGER)
     t = time.monotonic()
-    _call(h, "fire_trigger", {"trigger": "X"})
+    _call(h, "set_enabled", {"trigger_id": "X"})
     assert time.monotonic() - t < 1.0, "a slow redaction must not hold the reply"
     gate.set()
     assert len(_entries(h.change_log)) == 1

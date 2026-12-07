@@ -24,8 +24,9 @@ cannot be undone are off until you turn them on.
   that cannot be taken back need the admin level. Anything not explicitly
   classified is locked down, not waved through. But a **write** key can run
   any action group and fire any trigger or schedule, and those run whatever
-  they contain, including unlocking a door or an embedded script. See
-  [what a write key can do](#what-a-write-key-can-do).
+  they contain. The [confirm step](#the-confirm-step) holds the ones that
+  reach a lock, a door or a device you listed, but it does not cover every
+  route. See [what a write key can do](#what-a-write-key-can-do).
 - **Careful by default.** Dangerous operations refuse ambiguous input rather
   than guessing, deletes that can cascade make you say so explicitly, and
   the plugin checks its own permission setup every time it starts.
@@ -40,7 +41,8 @@ lifecycle, physical security, data leaving the house). A tool that is in none of
 admin — locked down, not waved through — and the plugin checks that classification against its
 registry every time it starts. One action of a tool can need more than the tool itself:
 `device_control` is a write tool, but its `reset_energy` action, which zeroes a kWh total for good,
-needs admin. Which key has which scopes is `scopes.json` under Preferences, described on the
+needs admin. So does switching a lock with `device_control`, because turning a lock on or off is
+locking or unlocking it, which `lock_control` keeps for admin. Which key has which scopes is `scopes.json` under Preferences, described on the
 [Settings](configuration.md#giving-each-key-its-own-permissions) page. **Without a `scopes.json`, every
 key has every scope**, admin included. The full list is the [Tool reference](tools.md).
 
@@ -48,9 +50,12 @@ key has every scope**, admin included. The full list is the [Tool reference](too
 
 A write key changes things in the house: it switches devices, sets variables and thermostats, and
 enables and disables automations. It can also run any action group, fire any trigger and run any
-schedule now. Claude Bridge cannot see inside those to judge them: an action group that unlocks
-the front door, opens the garage or runs an embedded Python script does exactly that when a write
-key runs it, although the lock tool and the script tools themselves need admin.
+schedule now, and those run whatever they contain. When the [confirm step](#the-confirm-step) is on,
+Claude Bridge reads the steps first and holds the call if they act on a lock, a garage or door
+controller or a device you listed, or run a script. But a write key can still reach a door in ways
+the step does not see: by setting a variable or switching a device that one of your triggers
+watches, or by enabling or changing a trigger so that Indigo fires it later. The full list is under
+[what the step does not cover](#what-it-does-not-cover).
 
 So give a phone, a tablet or anything you would not trust with the front door a **read** key, or
 keep the automations that open the house out of its reach (a separate Indigo install is the only
@@ -69,25 +74,84 @@ device whose button is pressed from the network, and getting it back means pairi
 
 A key's scope says who may do something. It cannot say whether a particular unlock was asked for
 by you or by text Claude read: a variable's value, a device description, a log line or a web page.
-That second case is a prompt injection, and the confirm step is the guard against it.
+That second case is a prompt injection, and the confirm step is the guard against it. It is on when
+you install the plugin, and you can turn it off under Configure.
 
-These do nothing on the first call: switching, locking or setting a lock, a garage or door
-controller (Indigo's `Lock`, `GarageController` and `DoorController` sub-types, or a device whose
-settings say it is a lock), a device marked `MCPMustConfirm`, or a device in the
-*Also confirm these devices* list in Configure; and running an action group, trigger or schedule whose steps act
-on one of those, run a script, or cannot be read. The reply carries `confirmationRequired: true`, a
-token and the instruction to confirm only if the user asked for that action in their own message.
-Claude then calls `confirm` with the token, and the call runs. You are not asked anything.
+When a call is held, nothing happens. The reply carries `confirmationRequired: true`, a token, the
+instruction to confirm only if the user asked for that action in their own message, what the call
+acts on (`object` and `object_id`), the exact `arguments` that will run, and for an automation a
+short `acts_on` list of what its steps reach. Claude then calls `confirm` with the token, and the call
+runs. You are not asked anything.
 
-- A token works once, only for the key it was issued to, and expires after two minutes.
+### What it checks
+
+A device is held when it is a lock, a garage or door controller (Indigo's `Lock`, `GarageController`
+and `DoorController` sub-types, however they are spelt, or a device whose settings say it is a lock),
+is marked `MCPMustConfirm`, or is in the *Also confirm these devices* list in Configure. These tools
+are checked:
+
+- `device_control`: switching, dimming or colouring a held device. Polling it, beeping or pinging it,
+  and zeroing its energy total are never held up.
+- `lock_control`: every call, whatever the lock.
+- `thermostat_control`, `speed_control` and `sprinkler_control` on a held device.
+- `execute_device_action`: when its device is held, or when its settings (`props`) name the id of a
+  held device. A plugin action that reaches a device without naming it in its arguments cannot be
+  seen.
+- `all_devices`: when one of Indigo's own (non-plugin) devices that the broadcast reaches is held.
+  The reply lists them.
+- `action_execute_group`, `fire_trigger` and `execute_schedule_now`: when the steps act on a held
+  device, run a script, run action groups nested more than five deep, or cannot be read.
+- `fire_indigo_event`: when any Claude Event trigger it would run is held for one of those reasons.
+  The reply names the triggers.
+- A tool from another plugin, when that plugin asks for the step in its manifest (see
+  [Plugin providers](providers.md)).
+
+Claude Bridge works out what a call acts on the same way the tool does, once, before it decides. A
+name, a partial name or an id written as `123.0` reaches the same device either way. The call then
+runs, or waits for its token, with that object's id, so a name cannot come to mean something else
+before it is confirmed. An argument that names nothing is refused and nothing runs. If Claude Bridge
+cannot work out the target or read the steps, the call is held, not waved through.
+
+- A token works once, only for the key it was issued to, and expires after two minutes, counted on
+  a clock that keeps going while the Mac sleeps.
 - The confirmed call is checked again as itself (rate limit, scope, the delete gate, its
-  arguments), so `confirm` grants nothing the original call lacked.
-- Reading a device, polling it, beeping or pinging it is never held up.
+  arguments), so `confirm` grants nothing the original call lacked. A confirm turned away by the
+  rate limit keeps its token for the retry.
+- A refused confirm (a wrong key, an expired or unknown token) goes in the change log.
 - Indigo 2026.1's own MCP server uses the same design, so a client sees one convention.
 
-It is not a sandbox. `execute_indigo_python`, `run_script` and `raw_server_request` can reach any
-device by design and are not covered: they need admin, which is the guard there. The step relies on
-Claude judging where a request came from, which makes a mistake much less likely, not impossible.
+### What it does not cover
+
+The step looks at the call in front of it, not at what that call sets off later. These are outside
+it on purpose:
+
+- **Code.** `execute_indigo_python` and `run_script` run any Python, which can reach any device,
+  `write_script` writes a script that one of them, or a trigger, can then run, and
+  `raw_server_request` sends a request straight to the Indigo server (Claude Bridge passes only
+  requests whose names start with `Get`).
+- **Menu items.** `execute_plugin_menu_item` and `execute_client_menu_item` do whatever the menu
+  item does.
+- **Writes that make a trigger fire.** `variable_update` on a variable a trigger watches, or
+  switching a device that is not held but that a trigger watches, fires the trigger through Indigo
+  with no check. `set_enabled` and `update_automation` can enable a trigger or schedule, or change
+  what starts it, so that Indigo runs it later.
+- **Other changes.** `remove_delayed_actions` can cancel a delayed step, such as a lock that relocks
+  itself after a few minutes. `zwave` changes a Z-Wave device's settings, which can include a
+  lock's. `duplicate` makes a copy of a device with a new id, and the copy is not on your list, so
+  it is not held although it may drive the same hardware.
+- **Tools from other plugins** that do not ask for the step in their manifest.
+- **Recent edits in the Indigo client.** The steps are read from Indigo's database file, which the
+  server writes a few minutes after a change, so for those minutes an automation is judged on its
+  old steps. While that file fails to read, every automation call is held.
+
+What that means for you: every route in the code and menu groups needs admin. So for a key with
+admin, such as the one Claude Code on your Mac usually has, the step is a second look at requests
+that go through the named tools, which makes a mistaken or injected unlock much less likely, not
+impossible: the same key could reach any device with Python. It is a real barrier only for a key
+without admin, and even then a write key can reach a door through the indirect routes above if
+your automations allow it. Give a key only the scopes it needs (see
+[Settings](configuration.md#giving-each-key-its-own-permissions)), and give anything that reads text
+you do not control a read key. The step relies on Claude judging where a request came from.
 
 ## Running code
 
@@ -112,10 +176,12 @@ whether it worked, failed or was refused. Nothing ever deletes it. Each entry sa
 
 - when, to the second
 - which access key, by the name it has in `scopes.json` ("default" when there is no
-  `scopes.json`). The key itself is never written down
+  `scopes.json`, "unregistered" for a key the file does not name, "anonymous" for a call with no
+  key). The key itself is never written down
 - the tool and its arguments, including the full Python or script it ran, up to 64 KB of each
 - the outcome: done, failed (with the first 500 characters of the error), refused (with the
-  reason), or started in the background. A background run that outlives its call gets a second
+  reason), awaiting confirmation (held by the [confirm step](#the-confirm-step)), or started in the
+  background. A `confirm` that was refused is kept too, as refused. A background run that outlives its call gets a second
   entry when it finishes
 - how long it took.
 
