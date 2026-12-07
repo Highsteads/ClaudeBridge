@@ -10,6 +10,13 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.11 (2026-12-07)
+Found by running 3.12.10 on a real Indigo 2025.2 server, where everything else tried passed.
+
+- **Indigo's own sunrise and sunset schedules get a true answer.** `get_automation` on `_internal_sunrise_` or `_internal_sunset_` said the schedule was "not found in the database file (a very recent creation may not be flushed yet)". Indigo keeps those two in memory and never writes them to the file, so the reply now says that, and that they have no steps or conditions to read.
+
+Still 75 tools: 34 read, 20 write, 21 admin.
+
 ### 3.12.10 (2026-12-07)
 Wording only, from the audit of 3.12.9, and a mend to the tests. No filter is allowed or refused differently: 62,107 patterns were checked against 3.12.9 and every one got the same answer.
 

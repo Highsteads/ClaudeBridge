@@ -301,3 +301,43 @@ def test_script_scan_failure_degrades_with_a_note(store):
         "device", DEV_LAMP, include_server_check=False)
     assert result["success"] is True
     assert any("Script folder scan unavailable" in n for n in result["notes"])
+
+
+
+# ── Indigo's own schedules are not in the database file (3.12.11) ───────────
+
+def test_indigos_own_schedule_is_named_as_such(handler, monkeypatch):
+    monkeypatch.setattr(handler, "_lookup_name",
+                        lambda kind, eid: "_internal_sunrise_" if (kind, eid) == ("schedule", 754025948) else None)
+    eid, record, why = handler._resolve_structure("schedule", 754025948)
+    assert eid is None and record is None
+    assert "Indigo's own" in why and "_internal_sunrise_" in why
+    assert "flushed" not in why
+
+
+def test_an_ordinary_missing_id_keeps_the_not_flushed_reply(handler, monkeypatch):
+    monkeypatch.setattr(handler, "_lookup_name", lambda kind, eid: None)
+    _eid, _record, why = handler._resolve_structure("schedule", 754025948)
+    assert "may not be flushed yet" in why and "Indigo's own" not in why
+
+
+def test_a_live_object_with_an_ordinary_name_keeps_the_not_flushed_reply(handler, monkeypatch):
+    monkeypatch.setattr(handler, "_lookup_name", lambda kind, eid: "Bedtime")
+    _eid, _record, why = handler._resolve_structure("schedule", 754025948)
+    assert "may not be flushed yet" in why and "Indigo's own" not in why
+
+
+def test_a_name_lookup_that_fails_still_answers_not_found(handler, monkeypatch):
+    def boom(kind, eid):
+        raise RuntimeError("store has no names")
+    monkeypatch.setattr(handler, "_lookup_name", boom)
+    _eid, _record, why = handler._resolve_structure("schedule", 754025948)
+    assert "may not be flushed yet" in why
+
+
+def test_only_a_schedule_is_looked_up_by_name(handler, monkeypatch):
+    seen = []
+    monkeypatch.setattr(handler, "_lookup_name", lambda kind, eid: seen.append(kind) or "_internal_x")
+    _eid, _record, why = handler._resolve_structure("trigger", 754025948)
+    assert seen == [] and "may not be flushed yet" in why
+

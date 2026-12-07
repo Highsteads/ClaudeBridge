@@ -165,6 +165,24 @@ class AutomationDetailHandler(BaseToolHandler):
             record = structures.get(entity_id)
             if record is not None:
                 return entity_id, record, None
+            # Indigo keeps its own sunrise and sunset schedules in memory and
+            # never writes them to the database file, so "not flushed yet"
+            # would send the caller waiting for something that cannot come
+            # (seen on Indigo 2025.2, 07-12-2026).
+            live_name = None
+            if entity_type == "schedule":
+                try:
+                    live_name = self._lookup_name(entity_type, entity_id)
+                except Exception:
+                    # A name lookup that fails must not turn "not found"
+                    # into an error of its own.
+                    live_name = None
+            if live_name is not None and str(live_name).startswith("_internal_"):
+                return None, None, (
+                    f"{entity_type} {entity_id} ('{live_name}') is one of Indigo's own "
+                    f"schedules (sunrise and sunset). The server keeps it in memory and "
+                    f"does not write it to the database file, so it has no steps or "
+                    f"conditions to read")
             return None, None, (
                 f"{entity_type} {entity_id} not found in the database file "
                 f"(a very recent creation may not be flushed yet)")
