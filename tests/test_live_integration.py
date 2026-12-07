@@ -3,20 +3,28 @@
 # Filename:    test_live_integration.py
 # Description: End-to-end tests against the LIVE deployed plugin through the
 #              real stack (IWS HTTP + bearer auth + MCP handler) — the one
-#              thing unit tests cannot prove. Auto-skipped on machines without
-#              a live Indigo install (CI runners), so the suite stays portable.
-#              Asserts the live server agrees with the static registry: the
-#              "deployed == declared" check.
-# Author:      CliveS & Claude Fable 5; Claude Fable 5.1 (1.1)
-# Date:        10-06-2026 (1.1: 11-09-2026)
-# Version:     1.2
+#              thing unit tests cannot prove. OPT-IN: skipped unless
+#              CLAUDEBRIDGE_LIVE_TESTS=1 is set, because they read the first
+#              key in Indigo's secrets.json and talk to the plugin running the
+#              house. Asserts the live server agrees with the static registry:
+#              the "deployed == declared" check.
+# Author:      CliveS & Claude Fable 5; Claude Fable 5.1 (1.1); Claude Opus 5.5 (1.3)
+# Date:        10-06-2026 (1.1: 11-09-2026, 1.3: 07-12-2026)
+# Version:     1.3
+#
+# v1.3 (07-12-2026): opt-in. A plain `pytest -q` on the Indigo server used to
+#   read the real key and open sessions on the live plugin, and the version
+#   test failed between a version bump and the install. Nothing is read at
+#   import now, and every test compares only when the live plugin runs the
+#   bundle under test.
 #
 # v1.2 (23-09-2026): the registry comparisons now run only when the live plugin
 #   is running the bundle under test (the installed mcp_handler.py is the same
 #   file). Testing the repo ahead of a deploy — the spring clean removed ten
 #   tools the installed plugin still serves — used to fail on a difference the
-#   test exists to report AFTER deployment, not before it. When the suite runs
-#   against the installed bundle (conftest's default) nothing is skipped.
+#   test exists to report AFTER deployment, not before it. A local run tests the
+#   repo bundle (conftest's default); with CB_SP pointing at the installed
+#   bundle nothing is skipped.
 #
 # v1.1 (11-09-2026): since 2.26.0 the live tools/list also carries the tools
 #   other plugins provide (the Dashboards plugin's eight, here), each with
@@ -66,16 +74,36 @@ def _live_server_reachable():
         return False
 
 
-_TOKEN = _find_bearer_token()
+LIVE_SWITCH = "CLAUDEBRIDGE_LIVE_TESTS"
+
+
+def live_tests_wanted():
+    """True only when the person running the suite asked for the live tests."""
+    return os.environ.get(LIVE_SWITCH, "").strip() == "1"
+
+
 pytestmark = pytest.mark.skipif(
-    _TOKEN is None or not _live_server_reachable(),
-    reason="no live Indigo install / IWS not reachable — live tests skipped",
+    not live_tests_wanted(),
+    reason=(f"live tests are opt-in: set {LIVE_SWITCH}=1 to run them against the "
+            f"Claude Bridge plugin running on this Mac"),
 )
+
+_TOKEN_CACHE = {}
+
+
+def _token():
+    """The live key, read the first time a live test needs it (never at
+    import). Skips when there is no install or the web server is not up."""
+    if "token" not in _TOKEN_CACHE:
+        _TOKEN_CACHE["token"] = _find_bearer_token()
+    if _TOKEN_CACHE["token"] is None or not _live_server_reachable():
+        pytest.skip("no live Indigo install, or its web server is not reachable")
+    return _TOKEN_CACHE["token"]
 
 
 def _post_mcp(payload, session_id=None):
     headers = {
-        "Authorization": f"Bearer {_TOKEN}",
+        "Authorization": f"Bearer {_token()}",
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
@@ -113,6 +141,14 @@ def _require_live_runs_bundle_under_test():
 
 
 def test_live_initialize_reports_installed_version():
+    _require_live_runs_bundle_under_test()
+    # A version bump changes Info.plist alone: until it is installed, the live
+    # version is expected to differ, so that is a skip, not a failure.
+    installed_plist = os.path.join(os.path.dirname(installed_server_plugin()), "Info.plist")
+    repo_plist = os.path.join(os.path.dirname(SERVER_PLUGIN), "Info.plist")
+    if not filecmp.cmp(installed_plist, repo_plist, shallow=False):
+        pytest.skip("the installed Info.plist differs from the bundle under test - "
+                    "install, then re-run")
     body, headers = _post_mcp({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18",
@@ -161,7 +197,7 @@ def test_live_tools_list_matches_static_registry():
 
 def test_live_health_endpoint():
     req = urllib.request.Request(
-        _HEALTH_URL, headers={"Authorization": f"Bearer {_TOKEN}"})
+        _HEALTH_URL, headers={"Authorization": f"Bearer {_token()}"})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         health = json.loads(resp.read().decode())
     assert health["status"] == "ok"

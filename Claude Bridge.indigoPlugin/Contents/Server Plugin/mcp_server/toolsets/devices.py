@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..common import device_capabilities
 from ..common.paging import paged_reply, paging_args
 from ..common.state_filter import (REGEX_MAX_PATTERN, REGEX_MAX_VALUE,
-                                  REGEX_MAX_WIDE_REPEATS, check_conditions)
+                                  check_conditions)
 from ..common.indigo_device_types import DeviceTypeResolver, IndigoDeviceType, IndigoEntityType
 from ..registry import tool
 from ..tools.device_control.color_names import parse_color
@@ -134,10 +134,21 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
         return [{"id": d.get("id"), "name": d.get("name"),
                  "score": d.get("relevance_score")} for d in items[:5]]
 
+    def _named(items):
+        return ", ".join(f"'{d.get('name')}' (ID {d.get('id')})" for d in items[:3])
+
     wanted = (name or "").strip().lower()
     exact = [d for d in devices if str(d.get("name", "")).strip().lower() == wanted]
     if len(exact) == 1:
         return exact[0], None
+    if not exact:
+        # The same name written another way: case, a straight or curly
+        # apostrophe left out or put in, extra spaces ("Janes Lamp" for
+        # "Jane's Lamp"). Only a single such device counts (audit D6).
+        folded = [d for d in devices if _fold_name(d.get("name")) == _fold_name(name)]
+        if len(folded) == 1:
+            return folded[0], None
+        exact = folded
     if len(exact) > 1:
         return None, {"success": False,
                       "error": f"{len(exact)} devices are called '{name}'; "
@@ -153,7 +164,8 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
             return only, None
         return None, {"success": False,
                       "error": f"No device is called '{name}'. The nearest is "
-                               f"'{only.get('name')}' (score {score:.2f}), which is only a "
+                               f"'{only.get('name')}' (ID {only.get('id')}, score "
+                               f"{score:.2f}), which is only a "
                                f"loose match, so nothing was switched. Use its exact name "
                                f"or its device id if that is the one you mean.",
                       "candidates": _cands(confident)}
@@ -162,12 +174,24 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
         return None, {"success": False,
                       "error": f"No confident match for '{name}' (best: "
                                f"'{top.get('name')}' score="
-                               f"{(top.get('relevance_score') or 0):.2f})",
-                      "suggestions": [d.get("name") for d in devices[:3]]}
+                               f"{(top.get('relevance_score') or 0):.2f}). Nothing was "
+                               f"switched. The nearest: {_named(devices)}.",
+                      "suggestions": [d.get("name") for d in devices[:3]],
+                      "candidates": _cands(devices)}
     return None, {"success": False,
                   "error": f"'{name}' matches {len(confident)} devices; nothing "
-                           f"was switched. Use the full name or the device id.",
+                           f"was switched. Use the full name or the device id. The "
+                           f"nearest: {_named(confident)}.",
                   "candidates": _cands(confident)}
+
+
+def _fold_name(value: Any) -> str:
+    """A device name with case, apostrophes (straight or curly) and runs of
+    spaces folded away, for telling one name written two ways."""
+    text = str(value or "").casefold()
+    for mark in ("'", "\u2018", "\u2019", "\u02bc", "`"):
+        text = text.replace(mark, "")
+    return " ".join(text.split())
 
 
 _RESOLVE_TOP_K = 50
@@ -178,10 +202,11 @@ _REGEX_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. A regex ru
                f"{REGEX_MAX_PATTERN} characters, with no repeat inside a repeat such as "
                "(a+)+ (except inside a small bounded one, each round ending in a character "
                "the inner repeat cannot match, as in (\\d+\\.){3}\\d+), no repeated "
-               "alternation, no back-reference and at most "
-               f"{REGEX_MAX_WIDE_REPEATS} open-ended repeats such as .*; it searches "
-               f"the first {REGEX_MAX_VALUE} characters of each value. A pattern that "
-               "breaks these rules is refused.")
+               "alternation, no back-reference, and not many repeats of varying length "
+               "(*, +, ?, {m,n}) one after another: about two .* in a row is the limit, "
+               "and a repeat at the very end, or one followed by a character it cannot "
+               f"match (as in [a-z]+ ), does not count. It searches the first {REGEX_MAX_VALUE} "
+               "characters of each value. A pattern that breaks these rules is refused.")
 
 
 def _state_filter_refusal(state_filter) -> Optional[Dict[str, Any]]:

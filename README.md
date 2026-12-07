@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.12.5
+**Version:** 3.12.6
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,8 +53,26 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.6 (2026-12-07)
+Last numbered batch from the December review: webhooks, other plugins' tools, the proxy, client set-up and start-up, with the mends the audit of 3.12.5 asked for. 3.12.4 and 3.12.5 went out with this release, not by themselves.
+
+- **An error in a thread a script starts comes back in the reply.** 3.12.5 returned what such a thread printed but lost its traceback. A thread pool kept between runs now sends each run's output to that run, and a pool task's output follows the run that handed it over.
+- **The pattern check on `state_filter` now holds.** 3.12.4 refused nested repeats, but a row of repeats could still take seconds on one value. A pattern may not chain repeats of varying length whose possible lengths multiply past 500, so one `.*` in the middle is fine and two are refused: `.*door.*` works, `.*kitchen.*light` does not. A saved webhook that uses a refused pattern is flagged when it loads.
+- **Webhooks.** A webhook's URL is shown in full only in the reply that creates it, and by scheme and host everywhere else. What a webhook sends is checked for credentials first. A dwell condition looks at the device again before it sends. Deleting a device or variable switches off the webhooks that watched it. `webhook_create` says in plain words why it refused, and refuses conditions that can never fire.
+- **Deleting a variable says what goes with it**, as deleting a device does since 3.12.5: the refusal names the triggers watching it and the reply lists what went.
+- **Another plugin's tool that runs past its time limit** replies `status: "running"` with a `call_id`, and the change log records the late outcome, where the call used to be reported as failed while it carried on.
+- **Names.** A device name that differs only by case, apostrophes or spacing switches the device again ("Janes Lamp" for "Jane's Lamp"). Anything looser is refused, and the refusal gives the nearest names with their ids.
+- **On and off wait half a second for the device to confirm**, as before 3.12.5, not a full second. A plugin action that hangs no longer queues every later action to that plugin: after two seconds a later call is told the plugin is still busy.
+- **Client set-up.** The Claude Code settings entry is added once, and if you remove it the plugin does not put it back. The dotfiles are replaced in one step and keep their permissions. A start that cannot read a key keeps the key the deployed proxy already has. An https entry keeps the certificate's host name, and an IPv6 address gets its brackets.
+- **The proxy** waits through a 404 or 502 while the plugin restarts, so a plugin that really is disabled takes up to 45 seconds to be reported. It answers malformed input with a proper JSON-RPC error and reads the key again once after a 401. A 5xx reply to a call that changes something says the call may still have run.
+- **Start-up and settings.** A healthy start logs one line saying how many tools are served and where. A Configure save with warnings says how many, where it used to say "successfully", and names any device dropped from the confirm list. The clean-up of retired settings removes only the 18 keys it knows and logs their names.
+- **`home_status` says "unit unknown"** for a power figure whose unit it cannot tell, where it guessed watts. `energy_history` leaves out today's figures when it cannot date them and says why.
+- **The live tests are opt-in.** The suite no longer calls a running Claude Bridge unless `CLAUDEBRIDGE_LIVE_TESTS=1` is set.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.5 (2026-12-07)
-Fourth batch from the December review, with the mends the audit of 3.12.4 asked for. 3.12.4 went out with this release, not by itself.
+Fourth batch from the December review, with the mends the audit of 3.12.4 asked for. It was not released by itself: 3.12.4 and this one went out with 3.12.6.
 
 - **What a script prints from a thread it starts reaches the reply again.** 3.12.4 captured only the run's own thread and lost the rest. A thread started by the run now inherits its capture, and another plugin thread's output still stays out.
 - **Masking reaches Indigo's own containers.** A password nested inside a device's settings was skipped, because Indigo's dictionaries and lists are not Python's. A login inside a URL (`user:pass@`), a cookie, a one-time code and a value held as bytes are masked too.
@@ -72,7 +90,7 @@ Fourth batch from the December review, with the mends the audit of 3.12.4 asked 
 Still 75 tools, 34 of them read-only.
 
 ### 3.12.4 (2026-12-07)
-Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up. It was not released by itself and went out with 3.12.5.
+Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up. It was not released by itself and went out with 3.12.6.
 
 - **The tool explorer opens in a browser again.** 3.12.3 refused it on any install with a `scopes.json`, because a browser sends no key. It now refuses only a key that has no scopes.
 - **A key may hold 200 sessions**, up from the 32 of 3.12.3, which was too few for a house that runs many assistants on one key. Past 200 the one unused for longest goes. Callers with no key share one rate-limit count, so opening a new session no longer brings a fresh allowance.
@@ -85,22 +103,6 @@ Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 
 - **Running scripts.** What a run prints is captured for that run alone, so another thread's output cannot land in the reply. `run_script` puts back the search path, the working folder and the socket timeout when it ends, and its description now says that modules a script imports stay loaded between runs. Only the key that started a background run can collect its result.
 - **Script files.** Content that is not text is refused before any backup is made, a failed write leaves no temporary file behind, a script's backups stay together whatever spelling the caller used, and an archived script never replaces an earlier archive. `log_message` refuses a level it does not know.
 - **Smaller things**: the read cache holds at most 500 answers, the menu-item tools clear it, a folder whose name is all digits can be chosen by name, `zwave start_optimize` refuses a device id of false, and a `change_log` search with `since` reads only as far back as it needs.
-
-Still 75 tools, 34 of them read-only.
-
-### 3.12.3 (2026-12-07)
-Access keys, the change log and the request handling, from the same review as 3.12.2.
-
-- **A bad edit to `scopes.json` can no longer widen anyone's access.** A reload that failed part way kept the old list of keys but could take a new default from the broken file, and one slip there gave every unlisted key admin while the log said the old rules were kept. The file is now checked whole before anything changes, and a broken one changes nothing. If the file disappears while the plugin is running, the last good rules stay and the log says so.
-- **A key listed without scopes gets none.** It used to fall through to the default, which on a file with no `default_scopes` meant admin. A placeholder left in the file (`REPLACE_WITH...`) is refused as a key.
-- **A key with no scopes sees nothing**, where it could still read the tool list, the prompts and the explorer page.
-- **A malformed entry no longer puts part of the key in the log.** It used to put the first eight characters of the key in the event log. Entries are now named by their name or their place in the file.
-- **With no `scopes.json`, the log says what that means**: every key in Indigo's own list has admin. It says so as a warning at every start.
-- **`change_log` no longer shows a read-only key what an admin call ran.** A key without admin still sees the time, the key name, the tool and the outcome of every entry, but not the arguments or error text of an admin call, which could hold a script or an email.
-- **The change log records the refusals it said it did**: a write or admin call turned away for its arguments, by the delete setting or by the rate limit. An entry that could not be written is counted and reported in the next one, and in `/health` for an admin key. A search that matches nothing stops after 20,000 lines and says it stopped.
-- **Requests.** A tool call sent without an id no longer runs. Reading a resource that does not exist is an error, where it came back as a success with an error inside. Resource reads and prompts count against the rate limit. Each key may hold 32 sessions, and a new one past that drops only that key's own least recently used.
-- **`/health` and `/explorer` refuse a request from another web page**, as `/mcp` already did, and an internal error shows a reference in place of the error text.
-- **Other plugins' tools can declare themselves destructive** with `"destructive": true` in the manifest. Such a tool then needs the delete setting and `confirm=true`, like a built-in delete.
 
 Still 75 tools, 34 of them read-only.
 

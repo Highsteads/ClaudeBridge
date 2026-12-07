@@ -6,8 +6,8 @@
 #                  /Library/Application Support/Perceptive Automation/IndigoSecrets.py
 #              It is NEVER committed to git. Keep a backup in a password manager.
 # Author:      CliveS & Claude Opus 4.8
-# Date:        04-07-2026
-# Version:     1.1
+# Date:        07-12-2026
+# Version:     1.2
 
 # ============================================================
 # HOW THIS FILE WORKS
@@ -60,8 +60,10 @@
 # Required by: SigenEnergyManager (Kraken account economics) + the
 #              octopus_tracker_rate.py rate script
 # ============================
-OCTOPUS_API_KEY = "sk_live_..."
-OCTOPUS_ACCOUNT = "A-XXXXXXXX"
+# Every value in this template is blank on purpose: a placeholder copied over
+# unchanged would be read as a real value and win over the plugin's own dialog.
+OCTOPUS_API_KEY = ""        # e.g. "sk_live_..."
+OCTOPUS_ACCOUNT = ""        # e.g. "A-XXXXXXXX"
 OCTOPUS_MPAN    = ""
 OCTOPUS_SERIAL  = ""
 
@@ -217,8 +219,10 @@ CLAUDEBRIDGE_PG_PASSWORD = ""
 # Indigo REST API client config
 # Required by: Dashboards plugin (HTML pages served from IWS).
 # INDIGO_URL     - server URL the browser dashboards talk to.
-# INDIGO_API_KEY - Bearer token for /v2/api requests. Same value as
-#                  CLAUDEBRIDGE_BEARER_TOKEN (Indigo's first secrets.json entry).
+# INDIGO_API_KEY - Bearer token for /v2/api requests. If Claude Bridge uses a
+#                  scopes.json, give this its own key from secrets.json rather
+#                  than reusing CLAUDEBRIDGE_BEARER_TOKEN, so each can be
+#                  limited or withdrawn without breaking the other.
 # Leave blank to be prompted for them on first page visit.
 # ============================
 INDIGO_URL     = ""
@@ -256,7 +260,7 @@ DAHUA_CAM_IPS = []                          # e.g. ["192.168.x.10", "192.168.x.1
 ECOWITT_PASSKEY = ""
 
 # UniFi UDR / Network controller (read-only diagnostics)
-UNIFI_HOST     = "192.168.1.1"
+UNIFI_HOST     = ""          # e.g. "192.168.1.1"
 UNIFI_USERNAME = ""
 UNIFI_PASSWORD = ""
 

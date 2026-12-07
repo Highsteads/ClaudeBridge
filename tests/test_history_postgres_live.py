@@ -8,8 +8,11 @@
 #                CB_TEST_PG_PORT=55432 CB_TEST_PG_PASSWORD=... python3 -m pytest \
 #                    tests/test_history_postgres_live.py
 #
-#              Also CB_TEST_PG_HOST (127.0.0.1), CB_TEST_PG_USER (postgres),
-#              CB_TEST_PG_DATABASE (indigo_history, which must exist) and
+#              CB_TEST_PG_DATABASE must name a throwaway database, which must
+#              exist: the test changes its time zone setting, so it refuses
+#              the SQL Logger's own name (indigo_history) and a host that is
+#              not this Mac. Also CB_TEST_PG_HOST (127.0.0.1),
+#              CB_TEST_PG_USER (postgres) and
 #              CB_TEST_INDIGO_BASE (the Indigo install folder holding the SQL
 #              Logger plugin; found automatically on an Indigo server).
 #              The server must accept MD5 or password login: the SQL Logger's
@@ -20,8 +23,8 @@
 #              the logger's ts carries no zone and is the part most likely to
 #              be read wrong: the answers must not depend on it.
 # Author:      CliveS & Claude Sonnet 5.5
-# Date:        19-10-2026
-# Version:     1.0
+# Date:        19-10-2026 (1.1: 07-12-2026)
+# Version:     1.1
 
 import glob
 import os
@@ -29,13 +32,33 @@ from datetime import datetime, timedelta
 
 import pytest
 
-PORT = os.environ.get("CB_TEST_PG_PORT")
-pytestmark = pytest.mark.skipif(not PORT, reason="set CB_TEST_PG_PORT to a PostgreSQL server")
+_LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
+
+def target_problem(env):
+    """Why this environment names no safe target, or None. The test runs
+    ALTER DATABASE on what it is given, so it never runs against the SQL
+    Logger's own database or a server on another machine."""
+    if not env.get("CB_TEST_PG_PORT"):
+        return "set CB_TEST_PG_PORT to a PostgreSQL server"
+    database = env.get("CB_TEST_PG_DATABASE", "")
+    if not database:
+        return "set CB_TEST_PG_DATABASE to a throwaway database made for this test"
+    if database.lower() == "indigo_history":
+        return "CB_TEST_PG_DATABASE is indigo_history, the SQL Logger's own database: use a throwaway one"
+    if env.get("CB_TEST_PG_HOST", "127.0.0.1") not in _LOOPBACK:
+        return "CB_TEST_PG_HOST must be this Mac (127.0.0.1, ::1 or localhost)"
+    return None
+
+
+_PROBLEM = target_problem(os.environ)
+pytestmark = pytest.mark.skipif(_PROBLEM is not None, reason=_PROBLEM or "")
+
+PORT = os.environ.get("CB_TEST_PG_PORT")
 HOST = os.environ.get("CB_TEST_PG_HOST", "127.0.0.1")
 USER = os.environ.get("CB_TEST_PG_USER", "postgres")
 PASSWORD = os.environ.get("CB_TEST_PG_PASSWORD", "")
-DATABASE = os.environ.get("CB_TEST_PG_DATABASE", "indigo_history")
+DATABASE = os.environ.get("CB_TEST_PG_DATABASE", "")
 
 ZONES = ["Europe/London", "Pacific/Auckland", "America/New_York"]
 
@@ -73,9 +96,23 @@ def pg(request, tmp_path, monkeypatch):
     admin = driver(host=HOST, port=int(PORT), user=USER, password=PASSWORD, database=DATABASE)
     admin.execute(f"ALTER DATABASE {DATABASE} SET timezone = '{request.param}'")
     admin.close()
-    # A new connection now writes and reads in the chosen zone, as the logger's would.
-    db = driver(host=HOST, port=int(PORT), user=USER, password=PASSWORD, database=DATABASE)
+    db = None
+    try:
+        # A new connection now writes and reads in the chosen zone, as the logger's would.
+        db = driver(host=HOST, port=int(PORT), user=USER, password=PASSWORD, database=DATABASE)
+        yield from _pg_env(request, tmp_path, monkeypatch, mod, pgh, db, driver, base)
+    finally:
+        # Put the zone back even when setup fails part way.
+        if db is None:
+            db = driver(host=HOST, port=int(PORT), user=USER, password=PASSWORD,
+                        database=DATABASE)
+        for table in ("device_history_9001", "device_history_9002", "variable_history_9001"):
+            db.execute(f"DROP TABLE IF EXISTS {table}")
+        db.execute(f"ALTER DATABASE {DATABASE} RESET timezone")
+        db.close()
 
+
+def _pg_env(request, tmp_path, monkeypatch, mod, pgh, db, driver, base):
     for table in ("device_history_9001", "device_history_9002", "variable_history_9001"):
         db.execute(f"DROP TABLE IF EXISTS {table}")
     db.execute('CREATE TABLE device_history_9001 (id integer primary key generated always as '
@@ -115,11 +152,6 @@ def pg(request, tmp_path, monkeypatch):
     e.mod, e.pgh, e.db, e.driver, e.zone = mod, pgh, db, driver, request.param
     e.handler = mod.PluginDevToolsHandler(data_provider=None)
     yield e
-
-    for table in ("device_history_9001", "device_history_9002", "variable_history_9001"):
-        db.execute(f"DROP TABLE IF EXISTS {table}")
-    db.execute(f"ALTER DATABASE {DATABASE} RESET timezone")
-    db.close()
 
 
 def test_rows_come_back_with_the_right_local_times_whatever_the_servers_zone(pg):

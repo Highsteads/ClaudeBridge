@@ -26,6 +26,22 @@ has installed, point `CB_SP` at its `Server Plugin` folder:
 CB_SP="/Library/Application Support/Perceptive Automation/Indigo 2025.2/Plugins/Claude Bridge.indigoPlugin/Contents/Server Plugin" python3 -m pytest -q
 ```
 
+Two groups of tests talk to something real, and both are skipped unless you
+ask for them, so an ordinary run never touches a house:
+
+- `tests/test_live_integration.py` reads the first key in Indigo's
+  `secrets.json` and calls the Claude Bridge plugin that is running. Set
+  `CLAUDEBRIDGE_LIVE_TESTS=1` to run it. Each test skips until the installed
+  plugin runs the bundle under test, so it says nothing between a version bump
+  and the install.
+- `tests/test_history_postgres_live.py` needs a throwaway PostgreSQL database:
+  set `CB_TEST_PG_PORT` and `CB_TEST_PG_DATABASE` (see the file's header). It
+  refuses the SQL Logger's own database, `indigo_history`, and any server that
+  is not on this Mac.
+
+Every test also runs with `HOME` pointed at an empty scratch folder, so none
+can read or change your own `~/.mcp.json` or `~/.claude/settings.json`.
+
 Lint (errors only — undefined names, unused imports; no style policing):
 
 ```bash

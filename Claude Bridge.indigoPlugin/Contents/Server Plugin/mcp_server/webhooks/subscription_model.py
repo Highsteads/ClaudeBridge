@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from ..security.egress_guard import display_url
 from .event_model import new_event_id
 
 # Body-size guards: refuse to deliver an oversized payload rather than truncate it.
@@ -28,6 +29,33 @@ MAX_MAX_BODY_BYTES = 1024 * 1024
 # Consecutive failed EVENTS before a subscription auto-quarantines itself. The
 # dispatcher records one failure per event, after its last retry.
 QUARANTINE_AFTER = 5
+# Longest dwell a subscription may ask for (7 days). threading.Timer dies on a
+# value past TIMEOUT_MAX, and a dwell of weeks is a mistake anyway.
+MAX_DWELL_SECONDS = 7 * 24 * 3600
+
+
+def optional_whole_number(value: Any, name: str, minimum: int = 1,
+                          maximum: Optional[int] = None) -> Optional[int]:
+    """None for absent, else a whole number in range; ValueError otherwise.
+    A stored record goes through this too, so a hand-edited "600" or 1e12
+    cannot reach a timer as a string or an overflow."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"{name} must be a whole number, got {value!r}")
+        value = int(value)
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+    if number < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {number}")
+    if maximum is not None and number > maximum:
+        raise ValueError(f"{name} may be at most {maximum}, got {number}")
+    return number
 
 
 def _now_iso() -> str:
@@ -77,9 +105,12 @@ class Subscription:
     def to_dict(self, include_secrets: bool = False) -> Dict[str, Any]:
         """Serialise. With include_secrets=False (default) the bearer token is
         redacted and the signing key omitted — safe for tool output and the web UI."""
+        # For many receivers (Slack, Discord, IFTTT) the path or query of the
+        # URL IS the credential, so the display form shows the scheme and host
+        # only. The full URL is kept on disk and shown once, at create.
         d = {
             "subscription_id": self.subscription_id,
-            "webhook_url": self.webhook_url,
+            "webhook_url": self.webhook_url if include_secrets else display_url(self.webhook_url),
             "entity_type": self.entity_type,
             "entity_id": self.entity_id,
             "conditions": self.conditions,
@@ -141,8 +172,9 @@ class Subscription:
             entity_id=entity_id,
             auth_token=d.get("auth_token", ""),
             verify_ssl=bool(d.get("verify_ssl", True)),
-            duration_seconds=d.get("duration_seconds"),
-            max_fires=d.get("max_fires"),
+            duration_seconds=optional_whole_number(d.get("duration_seconds"), "duration_seconds",
+                                                  maximum=MAX_DWELL_SECONDS),
+            max_fires=optional_whole_number(d.get("max_fires"), "max_fires"),
             max_body_bytes=int(d.get("max_body_bytes", DEFAULT_MAX_BODY_BYTES)),
             description=d.get("description", ""),
             # A corrupt scoped id fails closed regardless of the stored flag.

@@ -3,6 +3,7 @@ State filtering utilities for Indigo entities.
 """
 
 from typing import Dict, List, Any, Optional
+import math
 import re
 
 try:                                    # Python 3.11 and later
@@ -14,15 +15,31 @@ except ImportError:                     # pragma: no cover - older Pythons
 # server thread, and Python's re has no time limit. So a pattern is checked
 # before it is used: short, no repeat inside a repeat ("(a+)+") except inside a
 # small bounded one whose rounds end in a fixed character ("(\d+\.){3}"), no repeated
-# alternation ("(a|ab)*"), no back-reference, at most two wide repeats, and
-# only the first REGEX_MAX_VALUE characters of a value are searched. That
-# keeps the worst case to about a millisecond a device.
+# alternation ("(a|ab)*"), no back-reference, and a limit on how many ways its
+# repeats can share out the text (below). Only the first REGEX_MAX_VALUE
+# characters of a value are searched.
+#
+# The share-out limit (audit D4, 07-12-2026). A repeat whose length can vary
+# (*, +, ?, {m,n} with m < n) is a choice the engine may have to revisit when
+# a later part fails. Repeats in a row multiply: a{0,10} seven times then b
+# offered 11**7 ways to split one value and took 3 s. So every such repeat
+# counts for (span + 1), the number of lengths it can take, with two
+# exceptions: the pattern's very last item counts for nothing (nothing after
+# it can fail), and a repeat of one character kind followed by a character it
+# can never match ("[a-z]+ ", "colou?r") counts for two, as it can end in only
+# one place but still scans to find it. Alternatives count for their sum. A
+# pattern whose product is above REGEX_MAX_SPLITS is refused (the product is
+# also capped by the number of ways k lengths can sum to at most
+# REGEX_MAX_VALUE, which only matters for long rows of short repeats). The
+# limit is set by measurement, not proof from first principles:
+# tests/test_regex_bound.py generates thousands of patterns inside the rule and
+# times each against adversarial 200-character values, and none may take
+# 50 ms. A sweep of 90,000 such patterns found the slowest at about 18 ms on a
+# development Mac; at a limit of 1000 the slowest took 35 ms. In practice one .*
+# in the middle of a pattern is allowed and two are not.
 REGEX_MAX_PATTERN = 100
 REGEX_MAX_VALUE = 200
-REGEX_MAX_WIDE_REPEATS = 2
-_WIDE = 10                              # a repeat allowing more than this is "wide"
-
-
+REGEX_MAX_SPLITS = 500
 _SMALL_OUTER = 16                       # (x){n,m} with m at most this may hold a delimited repeat
 _UNCHECKABLE = ("the regex pattern could not be checked, so it is refused; write it "
                 "without atomic groups or other rare constructs")
@@ -78,25 +95,33 @@ def _regex_problem(pattern: Any) -> Optional[str]:
     except Exception:
         return _UNCHECKABLE
     state = tree.state
-    wide = [0]
     nested = "a repeat inside a repeat, such as (a+)+, can take minutes to run"
+    refused: List[str] = []
+
+    def splits(prod: int, count: int) -> int:
+        return min(prod, math.comb(REGEX_MAX_VALUE + count, count))
 
     # inside: False (no repeat around), "bounded" (only small bounded repeats
     # around, such as {3}), or True (an open-ended or large repeat around).
-    def walk(items, inside):
+    # Returns (product of span+1, number of counted repeats) for the items.
+    def walk(items, inside, top=False):
         items = list(items)
+        prod, count = 1, 0
         for index, (op, arg) in enumerate(items):
             name = str(op)
+            if refused:
+                break
             if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
                 low, high, body = arg
                 open_ended = high is _re_parser.MAXREPEAT
                 many = open_ended or high > 1
                 if many and inside is True:
-                    return nested
-                if many and inside == "bounded" and not _delimited(items, index, state):
-                    return nested
-                if open_ended or high > _WIDE:
-                    wide[0] += 1
+                    refused.append(nested)
+                    break
+                delimited = _delimited(items, index, state)
+                if many and inside == "bounded" and not delimited:
+                    refused.append(nested)
+                    break
                 if not many:
                     child = inside
                 elif inside == "bounded":
@@ -105,33 +130,49 @@ def _regex_problem(pattern: Any) -> Optional[str]:
                     child = "bounded"
                 else:
                     child = True
-                why = walk(body, child)
-                if why:
-                    return why
+                b_prod, b_count = walk(body, child)
+                top_high = REGEX_MAX_VALUE if open_ended else min(high, REGEX_MAX_VALUE)
+                rounds = max(top_high, 1)
+                r_prod = min(b_prod ** rounds, 10 ** 12)
+                r_count = b_count * rounds
+                variable = top_high > low
+                last = top and index == len(items) - 1
+                if variable and not last:
+                    # A delimited repeat ends in one place on each path, but
+                    # still scans to find it, so it counts double, not span.
+                    factor = 2 if delimited else top_high - low + 1
+                    r_prod = min(r_prod * factor, 10 ** 12)
+                    r_count += 1
+                prod, count = min(prod * r_prod, 10 ** 12), count + r_count
             elif name == "BRANCH":
                 if inside:
-                    return "a repeated alternation, such as (a|ab)*, can take minutes to run"
+                    refused.append("a repeated alternation, such as (a|ab)*, can take "
+                                   "minutes to run")
+                    break
+                alt_prod, alt_count = 0, 0
                 for alt in arg[1]:
-                    why = walk(alt, inside)
-                    if why:
-                        return why
+                    a_prod, a_count = walk(alt, inside)
+                    alt_prod, alt_count = alt_prod + a_prod, max(alt_count, a_count)
+                prod, count = min(prod * alt_prod, 10 ** 12), count + alt_count
             elif name in ("GROUPREF", "GROUPREF_EXISTS"):
-                return "back-references are not allowed in a regex filter"
+                refused.append("back-references are not allowed in a regex filter")
+                break
             elif name in ("SUBPATTERN", "ATOMIC_GROUP", "ASSERT", "ASSERT_NOT"):
                 # An atomic group's argument is the group's items themselves;
                 # the others carry them last.
                 body = arg if name == "ATOMIC_GROUP" else arg[-1]
-                why = walk(body, inside)
-                if why:
-                    return why
-        return None
+                last = top and index == len(items) - 1 and name == "SUBPATTERN"
+                g_prod, g_count = walk(body, inside, top=last)
+                prod, count = min(prod * g_prod, 10 ** 12), count + g_count
+        return prod, count
 
-    why = walk(tree, False)
-    if why:
-        return why
-    if wide[0] > REGEX_MAX_WIDE_REPEATS:
-        return (f"a regex pattern may have at most {REGEX_MAX_WIDE_REPEATS} open-ended "
-                f"repeats such as .* or +")
+    prod, count = walk(tree, False, top=True)
+    if refused:
+        return refused[0]
+    if splits(prod, count) > REGEX_MAX_SPLITS:
+        return ("the regex pattern has too many repeats whose length can vary (*, +, ? "
+                "or {m,n}) one after another, which can take seconds to run; use fewer, "
+                "or anchor them with a fixed character after each, as in [a-z]+ ")
     return None
 
 

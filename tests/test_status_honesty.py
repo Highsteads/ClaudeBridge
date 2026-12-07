@@ -113,15 +113,16 @@ def test_variable_guess_ignores_kwh_totals(tmp_path, monkeypatch):
 
 # ── 34: the daily figures carry their own date ──────────────────────────────
 
-def _energy(tmp_path, monkeypatch, states):
+def _energy(tmp_path, monkeypatch, states, whole=False):
     monkeypatch.setattr(eth, "indigo", _fake_indigo([_inverter(states)]))
     path = tmp_path / "daily_history.json"
     path.write_text("[]", encoding="utf-8")
     monkeypatch.setattr(eth, "_daily_history_path", lambda: str(path))
     handler = object.__new__(eth.EnergyToolsHandler)
     handler.logger, handler.tool_name = _LOG, "energy_tools"
-    return dispatch_tool(tmp_path, "energy_history", {"days": 2},
-                         energy_tools_handler=handler)["today_so_far"]
+    reply = dispatch_tool(tmp_path, "energy_history", {"days": 2},
+                          energy_tools_handler=handler)
+    return reply if whole else reply["today_so_far"]
 
 
 def test_yesterdays_daily_figures_are_not_labelled_today(tmp_path, monkeypatch):
@@ -137,9 +138,12 @@ def test_todays_daily_figures_are_today(tmp_path, monkeypatch):
     assert live["date"] == today and "stale" not in live
 
 
-def test_figures_with_no_date_are_not_labelled_today(tmp_path, monkeypatch):
-    live = _energy(tmp_path, monkeypatch, {"pvDailyKwh": 3.0})
-    assert live["date"] is None and live["stale"] is True
+def test_figures_with_no_date_are_left_out_with_the_reason(tmp_path, monkeypatch):
+    # Audit D12: today_so_far.date is never null; undated figures are left
+    # out and the reply says why.
+    reply = _energy(tmp_path, monkeypatch, {"pvDailyKwh": 3.0}, whole=True)
+    assert "today_so_far" not in reply
+    assert "dailyFiguresDate" in reply["today_so_far_note"]
 
 
 # ── 129: no all-clear over a lock nobody could read ─────────────────────────

@@ -70,7 +70,7 @@ except Exception:
     pass
 ```
 
-Keep the handler quick: it runs on your plugin's single callback thread, so a slow tool freezes your own plugin, and a call that overruns its timeout is abandoned and reported to the AI as a timeout. Never call back into Claude Bridge from a tool handler with `waitUntilDone=True`, or the two plugins would wait on each other for ever. A client that was already connected sees a new provider's tools only when it starts a fresh session, because MCP clients cache the tool list at connect. The [Dashboards plugin](https://github.com/Highsteads/Dashboards) is a complete worked example, eight tools with tests.
+Keep the handler quick: it runs on your plugin's single callback thread, so a slow tool freezes your own plugin, and a call that overruns its timeout is not waited for any longer, but it may still finish. The AI is told so, with a `call_id` and `"status": "running"`, and warned not to try again before checking. When the call does finish, Claude Bridge logs how it ended under that `call_id` and records it in the `change_log` tool's list, so the AI can find out whether it worked. Never call back into Claude Bridge from a tool handler with `waitUntilDone=True`, or the two plugins would wait on each other for ever. A client that was already connected sees a new provider's tools only when it starts a fresh session, because MCP clients cache the tool list at connect. The [Dashboards plugin](https://github.com/Highsteads/Dashboards) is a complete worked example, eight tools with tests.
 
 The Dashboards plugin's own notes on building a provider — what the manifest contract looks like
 from the plugin's side, and the traps met on the way — are on

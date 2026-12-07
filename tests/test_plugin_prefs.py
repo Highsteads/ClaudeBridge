@@ -103,7 +103,7 @@ def test_nothing_is_removed_when_the_dialog_cannot_be_read(tmp_path):
     assert prefs == before
 
 
-def test_startup_purges_and_logs_a_count_never_a_value(monkeypatch):
+def test_startup_purges_and_logs_the_names_never_a_value(monkeypatch):
     mod, p = _plugin()
     p.pluginVersion = "test"
     p.allow_destructive_delete = False
@@ -125,13 +125,12 @@ def test_startup_purges_and_logs_a_count_never_a_value(monkeypatch):
     assert not set(LIVE_ORPHANS) & set(p.pluginPrefs)
     purge_lines = [line for line in rec.lines if "Removed" in line]
     assert purge_lines == [f"Removed {len(LIVE_ORPHANS)} stored setting(s) left over "
-                           f"from Configure fields that no longer exist"]
+                           f"from Configure fields that no longer exist: "
+                           f"{', '.join(sorted(LIVE_ORPHANS))}"]
     text = "\n".join(rec.lines)
     for value in LIVE_ORPHANS.values():
         if isinstance(value, str) and len(value) > 3:
             assert value not in text, "a stored value reached the log"
-    for key in LIVE_ORPHANS:
-        assert key not in text
 
 
 @pytest.mark.parametrize("stored,default,expected", [

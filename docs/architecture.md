@@ -142,6 +142,8 @@ The whole test suite runs without an Indigo install — `tests/conftest.py` stub
 `indigo` module and tests the bundle in the repo, so `python3 -m pytest -q` from the repo root
 is all it takes — plus a lint pass and a check that the
 generated [tool reference](tools.md) and every tool count in the docs match the code. CI runs
-all of it on every push.
+all of it on every push. The few tests that talk to a running plugin or a real PostgreSQL server
+are skipped unless you ask for them (`CLAUDEBRIDGE_LIVE_TESTS=1` for the live plugin), so an
+ordinary run never touches a house.
 [CONTRIBUTING](https://github.com/Highsteads/ClaudeBridge/blob/main/CONTRIBUTING.md) has the
 commands and the recipe for adding a tool, which is one decorated function.

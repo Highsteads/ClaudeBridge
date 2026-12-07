@@ -50,7 +50,7 @@ The plugin keeps a permanent record of every request that needs a write or admin
 
 - **Recent answers are kept for a short while.** When Claude asks the same question twice within a minute, the plugin answers from memory. When something changes — through Claude or in Indigo — it drops the answers that change affects, so Claude does not see an out-of-date state. **Read-cache TTL** in the settings sets the minute.
 - **Search uses its own index** of every device, variable and action group. Adding, removing, renaming or moving one is picked up by the next search, and the whole index is rebuilt every five minutes. The states a search shows can be up to five minutes old, so Claude asks for the device itself when it needs a live reading.
-- **Long script runs carry on in the background.** A script, or a block of Python, that takes longer than a few seconds keeps running while Claude gets a ticket to collect the result with. The web server is never held up waiting for it, so your control pages and dashboards carry on working. A finished result is kept for ten minutes.
+- **Long script runs carry on in the background.** A script, or a block of Python, that takes longer than a few seconds keeps running while Claude gets a ticket to collect the result with. Claude Bridge does not wait more than a few seconds for it, though a call into another plugin can still hold Indigo's web server briefly. A finished result is kept for ten minutes.
 - **Each key has a limit** — 120 requests a minute and 5,000 a day, ten times that for a key with admin, which means every key when there is no `scopes.json`.
 
 ## Tools from other plugins

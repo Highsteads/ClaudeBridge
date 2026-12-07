@@ -4,7 +4,7 @@
 # Description: Shared pytest fixtures/path-wiring for the Claude Bridge test suite.
 # Author:      CliveS & Claude Opus 4.8
 # Date:        06-06-2026 (shared doubles and plugin loader added 24-09-2026)
-# Version:     1.1
+# Version:     1.2
 #
 # The suite imports the plugin's own modules from the REPO bundle next to this
 # folder, so a local run tests the code about to be committed. Set CB_SP to a
@@ -16,6 +16,8 @@ import os
 import sys
 import types
 from unittest.mock import MagicMock
+
+import pytest
 
 REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
 REPO_SERVER_PLUGIN = os.path.join(REPO_ROOT, "Claude Bridge.indigoPlugin", "Contents", "Server Plugin")
@@ -79,6 +81,14 @@ def _install_indigo_stub() -> None:
 
 
 _install_indigo_stub()
+
+
+@pytest.fixture(autouse=True)
+def _scratch_home(tmp_path_factory, monkeypatch):
+    """Every test runs with HOME pointed at an empty scratch folder, so no test
+    can read or write the real ~/.mcp.json, ~/.claude/settings.json or any
+    other dotfile, whatever it calls."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
 
 
 def call_tool(ctx, tool_name, /, **args):

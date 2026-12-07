@@ -17,6 +17,7 @@ Tools:
 """
 
 import logging
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -326,9 +327,30 @@ class HomeStatusHandler(BaseToolHandler):
             if "energy" in active:
                 snap        = self._sigen_snapshot()
                 energy_vars = snap.get("variables", {})
-                soc = solar_w = grid_w = decision = tariff = None
-                # Every power figure is held in watts. A variable whose name
-                # says kW (and not kWh) is converted as it is read.
+                soc = decision = tariff = None
+                # Each power figure is kept with its unit: "W", "kW" or
+                # "unknown" (audit D8). A unit is taken only from evidence,
+                # a unit in the state or variable name; a figure whose unit
+                # cannot be told is shown as it reads, never converted.
+                solar = grid = None         # (value, unit)
+
+                def _unit_of(name):
+                    """The power unit a name states, None for a kWh total."""
+                    low = name.lower()
+                    if "kwh" in low:
+                        return None
+                    if "kw" in low:
+                        return "kW"
+                    if "watt" in low or re.search(r"(^|[_\-\s])w$", low):
+                        return "W"
+                    return "unknown"
+
+                def _state_reading(states, *keys):
+                    for key in keys:
+                        value = _first(states, key)
+                        if value is not None:
+                            return value, _unit_of(key)
+                    return None
 
                 for dev_key in snap:
                     if dev_key == "variables":
@@ -344,64 +366,65 @@ class HomeStatusHandler(BaseToolHandler):
                     # SigenEnergyManager's names first (pvPowerWatts and
                     # gridPowerWatts, + import / - export); the older names
                     # stay as fallbacks for other energy plugins.
-                    if solar_w is None:
-                        solar_w = _first(states, "pvPowerWatts", "pvPower", "solarPower",
-                                         "pvWatts")
-                    if grid_w is None:
-                        grid_w = _first(states, "gridPowerWatts", "gridPower", "gridWatts")
+                    if solar is None:
+                        solar = _state_reading(states, "pvPowerWatts", "pvPower", "solarPower",
+                                               "pvWatts")
+                    if grid is None:
+                        grid = _state_reading(states, "gridPowerWatts", "gridPower", "gridWatts")
 
-                def _var_watts(name_lower, value):
-                    """A power variable's reading in watts, or None. A name holding
+                def _var_reading(name_lower, value):
+                    """A power variable's (value, unit), or None. A name holding
                     'kwh' is an energy total or forecast, never a power reading."""
                     if "kwh" in name_lower:
                         return None
                     if not ("watt" in name_lower or "power" in name_lower
                             or "kw" in name_lower):
                         return None
-                    if "kw" in name_lower:
-                        try:
-                            return float(value) * 1000
-                        except (ValueError, TypeError):
-                            return None
-                    return value
+                    return value, _unit_of(name_lower)
 
                 for k, v in energy_vars.items():
                     kl = k.lower()
                     if soc is None and "soc" in kl:
                         soc = v
-                    if solar_w is None and ("pv" in kl or "solar" in kl):
-                        solar_w = _var_watts(kl, v)
-                    if grid_w is None and "grid" in kl:
-                        grid_w = _var_watts(kl, v)
+                    if solar is None and ("pv" in kl or "solar" in kl):
+                        solar = _var_reading(kl, v)
+                    if grid is None and "grid" in kl:
+                        grid = _var_reading(kl, v)
                     if decision is None and "decision" in kl:
                         decision = v
                     if tariff is None and ("tariff" in kl or "rate" in kl or "octopus" in kl):
                         tariff = v
 
+                def _watts(reading):
+                    """Watts from a (value, unit) reading, or None when the
+                    unit is unknown or the value is not a number."""
+                    value, unit = reading
+                    if unit not in ("W", "kW"):
+                        return None
+                    try:
+                        return float(value) * (1000 if unit == "kW" else 1)
+                    except (ValueError, TypeError):
+                        return None
+
                 energy_parts: List[str] = []
                 if soc is not None:
                     energy_parts.append(f"the battery is at **{soc}% SOC**")
-                if solar_w is not None:
-                    try:
-                        # Watts, always: the old 'over 100 means watts' test
-                        # showed 80 W of evening sun as 80 kW.
-                        kw = float(solar_w) / 1000
-                        energy_parts.append(f"solar is generating **{kw:.2f} kW**")
-                    except (ValueError, TypeError):
-                        energy_parts.append(f"solar is at {solar_w}")
-                if grid_w is not None:
-                    try:
-                        gw = float(grid_w)
-                        if gw > 50:
-                            energy_parts.append(f"drawing **{gw:.0f} W from the grid**")
-                        elif gw < -50:
-                            energy_parts.append(
-                                f"exporting **{abs(gw):.0f} W to the grid**"
-                            )
-                        else:
-                            energy_parts.append("not importing or exporting")
-                    except (ValueError, TypeError):
-                        pass
+                if solar is not None:
+                    solar_w = _watts(solar)
+                    if solar_w is not None:
+                        energy_parts.append(f"solar is generating **{solar_w / 1000:.2f} kW**")
+                    else:
+                        energy_parts.append(f"solar reads **{solar[0]}** (unit unknown)")
+                if grid is not None:
+                    gw = _watts(grid)
+                    if gw is None:
+                        energy_parts.append(f"the grid meter reads **{grid[0]}** (unit unknown)")
+                    elif gw > 50:
+                        energy_parts.append(f"drawing **{gw:.0f} W from the grid**")
+                    elif gw < -50:
+                        energy_parts.append(f"exporting **{abs(gw):.0f} W to the grid**")
+                    else:
+                        energy_parts.append("not importing or exporting")
 
                 lines.append("## Energy")
                 if energy_parts:

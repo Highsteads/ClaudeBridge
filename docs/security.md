@@ -73,6 +73,10 @@ says the contents are to go too. Putting the Z-Wave controller into exclusion mo
 (`zwave` with `action="enter_exclusion"`) is behind the same two conditions: it removes the next
 device whose button is pressed from the network, and getting it back means pairing it again.
 
+Indigo deletes the triggers that watch a device or variable along with it, without saying so. So a
+refused `device_delete` or `variable_delete` names those triggers, and a delete that goes ahead
+lists them under `also_deleted` in its reply.
+
 `delete_script` is not behind them. It moves the script to `_backups/_archived/` in the script
 folder, where it can be taken back by hand, and nothing is lost. Archiving a script a schedule or
 trigger runs does stop that automation until the script is put back, so it needs admin.
@@ -180,12 +184,35 @@ trust with a terminal on that Mac.
 `run_script` runs a script inside Claude Bridge's own plugin host too, not in a process of its own
 as Indigo runs a script file. A module the script imports stays loaded for later runs, so an edited
 helper module may not be read again until Claude Bridge restarts. After each run Claude Bridge puts
-back the module search path, the working folder and the default network timeout. Both tools capture
-what their own code prints, including from threads that code starts while it runs. A thread still
-running after the run ends prints to the plugin's own output from then on, and what other parts of
-the plugin print while a run is going never reaches the reply. A
+back the module search path, the working folder and the default network timeout. It undoes only
+the changes the run made to the search path, so an entry another part of the plugin adds meanwhile
+stays. Both tools capture what their own code prints, and the error report of any of the following
+that fails: the run itself, a thread it starts (a `threading.Thread`, a `Timer`, and threads those
+start), and work it hands to a thread pool (`ThreadPoolExecutor.submit` or `map`, and
+`asyncio.to_thread`). Work handed to a pool is captured task by task for the run that handed it in,
+so a pool a helper module keeps between runs sends each run's output to that run's reply. When a
+pool task fails, its error report goes into the reply even if the script never asks for the
+result. A thread still running after the run ends prints to the plugin's own output from then on.
+What other parts of the plugin print, including work they hand to a pool the run started, never
+reaches the reply. Two things are not captured: a thread started with the low-level
+`_thread.start_new_thread`, and work handed to a pool by a thread that is not the run's own. A
 run that goes on in the background belongs to the key that started it, and only that key can
 collect its result.
+
+A `regex` condition in a `state_filter` (on `list_devices`, `search_entities` and the like, and in
+`webhook_create`) runs on Indigo's one web server thread, and Python cannot stop a pattern that
+runs too long. So Claude Bridge checks the pattern first and searches only the first 200
+characters of each value. It refuses a pattern longer than 100 characters, a repeat inside a
+repeat such as `(a+)+` (except a small bounded one whose rounds each end in a character the inner
+repeat cannot match, such as `(\d+\.){3}`), a repeated alternation such as `(a|ab)*`, and a
+back-reference. It also refuses a pattern with too many repeats of varying length (`*`, `+`, `?`
+or `{m,n}`) one after another: it multiplies together how many lengths each one can take, and
+refuses the pattern when that comes to more than 500. A repeat at the very end of the pattern does
+not count, and a repeat of one kind of character followed by a character it cannot match (`[a-z]+ `
+or `colou?r`) counts as two. In practice one `.*` in the middle of a pattern is fine and two are
+refused, so `.*door.*` works and `.*kitchen.*light` does not. A test generates thousands of
+patterns just inside this rule and times each against awkward 200-character values; none takes
+50 milliseconds.
 
 When `execute_indigo_python` or `run_script` fails, the reply keeps its traceback, output and
 error text, so Claude can see what went wrong without going to the event log. Any credential
@@ -217,7 +244,8 @@ also hides a few ordinary names, such as `pinNumber`, `keyFobBattery` and `lastK
 inside nested settings (Indigo's own dictionaries and lists included), lists of them, and text
 holding JSON, whether stored as text or as bytes, so a list of camera logins loses each password
 and keeps each user name. In a web address such as `rtsp://user:pass@camera/stream` it hides the
-`user:pass` part and keeps the rest. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
+`user:pass` part and keeps the rest, even when the password holds a `/` or an `@`. A password
+made only of digits and followed by a `/` reads exactly like a port number, so it is left alone. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
 or a weather station's `passkey`, is hidden too. A value under some other name is not seen, and
 Python run with an admin key can still read anything.
 
@@ -333,3 +361,14 @@ tools are admin scope. `examples/webhook_receiver.py` verifies the signature and
 `examples/webhook_pushover_relay.py` turns one into a Pushover alert that works even if Indigo's
 own notifications are stuck. A webhook host with several addresses is tried address by address,
 every one of them checked against the firewall.
+
+For many receivers (Slack, Discord, IFTTT) the path or query of the URL is itself the password, so
+Claude Bridge shows a webhook's full URL once, in the reply to `webhook_create`, and from then on
+only its scheme and host, in `webhook_list` and in the Event Log. A message body has every known
+secret value blanked before it is sent, as a tool reply has. A webhook that waits for a state to
+hold (a dwell) checks the device or variable again when the wait ends, and sends nothing if the
+state no longer matches or the device is gone. Those waits live in memory: a plugin restart or
+**Reload** drops any that were running, and they start again at the next change. Deleting a
+device or variable switches off every webhook that watched it, with a warning naming each one.
+A webhook the dispatcher switches off after repeated failed sends is logged when it happens, and
+**Plugins → Claude Bridge → Re-enable webhooks** turns it back on.

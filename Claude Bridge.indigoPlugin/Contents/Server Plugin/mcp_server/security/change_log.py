@@ -60,6 +60,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from .egress_guard import display_url
 from .secret_redactor import SecretRedactor, is_credential_name
 
 FILE_PREFIX = "changes-"
@@ -103,6 +104,9 @@ def redact_args(args: Any, values: Dict[str, str], name: str = "") -> Any:
     other string with known secret values blanked, long strings capped."""
     if name and is_credential_name(name) and args not in (None, "", [], {}):
         return REDACTED_ARG
+    if name == "webhook_url" and isinstance(args, str):
+        # The path of a Slack/Discord/IFTTT hook is its credential.
+        return display_url(args)
     if isinstance(args, str):
         return _cap(SecretRedactor.redact_text(args, values), MAX_STRING_CHARS)
     if isinstance(args, dict):

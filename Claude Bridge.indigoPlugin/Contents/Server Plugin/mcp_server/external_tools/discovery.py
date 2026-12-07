@@ -10,9 +10,10 @@
 #              clear "not running", which beats a silent absence). Also
 #              produces a cheap fingerprint of the manifest files so the
 #              handler can notice a new or changed one without re-parsing.
+#              1.1 (07-12-2026): one unreadable manifest cannot stop the scan; 256 KB cap; providers sorted by id.
 # Author:      CliveS & Claude Fable 5.1
-# Date:        10-09-2026
-# Version:     1.0
+# Date:        07-12-2026
+# Version:     1.1
 
 import logging
 import os
@@ -28,6 +29,10 @@ except ImportError:      # unit tests run outside the plugin host
 
 def manifest_path_for(plugin_folder_path: str) -> str:
     return os.path.join(plugin_folder_path, "Contents", "Resources", MANIFEST_FILENAME)
+
+
+# A manifest is a few KB. Anything far larger is refused before it is read.
+MAX_MANIFEST_BYTES = 256 * 1024
 
 
 def _installed_plugins(plugin_list=None) -> list:
@@ -48,7 +53,9 @@ def _installed_plugins(plugin_list=None) -> list:
             continue
         if pid and folder:
             out.append((str(pid), str(folder)))
-    return out
+    # Sorted, so which of two plugins deriving the same prefix owns it does
+    # not depend on the order Indigo happens to list them in.
+    return sorted(out)
 
 
 def discover_manifests(logger: Optional[logging.Logger] = None,
@@ -66,11 +73,16 @@ def discover_manifests(logger: Optional[logging.Logger] = None,
         if not os.path.isfile(path):
             continue
         try:
+            if os.path.getsize(path) > MAX_MANIFEST_BYTES:
+                raise ManifestError(f"larger than {MAX_MANIFEST_BYTES // 1024} KB")
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
             found.append(parse_manifest(text, expected_plugin_id=pid, path=path))
         except (ManifestError, OSError, UnicodeDecodeError) as exc:
             logger.warning(f"⚠️ Ignoring MCP tool manifest {path}: {exc}")
+        except Exception as exc:        # noqa: BLE001 — one file must not stop the scan
+            logger.warning(f"⚠️ Ignoring MCP tool manifest {path}: it could not be read "
+                           f"({type(exc).__name__})")
     return found
 
 

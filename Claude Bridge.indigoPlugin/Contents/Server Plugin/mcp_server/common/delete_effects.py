@@ -1,8 +1,8 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    delete_effects.py
-# Description: What else goes when a device or folder is deleted (deep review
-#              finding 35). Indigo 2025.2 deletes, inside the one delete call,
+# Description: What else goes when a device, variable or folder is deleted
+#              (deep review finding 35; variables from batch E, item X2). Indigo 2025.2 deletes, inside the one delete call,
 #              every trigger that watches the deleted object and any trigger,
 #              schedule or action group that acts on it or tests it (measured
 #              08/09-10-2026 by the Conformance probes). The delete tools list
@@ -12,7 +12,8 @@
 #              reply reports what is gone rather than what should be.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.0
+# Version:     1.1 (07-12-2026: variable_delete too; a variable's watching
+#              triggers are those whose variableId is the variable)
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -69,19 +70,34 @@ def note_removed(reply: Dict[str, Any], before: Optional[Dict[Tuple[str, int], s
             f"tested or acted on what was deleted. That cannot be undone.")
 
 
-def watching_triggers(device_ids: Iterable[int]) -> List[Dict[str, Any]]:
-    """Triggers whose event is a change on one of these devices: the ones
-    Indigo deletes with the device. Empty when they cannot be read."""
+def watching_triggers(device_ids: Iterable[int], attr: str = "deviceId") -> List[Dict[str, Any]]:
+    """Triggers whose event is a change on one of these devices (or, with
+    attr="variableId", variables): the ones Indigo deletes with it. Empty
+    when they cannot be read."""
     wanted = {int(d) for d in device_ids}
     found: List[Dict[str, Any]] = []
     try:
         for trig in _objects(indigo.triggers):
-            dev_id = getattr(trig, "deviceId", None)
-            if isinstance(dev_id, int) and not isinstance(dev_id, bool) and dev_id in wanted:
+            obj_id = getattr(trig, attr, None)
+            if isinstance(obj_id, int) and not isinstance(obj_id, bool) and obj_id in wanted:
                 found.append({"id": int(trig.id), "name": str(trig.name)})
     except Exception:
         return []
     return found
+
+
+def _variable_id(value: Any) -> Optional[int]:
+    """A variable id from an id or an exact (case-insensitive, unique) name."""
+    if isinstance(value, bool):
+        return None
+    try:
+        vid = int(value)
+        return vid if vid in indigo.variables else None
+    except (TypeError, ValueError):
+        pass
+    wanted = str(value).strip().lower()
+    hits = [v.id for v in _objects(indigo.variables) if str(v.name).lower() == wanted]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _device_id(value: Any) -> Optional[int]:
@@ -104,7 +120,12 @@ def refusal_note(tool_name: str, args: Dict[str, Any]) -> str:
     Empty when there are none or they cannot be read."""
     try:
         ids: List[int] = []
-        if tool_name == "delete_device":
+        attr = "deviceId"
+        if tool_name == "variable_delete":
+            vid = _variable_id(args.get("variable_id"))
+            ids = [vid] if vid is not None else []
+            attr = "variableId"
+        elif tool_name == "delete_device":
             did = _device_id(args.get("device_id"))
             ids = [did] if did is not None else []
         elif tool_name == "delete_folder" and args.get("kind") == "device":
@@ -119,7 +140,7 @@ def refusal_note(tool_name: str, args: Dict[str, Any]) -> str:
                 ids = [d.id for d in _objects(indigo.devices) if d.folderId == fid]
         if not ids:
             return ""
-        trigs = watching_triggers(ids)
+        trigs = watching_triggers(ids, attr)
         if not trigs:
             return ""
         names = ", ".join(f"'{t['name']}' ({t['id']})" for t in trigs[:10])

@@ -21,14 +21,19 @@
 #              every dashboard for up to two minutes. A call still going at
 #              the cap is reported as running, honestly, and its outcome is
 #              logged when it lands.
-# Author:      CliveS & Claude Fable 5.1; Claude Opus 5.5 (1.1)
-# Date:        24-09-2026
-# Version:     1.1
+#              1.2 (07-12-2026): a reply that comes back while the call is
+#              still running carries a call_id, and the late outcome reaches
+#              the change log through on_late_outcome. A call past its own
+#              deadline says it may still finish, instead of "failed".
+# Author:      CliveS & Claude Fable 5.1; Claude Opus 5.5 (1.1, 1.2)
+# Date:        07-12-2026
+# Version:     1.2
 
 import json
 import logging
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, Optional
 
 from ..common.exec_lock import MAX_WAIT_SECONDS
@@ -53,13 +58,18 @@ def invoke_provider_tool(
     logger: Optional[logging.Logger] = None,
     get_plugin: Optional[Callable[[str], Any]] = None,
     max_wait_seconds: Optional[float] = None,
+    on_late_outcome: Optional[Callable[[str, bool, Optional[str], float], None]] = None,
 ) -> dict:
     """Run one provider tool. Never raises: every failure comes back as
     {"success": False, "provider": ..., "error": ...} so the AI can read it.
 
     The request thread waits at most max_wait_seconds (default
     exec_lock.MAX_WAIT_SECONDS). A call still running then is NOT a failure:
-    the reply says so, and the late outcome is logged when it arrives."""
+    the reply says so, and the late outcome is logged when it arrives.
+
+    Such a reply carries a call_id. When the call lands, on_late_outcome is
+    called as (call_id, ok, error, seconds), so the change log can record
+    the end of a call whose own entry said "running"."""
     logger = logger or logging.getLogger("Plugin")
     cap = MAX_WAIT_SECONDS if max_wait_seconds is None else max(0.0, float(max_wait_seconds))
     wait = min(float(timeout_seconds), cap)
@@ -83,6 +93,7 @@ def invoke_provider_tool(
     slot: Dict[str, Any] = {}
     handoff = threading.Lock()
     started = time.monotonic()
+    call_id = f"ext-{uuid.uuid4().hex[:12]}"
 
     def _run():
         try:
@@ -93,7 +104,13 @@ def invoke_provider_tool(
             slot["done"] = True
             abandoned = slot.get("abandoned", False)
         if abandoned:
-            _log_late_outcome(slot, provider_id, label, time.monotonic() - started, logger)
+            ok, error = _log_late_outcome(slot, provider_id, label,
+                                          time.monotonic() - started, logger)
+            if on_late_outcome is not None:
+                try:
+                    on_late_outcome(call_id, ok, error, time.monotonic() - started)
+                except Exception as exc:      # noqa: BLE001 — never kill the worker
+                    logger.debug(f"late-outcome listener for {label} raised: {exc}")
 
     worker = threading.Thread(target=_run, name=f"ext-tool-{provider_id}-{bare_name}", daemon=True)
     worker.start()
@@ -109,7 +126,7 @@ def invoke_provider_tool(
             # deadline and may well finish.
             logger.warning(f"⏱ {label} still running after {wait:g}s — replying now so the "
                            f"web server is not held; its outcome will be logged when it lands")
-            return {"status": "running", "provider": provider_id,
+            return {"status": "running", "provider": provider_id, "call_id": call_id,
                     "elapsed_seconds": round(time.monotonic() - started, 1),
                     "note": (f"{label} is still working after {wait:g}s. Claude Bridge will "
                              f"not hold Indigo's web server any longer than that, so this "
@@ -120,9 +137,18 @@ def invoke_provider_tool(
                              f"it changes) before trying again.")}
         logger.error(f"⏱ {label} timed out after {timeout_seconds}s — the call is still "
                      f"running inside {display_name} and cannot be cancelled")
-        return {"success": False, "provider": provider_id, "timeout": True,
-                "error": (f"{label} did not reply within {timeout_seconds}s. The provider "
-                          f"may be busy or hung; check its plugin.log.")}
+        # Not a plain failure: the call is still running inside the provider
+        # and may yet finish, change included. Say so, so the model does not
+        # simply try again and make the change twice.
+        return {"success": False, "status": "running", "provider": provider_id,
+                "timeout": True, "call_id": call_id,
+                "error": (f"{label} did not reply within {timeout_seconds}s. The call "
+                          f"cannot be cancelled: it is still running inside "
+                          f"{display_name} and may still finish, including any change it "
+                          f"makes. Its outcome is written to the Claude Bridge event log "
+                          f"when it lands; check that (or read the state it changes) before "
+                          f"trying again. If it never lands, the provider may be hung: check "
+                          f"its plugin.log.")}
 
     if "exception" in slot:
         exc = slot["exception"]
@@ -136,22 +162,24 @@ def invoke_provider_tool(
 
 
 def _log_late_outcome(slot: Dict[str, Any], provider_id: str, label: str,
-                      elapsed: float, logger: logging.Logger) -> None:
-    """One line for a call whose reply had already gone back as "running"."""
+                      elapsed: float, logger: logging.Logger):
+    """One line for a call whose reply had already gone back as "running".
+    Returns (ok, error) for the change log."""
     try:
         if "exception" in slot:
             logger.warning(f"{label} finished after {elapsed:.0f}s, after its reply had "
                            f"gone back, and FAILED: {slot['exception']}")
-            return
+            return False, str(slot["exception"])
         outcome = parse_envelope(slot.get("value"), provider_id, label, logger)
         if outcome.get("success"):
             logger.info(f"{label} finished after {elapsed:.0f}s, after its reply had gone "
                         f"back, and succeeded")
-        else:
-            logger.warning(f"{label} finished after {elapsed:.0f}s, after its reply had "
-                           f"gone back, and FAILED: {outcome.get('error')}")
-    except Exception:      # noqa: BLE001 — a log line must never kill the thread
-        pass
+            return True, None
+        logger.warning(f"{label} finished after {elapsed:.0f}s, after its reply had "
+                       f"gone back, and FAILED: {outcome.get('error')}")
+        return False, str(outcome.get("error") or "failed")
+    except Exception as exc:      # noqa: BLE001 — a log line must never kill the thread
+        return False, f"outcome could not be read ({type(exc).__name__})"
 
 
 def parse_envelope(raw: Any, provider_id: str, label: str,
@@ -167,7 +195,11 @@ def parse_envelope(raw: Any, provider_id: str, label: str,
                           f"reply, got {type(raw).__name__}.")}
     try:
         envelope = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except RecursionError:
+        logger.error(f"❌ {label} returned JSON nested too deeply to read")
+        return {"success": False, "provider": provider_id,
+                "error": f"{label} violated the provider protocol: reply is nested too deeply."}
+    except ValueError as exc:
         logger.error(f"❌ {label} returned invalid JSON: {exc}")
         return {"success": False, "provider": provider_id,
                 "error": f"{label} violated the provider protocol: reply is not valid JSON ({exc})."}

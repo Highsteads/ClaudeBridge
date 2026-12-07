@@ -160,7 +160,7 @@ def test_a_second_run_changes_no_dotfile(env):
     before = ((env.home / ".mcp.json").stat().st_mtime_ns,
               (env.home / ".claude" / "settings.json").stat().st_mtime_ns)
     changed = _run(env)
-    assert changed == ["proxy script"]      # the proxy is always re-copied from the bundle
+    assert changed == []        # an unchanged proxy is not rewritten, so nothing to report
     after = ((env.home / ".mcp.json").stat().st_mtime_ns,
              (env.home / ".claude" / "settings.json").stat().st_mtime_ns)
     assert before == after

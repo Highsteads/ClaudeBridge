@@ -15,7 +15,7 @@ from ._schema import boolean, enum, id_or_name, number, refuse, string
 def _webhooks(ctx, method: str, **kwargs):
     handler = getattr(ctx.plugin, "webhook_handler", None) if ctx.plugin else None
     if handler is None:
-        return refuse("webhook subsystem not initialised")
+        return refuse("webhook subsystem not initialised", argument_refused=True)
     return getattr(handler, method)(**kwargs)
 
 
@@ -49,7 +49,9 @@ def webhook_create(ctx, **kwargs):
     try:
         check_conditions(kwargs.get("conditions"))
     except ValueError as exc:
-        return refuse(str(exc))
+        # A refusal of the caller's own argument: the dispatcher lets its
+        # words through (secrets blanked) instead of the generic pointer.
+        return refuse(str(exc), argument_refused=True)
     return _webhooks(ctx, "create_subscription", **kwargs)
 
 

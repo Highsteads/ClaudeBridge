@@ -241,8 +241,17 @@ def _worth_masking(value: Any) -> bool:
 
 
 # user:password@ inside a URL value (a camera's rtsp://user:pass@host/ address):
-# the userinfo is masked and the rest of the URL kept.
-_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/@\s:]*:[^/@\s]*)@")
+# the userinfo is masked and the rest of the URL kept. Everything from the
+# "//" to the LAST "@" before the host is masked, so a password holding "/"
+# or "@" is hidden whole (audit D7). The password may not hold "?", "#" or a
+# space, which keeps an "@" in a query (?email=a@example.com) out of it, and one
+# starting with digits then "/" is read as a port (host:8080/path), not a
+# password. A user name may be empty (redis://:secret@host) but cannot hold
+# "[" , so an IPv6 host ([::1]:8080) is never taken for one.
+_URL_USERINFO = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.\-]*://)"
+    r"([^/@\s:\[\]?#]*:(?!\d+(?:/|$))[^\s?#]*)"
+    r"@(?=[^\s/@?#]+(?:[/?#\s]|$))")
 
 
 def _mask_text(value: str, path: str, hidden: list, secure: FrozenSet[str]) -> str:

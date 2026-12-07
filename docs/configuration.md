@@ -67,11 +67,15 @@ Leave these blank unless your SQL Logger uses PostgreSQL **and** `device_history
 | **User** | The PostgreSQL user. |
 | **Password** | That user's password. It is kept in this plugin's settings, which Indigo stores in plain text, so a better place is `IndigoSecrets.py` (below), which is read first. |
 
+### Saving the settings
+
+When you click **Save**, the Event Log ends with "Configuration updated successfully" only if nothing went wrong. If any setting raised a warning, the last line says how many warnings there were, so read the lines above it. Taking devices off the **Confirm step** list logs a warning naming each one, because one plain click in that list replaces the whole selection. Command-click to pick several.
+
 ### Claude Code
 
 | Setting | What it does |
 |---|---|
-| **Auto-configure Claude Code** | Ticked when you install the plugin. Each time the plugin starts, it copies the go-between script `indigo_mcp_proxy.py` into Indigo's `Scripts` folder, writes your access key into it, and adds an **indigo-mcp** entry to `.mcp.json` and `.claude/settings.json` in your home folder, so Claude Code can connect without you setting anything up. Untick it if you would rather look after those files yourself — [Getting started](getting-started.md#setting-claude-code-up-by-hand) shows how. |
+| **Auto-configure Claude Code** | Ticked when you install the plugin. Each time the plugin starts, it copies the go-between script `indigo_mcp_proxy.py` into Indigo's `Scripts` folder, writes your access key into it, and adds an **indigo-mcp** entry to `.mcp.json` and `.claude/settings.json` in your home folder, so Claude Code can connect without you setting anything up. The `.claude/settings.json` entry is added once: if you take it out, the plugin leaves it out. A start that cannot read an access key keeps the key the copied script already holds, rather than wipe it. Each file is replaced in one step, keeping its permissions, so a crash part-way never leaves it cut short. Untick it if you would rather look after those files yourself — [Getting started](getting-started.md#setting-claude-code-up-by-hand) shows how. |
 | **Connect Claude Code** | **Through the go-between script** (the default) or **Straight to Indigo over HTTP**. The script works with every Claude Code and waits for Indigo after the Mac restarts. Over HTTP, Claude Code uses the newest version of the protocol, but if it starts before Indigo's web server it shows **indigo-mcp** as failed until you reconnect it with `/mcp`. Either way your access key stays in the script, which only your account can read: over HTTP, Claude Code asks the script for it each time it connects. This setting changes `.mcp.json` in your home folder. Claude Code's own list, which every other folder uses, is Claude Code's file, so the plugin does not edit it: **Plugins → Claude Bridge → Print MCP Client Connection Information** prints the two Terminal lines that change it to match. |
 
 ## Giving each key its own permissions

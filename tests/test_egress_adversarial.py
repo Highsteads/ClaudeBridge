@@ -127,7 +127,9 @@ def test_dns_rebinding_dropped_at_send_time(monkeypatch):
     d.start()
     try:
         d.dispatch(sub, Event(event_type="device.state_changed", entity={"id": 1}))
-        time.sleep(0.8)
+        deadline = time.monotonic() + 5
+        while not sub.stats["consecutive_failures"] and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert sub.stats["consecutive_failures"] >= 1
         assert "egress" in (sub.stats["last_error"] or "")
     finally:
@@ -152,7 +154,9 @@ def test_redirect_to_internal_not_followed():
                 self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
             else:
                 self.send_response(302)
-                self.send_header("Location", "http://127.0.0.1:1/internal")
+                # The SAME server, so "followed" could really become True if
+                # the redirect were chased (port 1 never could).
+                self.send_header("Location", f"http://127.0.0.1:{port}/internal")
                 self.end_headers()
 
     srv = HTTPServer(("127.0.0.1", 0), Redirector)
@@ -166,9 +170,11 @@ def test_redirect_to_internal_not_followed():
         d.start()
         try:
             d.dispatch(sub, Event(event_type="device.state_changed", entity={"id": 1}))
-            time.sleep(0.8)
-            assert hit["followed"] is False                 # redirect was NOT chased
+            deadline = time.monotonic() + 5
+            while not sub.stats["last_error"] and time.monotonic() < deadline:
+                time.sleep(0.02)
             assert "redirect" in (sub.stats["last_error"] or "").lower()
+            assert hit["followed"] is False                 # redirect was NOT chased
         finally:
             d.stop()
     finally:

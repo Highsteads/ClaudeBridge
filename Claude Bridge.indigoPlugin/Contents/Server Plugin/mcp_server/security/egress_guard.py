@@ -29,6 +29,29 @@ from typing import List, Optional, Sequence, Set
 from urllib.parse import urlsplit
 
 
+def display_url(url: str) -> str:
+    """A webhook URL fit for a log line or a listing: scheme and host (and a
+    port other than the default), with any path or query replaced by '/***'.
+    For Slack, Discord, IFTTT and the like the path is the credential."""
+    try:
+        p = urlsplit(str(url))
+        host = p.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = p.port
+        except ValueError:
+            port = None
+        out = f"{p.scheme}://{host}" if p.scheme else host
+        if port and port != (443 if p.scheme == "https" else 80):
+            out += f":{port}"
+        if (p.path and p.path != "/") or p.query or p.fragment:
+            out += "/***"
+        return out
+    except Exception:
+        return "<unreadable URL>"
+
+
 class EgressDenied(Exception):
     """Raised when a webhook target is not permitted. The message is safe to
     surface to the caller (it names the reason, not any secret)."""
@@ -45,6 +68,7 @@ _HARD_BLOCK_NETS = [
         "169.254.169.254/32", "fd00:ec2::254/128",         # cloud metadata
         "0.0.0.0/8", "::/128",                             # unspecified / "this host"
         "100.64.0.0/10",                                   # carrier-grade NAT
+        "fec0::/10",                                       # deprecated IPv6 site-local
     )
 ]
 
@@ -116,7 +140,7 @@ def _ip_is_denied(ip: ipaddress._BaseAddress) -> bool:
     ip = _unmap(ip)
     if (not ip.is_global) or ip.is_loopback or ip.is_link_local \
             or ip.is_private or ip.is_multicast or ip.is_reserved \
-            or ip.is_unspecified:
+            or ip.is_unspecified or (ip.version == 6 and ip.is_site_local):
         return True
     return any(ip in net for net in _HARD_BLOCK_NETS)
 
@@ -198,6 +222,17 @@ def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddr
     Call at create-time AND immediately before every delivery.
     """
     p = urlsplit(url)
+
+    # ── port and path: refused here rather than failing at every send ──
+    try:
+        p.port
+    except ValueError:
+        raise EgressDenied("the URL's port is not a number from 1 to 65535") from None
+    try:
+        (p.path + p.query).encode("ascii")
+    except UnicodeEncodeError:
+        raise EgressDenied("the URL's path holds characters outside ASCII; "
+                           "percent-encode them") from None
 
     # ── scheme + credentials ──
     if p.scheme not in ("https", "http"):

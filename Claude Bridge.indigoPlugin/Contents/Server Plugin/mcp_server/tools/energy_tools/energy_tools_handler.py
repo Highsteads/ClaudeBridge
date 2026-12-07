@@ -109,14 +109,16 @@ def _today_so_far() -> Optional[Dict[str, Any]]:
                     out[key] = float(val) if isinstance(val, (int, float)) else None
                 if figures_date == today:
                     return out
-                out["stale"] = True
                 if figures_date is None:
-                    out["note"] = ("SigenEnergyManager does not say which day these daily "
-                                   "figures belong to (no dailyFiguresDate), so they may "
-                                   "not be today's.")
-                else:
-                    out["note"] = (f"These daily figures are for {figures_date}, not today "
-                                   f"({today}). Today's have not been written yet.")
+                    # No date to give them (audit D12): left out, and the
+                    # reply says why, rather than a block whose date is null.
+                    return {"_omitted": ("Today's running totals are left out: "
+                                         "SigenEnergyManager does not say which day its daily "
+                                         "figures belong to (no dailyFiguresDate state), so "
+                                         "they may not be today's.")}
+                out["stale"] = True
+                out["note"] = (f"These daily figures are for {figures_date}, not today "
+                               f"({today}). Today's have not been written yet.")
                 return out
     except Exception:
         return None
@@ -171,7 +173,9 @@ class EnergyToolsHandler(BaseToolHandler):
                 "daily":          daily,
             }
             live = _today_so_far()
-            if live:
+            if live and "_omitted" in live:
+                result["today_so_far_note"] = live["_omitted"]
+            elif live:
                 result["today_so_far"] = live
             self.log_tool_outcome("energy_daily_summary", True, f"{len(daily)} days")
             return result

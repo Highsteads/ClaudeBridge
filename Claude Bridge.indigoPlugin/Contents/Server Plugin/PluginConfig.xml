@@ -45,7 +45,7 @@ No Anthropic API key is needed: Claude Code uses your own Claude account.</Label
         <Description>How long read-only tool results stay cached. 0 disables cache. Max 300.</Description>
     </Field>
     <Field id="cache_help" type="label" fontSize="small" alignWithControl="false">
-        <Label>Mutating tools (turn_on/off, fire_indigo_event, …) automatically invalidate related cache buckets. Clients can override with the Cache-Control: no-cache header.</Label>
+        <Label>Tools that change things (device_control, variable_update, fire_indigo_event and others) automatically invalidate related cache buckets. Clients can override with the Cache-Control: no-cache header.</Label>
     </Field>
 
     <Field id="separator_scopes" type="separator"/>

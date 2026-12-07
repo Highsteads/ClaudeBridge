@@ -30,7 +30,7 @@ There is nothing to fill in. Every time it starts, the plugin:
 
 - creates a device called **Claude Bridge**, if you do not already have one, which shows whether the plugin is running (see [The device and the trigger](devices-and-triggers.md))
 - copies a small go-between program, `indigo_mcp_proxy.py`, into Indigo's `Scripts` folder, and writes your Indigo access key and the web server's address into it
-- adds an entry called **indigo-mcp** to the two files Claude Code reads its settings from, `.mcp.json` and `.claude/settings.json` in your home folder, and leaves everything else in them alone
+- adds an entry called **indigo-mcp** to the two files Claude Code reads its settings from, `.mcp.json` and `.claude/settings.json` in your home folder, and leaves everything else in them alone. It adds the `.claude/settings.json` entry only once, so if you take it out it stays out
 
 The Indigo Event Log then says **Claude Code integration configured**, followed by **Restart Claude Code to activate the indigo-mcp tools**, or, on later starts, **Claude Code integration already up to date**.
 

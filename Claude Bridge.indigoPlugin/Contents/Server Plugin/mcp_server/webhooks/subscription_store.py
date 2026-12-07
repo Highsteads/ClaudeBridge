@@ -8,14 +8,17 @@ bearer tokens — they must persist or authenticated receivers couldn't be
 re-reached after a restart). The file lives under Indigo's protected
 Preferences/Plugins/<bundle>/ directory, NEVER under /public, and is gitignored.
 
-Fail-closed: a missing file loads as empty; a corrupt file is backed up to
-<path>.corrupt and loads as empty (a bad file must never block startup, and must
+Fail-closed: a missing file loads as empty; a corrupt file (or valid JSON that
+is not a subscriptions object) is backed up to <path>.corrupt and loads as
+empty; a record that cannot be read is skipped, and the file as it was is
+copied to <path>.skipped first so the next save cannot lose it (a bad file must never block startup, and must
 never silently widen anything). Original ClaudeBridge implementation, stdlib only.
 """
 
 import json
 import logging
 import os
+import shutil
 import tempfile
 from typing import List, Optional
 
@@ -52,6 +55,14 @@ class SubscriptionStore:
             self._backup_corrupt()
             return []
 
+        if not isinstance(payload, dict) or not isinstance(payload.get("subscriptions", []), list):
+            self._logger.error(
+                f"Webhook store {self._path} is not a subscriptions file (its top level "
+                f"is {type(payload).__name__}); backing up and starting with zero "
+                f"subscriptions.")
+            self._backup_corrupt()
+            return []
+
         if payload.get("version") != SCHEMA_VERSION:
             self._logger.warning(
                 f"Webhook store schema {payload.get('version')!r} != {SCHEMA_VERSION}; "
@@ -59,11 +70,27 @@ class SubscriptionStore:
             )
 
         subs: List[Subscription] = []
+        skipped = 0
         for record in payload.get("subscriptions", []):
             try:
+                if not isinstance(record, dict):
+                    raise ValueError(f"a record is a {type(record).__name__}, not an object")
                 subs.append(Subscription.from_dict(record))
             except Exception as e:
+                skipped += 1
                 self._logger.error(f"Skipping unparseable subscription record: {e}")
+        if skipped:
+            # The next save writes only what loaded, so keep the file as it
+            # was: a skipped record holds a signing key a receiver relies on.
+            kept = self._path + ".skipped"
+            try:
+                shutil.copy2(self._path, kept)
+                os.chmod(kept, 0o600)
+                self._logger.error(f"{skipped} webhook record(s) could not be read; the file "
+                                   f"as it was is kept at {kept}")
+            except OSError as e:
+                self._logger.error(f"Could not keep a copy of the unreadable webhook "
+                                   f"record(s): {e}")
         return subs
 
     def save(self, subscriptions: List[Subscription]) -> None:

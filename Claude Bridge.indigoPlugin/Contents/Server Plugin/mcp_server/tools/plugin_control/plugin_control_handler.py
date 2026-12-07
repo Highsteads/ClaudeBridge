@@ -316,15 +316,17 @@ class PluginControlHandler(BaseToolHandler):
             # An earlier action to this plugin that overran its deadline may
             # still be blocked inside it; each retry would leave one more
             # thread waiting on a plugin that is not answering.
-            stuck = self._stuck_action(plugin_id)
+            stuck = self._wait_for_stuck_action(plugin_id)
             if stuck:
+                expiry_min = self.STUCK_EXPIRY_SECONDS / 60
                 return {
                     "success": False,
-                    "error": (f"An earlier action to '{plugin_id}' ({stuck['label']}) did not "
-                              f"finish within its deadline {stuck['seconds_ago']:.0f} s ago and "
-                              f"is still running inside the plugin, so nothing more is sent "
-                              f"to it until that one finishes. Check the device or the event "
-                              f"log, or restart the plugin if it has stopped answering."),
+                    "error": (f"That plugin ('{plugin_id}') is still busy with an earlier "
+                              f"action ({stuck['label']}), started {stuck['seconds_ago']:.0f} s "
+                              f"ago, so nothing was sent. Try again shortly. If the earlier "
+                              f"action never finishes, Claude Bridge stops waiting for it "
+                              f"{expiry_min:g} minutes after it started and sends again; "
+                              f"restarting the plugin may free it sooner."),
                     "still_running": stuck["label"],
                 }
 
@@ -670,13 +672,39 @@ class PluginControlHandler(BaseToolHandler):
     # (external_tools/dispatch.py) and a long Python run (exec_lock).
     ACTION_DEADLINE_SECONDS = MAX_WAIT_SECONDS
 
+    # A later action to a plugin busy with an overrun one waits this long for
+    # it to finish before being refused (audit D9), and an overrun action
+    # older than STUCK_EXPIRY_SECONDS no longer blocks the plugin: one that
+    # never returns would otherwise shut that plugin off from Claude Bridge
+    # until a restart. At most one abandoned thread per plugin per expiry.
+    STUCK_GRACE_SECONDS  = 2.0
+    STUCK_EXPIRY_SECONDS = 600.0
+
     def _stuck_action(self, plugin_id: str) -> Optional[Dict[str, Any]]:
-        """The earlier overrun action to this plugin that is still running, if any."""
+        """The earlier overrun action to this plugin that is still running, if
+        any. One past STUCK_EXPIRY_SECONDS is forgotten, with a warning."""
         with self._stuck_lock:
             entry = self._stuck_actions.get(plugin_id)
+            if entry and time.monotonic() - entry["since"] > self.STUCK_EXPIRY_SECONDS:
+                self._stuck_actions.pop(plugin_id, None)
+                self.logger.warning(
+                    f"execute_device_action {entry['label']} has not finished after "
+                    f"{self.STUCK_EXPIRY_SECONDS / 60:g} minutes; no longer holding back "
+                    f"later actions to {plugin_id}")
+                entry = None
         if not entry:
             return None
         return {"label": entry["label"], "seconds_ago": time.monotonic() - entry["since"]}
+
+    def _wait_for_stuck_action(self, plugin_id: str) -> Optional[Dict[str, Any]]:
+        """As _stuck_action, after waiting up to STUCK_GRACE_SECONDS for an
+        overrun action to finish. Never waits longer than that."""
+        deadline = time.monotonic() + self.STUCK_GRACE_SECONDS
+        stuck = self._stuck_action(plugin_id)
+        while stuck and time.monotonic() < deadline:
+            time.sleep(0.05)
+            stuck = self._stuck_action(plugin_id)
+        return stuck
 
     def _execute_with_deadline(self, plugin, action_type_id: str, kwargs: Dict[str, Any],
                                label: str, plugin_id: str = ""):

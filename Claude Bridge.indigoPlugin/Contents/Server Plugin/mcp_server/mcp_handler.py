@@ -220,6 +220,7 @@ class MCPHandler:
             logger=self.logger,
             self_plugin_id=self.SELF_PLUGIN_ID,
             write_gate_supplier=self._external_writes_allowed,
+            late_outcome_listener=self._on_external_call_finished,
         )
         self._external_lock        = threading.Lock()
         self._external_fingerprint = None
@@ -373,6 +374,20 @@ class MCPHandler:
                 tool=job.tool, job_id=job.job_id, ok=ok,
                 error=None if ok else str(result.get("error") or "failed"),
                 seconds=job.elapsed())
+
+    def _on_external_call_finished(self, *, tool: str, call_id: str, ok: bool,
+                                   error: Optional[str], seconds: float) -> None:
+        """A plugin-provided tool call whose reply went back as "running" has
+        landed: drop cached reads (it may have changed something) and record
+        its end in the change log, as for a background job."""
+        try:
+            self.tool_cache.clear()
+        except Exception:       # noqa: BLE001
+            pass
+        if getattr(self, "change_log", None) is not None:
+            self.change_log.record_job_finished(tool=tool, job_id=call_id, ok=ok,
+                                                error=None if ok else (error or "failed"),
+                                                seconds=seconds)
 
     @staticmethod
     def _get_db_file_path():
@@ -1633,7 +1648,7 @@ class MCPHandler:
                 if spec is not None and spec.redact:
                     result = self._redact_error_result(result)
                 elif spec is not None and spec.sensitive:
-                    result = self._scrub_error_result(result)
+                    result = self._scrub_sensitive_error(result)
             # A tool that shows file or log text — a script, an automation's
             # embedded script, the event log — can carry a credential the owner
             # typed into it. A caller without admin gets every known secret
@@ -1794,6 +1809,11 @@ class MCPHandler:
                 obj = None
         if ok and isinstance(obj, dict) and obj.get("status") == "running" and obj.get("job_id"):
             return "running", str(obj["job_id"]), None
+        # A plugin-provided tool call still going inside its provider: capped
+        # (ok) or past its own deadline (not ok). Either way it may still
+        # finish, and its end is recorded against call_id when it lands.
+        if isinstance(obj, dict) and obj.get("status") == "running" and obj.get("call_id"):
+            return "running", str(obj["call_id"]), None
         if ok:
             return "ok", None, None
         if failure:
@@ -1907,6 +1927,30 @@ class MCPHandler:
                 extra_values=_plugin_prefs,
             )
         return self._secret_redactor
+
+    def _scrub_sensitive_error(self, result: Any) -> str:
+        """A sensitive tool's failure for the caller. A refusal the tool raised
+        on purpose for a bad argument (marked `argument_refused`) is fixed
+        wording about what the caller sent, so it reaches the caller, with
+        every known secret value blanked; if those values cannot be read it
+        falls back to the generic scrub. Anything else gets the generic scrub."""
+        try:
+            obj = json.loads(result) if isinstance(result, str) else result
+        except (ValueError, TypeError):
+            obj = None
+        if (isinstance(obj, dict) and obj.get("argument_refused") is True
+                and isinstance(obj.get("error"), str)):
+            try:
+                values = self._get_secret_redactor().load()
+                return safe_json_dumps({
+                    "success": False,
+                    "error": SecretRedactor.redact_text(obj["error"], values),
+                    "argument_refused": True,
+                })
+            except Exception as exc:
+                self.logger.warning(f"Refusal text not checked for credentials "
+                                    f"({type(exc).__name__}); sent the generic reply")
+        return self._scrub_error_result(result)
 
     def _redact_error_result(self, result: Any) -> str:
         """Keep a code-running tool's failure output, minus every known secret

@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     3.12.5
+# Version:     3.12.6
 
 try:
     import indigo
@@ -29,6 +29,12 @@ import time
 # unique module name without registering "plugin_utils" globally.
 import os as _os
 import importlib.util as _ilu
+from typing import Optional
+
+# Files that exist but would not load: name -> exception type. Reported once
+# the plugin's logger exists (startup), by type only, never the file's text.
+_LOAD_FAILURES = {}
+
 
 def _load_module_by_path(name: str, path: str):
     """Load a Python file as a module by an arbitrary name, without polluting sys.path."""
@@ -41,14 +47,13 @@ def _load_module_by_path(name: str, path: str):
         mod = _ilu.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
-    except Exception:
+    except Exception as exc:
+        _LOAD_FAILURES[path] = type(exc).__name__
         return None
 
-# Startup banner — shared master first, bundled fallback second.
-_pu = (_load_module_by_path("clives_plugin_utils",
-                            "/Library/Application Support/Perceptive Automation/plugin_utils.py")
-       or _load_module_by_path("clives_plugin_utils",
-                               _os.path.join(_os.getcwd(), "plugin_utils.py")))
+# Banner and log timestamp helper: the bundle's own copy only, so the plugin
+# behaves the same on every Mac whatever shared file sits beside Indigo.
+_pu = _load_module_by_path("clives_plugin_utils", _os.path.join(_os.getcwd(), "plugin_utils.py"))
 log_startup_banner      = getattr(_pu, "log_startup_banner",      None) if _pu else None
 install_timestamp_filter = getattr(_pu, "install_timestamp_filter", None) if _pu else None
 
@@ -69,11 +74,11 @@ from mcp_server import client_setup, orphan_prefs, runtime_config
 from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
 from mcp_server.common.entity_index import index_fields_changed
 from mcp_server.mcp_handler import MCPHandler
+from mcp_server.security.secret_redactor import SecretRedactor
 from mcp_server.webhooks import SubscriptionStore, SubscriptionManager, WebhookDispatcher
 from mcp_server.webhooks.allowlist_loader import load_allowlist
 from mcp_server.tools.webhooks import WebhookHandler
-# The bundled copy, imported directly: it always carries as_bool, whereas the
-# shared master loaded above for the banner may be an older one on another Mac.
+# The bundled copy, imported directly as well, for as_bool.
 from plugin_utils import as_bool
 
 
@@ -94,6 +99,17 @@ def confirm_ids_text(value) -> str:
         return ", ".join(str(v).strip() for v in value if str(v).strip())
     except TypeError:
         return str(value)
+
+class _WarningCounter(logging.Handler):
+    """Counts the WARNING-or-worse records logged while it is attached."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.count = 0
+
+    def emit(self, record) -> None:
+        self.count += 1
+
 
 class Plugin(indigo.PluginBase):
     ########################################
@@ -207,8 +223,9 @@ class Plugin(indigo.PluginBase):
             self.logger.warning(f"\tCould not tidy old settings: {exc}")
             return
         if removed:
+            # Names only, never values (finding 81).
             self.logger.info(f"Removed {len(removed)} stored setting(s) left over from "
-                             f"Configure fields that no longer exist")
+                             f"Configure fields that no longer exist: {', '.join(removed)}")
 
     def _get_mcp_client_urls(self) -> list:
         """
@@ -223,7 +240,9 @@ class Plugin(indigo.PluginBase):
         :return: List of URL dicts [{"label": "...", "url": "...", "config": {...}}, ...]
         """
         urls = []
-        indigo_port = 8176  # Default Indigo web server port
+        # The scheme and port Indigo's web server really uses (http on 8176
+        # when Indigo cannot say), the same source the proxy is pointed with.
+        scheme, _host, indigo_port = client_setup.web_server_target(self._web_server_url())
         path = "/message/com.clives.indigoplugin.claudebridge/mcp/"
 
         # Helper function to generate Claude Desktop config for a given URL
@@ -241,7 +260,7 @@ class Plugin(indigo.PluginBase):
             }
 
         # Always add localhost URL
-        localhost_url = f"http://localhost:{indigo_port}{path}"
+        localhost_url = f"{scheme}://localhost:{indigo_port}{path}"
         urls.append({
             "label": "Local",
             "url": localhost_url,
@@ -252,7 +271,7 @@ class Plugin(indigo.PluginBase):
             # Get hostname and add hostname-based URL
             hostname = socket.gethostname()
             if hostname and hostname != "localhost":
-                hostname_url = f"http://{hostname}:{indigo_port}{path}"
+                hostname_url = f"{scheme}://{hostname}:{indigo_port}{path}"
                 urls.append({
                     "label": "Network (hostname)",
                     "url": hostname_url,
@@ -268,7 +287,7 @@ class Plugin(indigo.PluginBase):
                     # Skip localhost IPs and duplicates
                     if not ip.startswith('127.') and ip not in seen_ips:
                         seen_ips.add(ip)
-                        ip_url = f"http://{ip}:{indigo_port}{path}"
+                        ip_url = f"{scheme}://{ip}:{indigo_port}{path}"
                         urls.append({
                             "label": "Network (IP)",
                             "url": ip_url,
@@ -317,7 +336,11 @@ class Plugin(indigo.PluginBase):
         """
         Called after __init__ when the plugin is starting up.
         """
-        self.logger.info(f"Claude Bridge v{self.pluginVersion} ready")
+        for path, kind in _LOAD_FAILURES.items():
+            # By type only: the file's text may hold a credential.
+            self.logger.warning(f"{os.path.basename(path)} exists but could not be loaded "
+                                f"({kind}), so none of its values are used. Fix the file "
+                                f"and restart the plugin.")
         self._purge_orphan_prefs()
         self._migrate_confirm_devices()
 
@@ -351,11 +374,11 @@ class Plugin(indigo.PluginBase):
                 change_log_dir=os.path.join(self._webhook_prefs_dir(), "change-log"),
             )
 
-            # Log MCP client connection information
-            self.logger.info("🌐 MCP Client Connection Information:")
-            urls = self._get_mcp_client_urls()
-            for url_info in urls:
-                self.logger.info(f"   {url_info['label']}: {url_info['url']}")
+            # The connection URLs are in the Plugins menu (Print MCP Client
+            # Connection Information); at start they go to the debug log only,
+            # so a healthy start stays short.
+            for url_info in self._get_mcp_client_urls():
+                self.logger.debug(f"MCP URL, {url_info['label']}: {url_info['url']}")
 
             # Auto-create device if none exists — removes the manual "New Device" step
             try:
@@ -385,7 +408,7 @@ class Plugin(indigo.PluginBase):
                 indigo.devices.subscribeToChanges()
                 indigo.variables.subscribeToChanges()
                 indigo.actionGroups.subscribeToChanges()
-                self.logger.info("\t✅ Subscribed to device, variable and action group change events")
+                self.logger.debug("Subscribed to device, variable and action group change events")
             except Exception as _sub_e:
                 self.logger.warning(f"\t⚠️  Could not subscribe to changes: {_sub_e}")
 
@@ -404,6 +427,11 @@ class Plugin(indigo.PluginBase):
         # permissions error there used to abort startup half-way — no webhooks,
         # no change subscriptions, and the handler thrown away.
         self._configure_claude_code()
+
+        # One line once everything is up, rather than "ready" before anything was.
+        tools = len(getattr(self.mcp_handler, "_tools", None) or {})
+        self.logger.info(f"Claude Bridge v{self.pluginVersion} is serving {tools} tools at "
+                         f"{self._get_mcp_client_urls()[0]['url']}")
 
     def _configure_claude_code(self, prefs=None) -> None:
         """Deploy the proxy and register it with Claude Code, if the user has
@@ -509,12 +537,15 @@ class Plugin(indigo.PluginBase):
             # dispatcher (which needs the manager for on_expired/persist), then
             # wire the dwell dispatch callback back — avoids a construction cycle.
             self.webhook_manager = SubscriptionManager(
-                logger=self.logger, store=self.webhook_store)
+                logger=self.logger, store=self.webhook_store,
+                entity_reader=self._webhook_entity)
             self.webhook_dispatcher = WebhookDispatcher(
                 allowlist_provider=self._webhook_allowlist_provider,
                 logger=self.logger,
                 on_expired=lambda s: self.webhook_manager.delete(s.subscription_id),
                 persist=self.webhook_manager.save,
+                on_quarantined=self.webhook_manager.note_quarantined,
+                redact=self._webhook_redact,
             )
             self.webhook_manager.set_dispatch_callback(self.webhook_dispatcher.dispatch)
             self.webhook_handler = WebhookHandler(
@@ -522,6 +553,7 @@ class Plugin(indigo.PluginBase):
                 self._webhook_allowlist_provider,
                 enabled_provider=lambda: self.webhooks_enabled,
                 logger=self.logger,
+                entity_exists=lambda kind, eid: self._webhook_entity(kind, eid) is not None,
             )
             loaded = self.webhook_manager.load_from_store()
             if self.webhooks_enabled:
@@ -530,10 +562,31 @@ class Plugin(indigo.PluginBase):
                     f"\t✅ Event Webhooks ENABLED ({loaded} subscription(s), "
                     f"{len(self._webhook_static_hosts)} allow-list entr(ies))")
             else:
-                self.logger.info("\tEvent Webhooks disabled (enable in plugin config to use)")
+                self.logger.debug("Event Webhooks disabled (enable in plugin config to use)")
         except Exception as e:
             self.logger.error(f"\t❌ Webhook subsystem init failed: {e}")
             self.webhook_handler = None
+
+    @staticmethod
+    def _webhook_entity(entity_type: str, entity_id) -> Optional[dict]:
+        """The device or variable as a dict now, or None if there is none."""
+        collection = indigo.devices if entity_type == "device" else indigo.variables
+        try:
+            entity_id = int(entity_id)
+        except (TypeError, ValueError):
+            return None
+        if entity_id not in collection:
+            return None
+        return dict(collection[entity_id])
+
+    def _webhook_redact(self, payload):
+        """A webhook body with every known secret value blanked, as a tool
+        reply would be. Raises when the values cannot be read, so the
+        dispatcher holds the event back rather than send it unchecked."""
+        if self.mcp_handler is None:
+            raise RuntimeError("secret values not available")
+        values = self.mcp_handler._get_secret_redactor().load()
+        return SecretRedactor.redact_obj(payload, values)
 
     def _reconfigure_webhooks(self) -> None:
         """On a config save: re-read enabled + allow-list, start/stop the worker."""
@@ -579,6 +632,17 @@ class Plugin(indigo.PluginBase):
                 self.webhook_dispatcher.dispatch(sub, event)
         except Exception:
             self.logger.exception("webhook variable-change eval failed (contained)")
+
+    def _webhook_entity_deleted(self, kind: str, entity) -> None:
+        """Switch off the webhooks that watched a deleted device or variable
+        and cancel its pending dwell timers."""
+        manager = getattr(self, "webhook_manager", None)
+        if manager is None:
+            return
+        try:
+            manager.entity_deleted(kind, entity.id)
+        except Exception:
+            self.logger.exception("webhook clean-up after a delete failed (contained)")
 
     def list_webhooks_menu(self) -> None:
         """Plugins menu: print the current webhook subscriptions (no secrets)."""
@@ -991,7 +1055,7 @@ class Plugin(indigo.PluginBase):
                               "ships Contents/Resources/mcp-manifest.json")
             return
         gate = ("allowed" if self.external_tools_allow_writes
-                else "REFUSED — untick 'Allow plugin-provided tools to make changes' under Configure")
+                else "REFUSED — tick 'Allow plugin-provided tools to make changes' under Configure to allow them")
         indigo.server.log(f"Claude Bridge — plugin-provided MCP tools (writes {gate}):\n"
                           + "\n".join(lines))
 
@@ -1428,6 +1492,7 @@ class Plugin(indigo.PluginBase):
         super().deviceDeleted(dev)
         self._mark_index_dirty()
         self._note_cache_change("device")
+        self._webhook_entity_deleted("device", dev)
 
     def variableCreated(self, var: indigo.Variable) -> None:
         super().variableCreated(var)
@@ -1438,6 +1503,7 @@ class Plugin(indigo.PluginBase):
         super().variableDeleted(var)
         self._mark_index_dirty()
         self._note_cache_change("variable")
+        self._webhook_entity_deleted("variable", var)
 
     def actionGroupCreated(self, group) -> None:
         super().actionGroupCreated(group)
@@ -1591,84 +1657,126 @@ class Plugin(indigo.PluginBase):
         :param user_cancelled: True if the user cancelled the dialog
         """
         if not user_cancelled:
-            self.logger.info("Applying configuration changes...")
-
-            # Update ALL configuration values from the dialog
+            # Count the warnings this save raises, so the closing line says
+            # "successfully" only when there were none.
+            warnings = _WarningCounter()
+            self.logger.addHandler(warnings)
             try:
-                self.log_level = int(values_dict.get("log_level", 20))
-            except (TypeError, ValueError):
-                self.log_level = logging.INFO
-            self.indigo_log_handler.setLevel(self.log_level)
-            self.plugin_file_handler.setLevel(self.log_level)
-            logging.getLogger("Plugin").setLevel(self.log_level)
-
-            # Coerce the checkboxes via as_bool: a saved dialog can hand back
-            # the string 'false', and bool('false') is True.
-            self.allow_destructive_delete = as_bool(
-                values_dict.get("allow_destructive_delete"), False)
-            self.confirm_step_enabled = as_bool(values_dict.get("confirm_step_enabled"), True)
-            self.confirm_devices = confirm_ids_text(values_dict.get("confirm_devices"))
-            self.external_tools_allow_writes = as_bool(
-                values_dict.get("external_tools_allow_writes"), True)
-
-            # Phase 2 — apply rate-limit / cache changes live (no restart needed).
-            # Coerce ALL three before assigning any: a single try around both the
-            # coercions and the live push meant a bad cache_ttl_seconds left the
-            # two rate-limit fields already reassigned while the running limiter
-            # kept the old values — plugin state and behaviour diverged silently
-            # until the next restart.
-            try:
-                _per_minute = max(1, int(values_dict.get("rate_limit_per_minute", 120)))
-                _per_day    = max(1, int(values_dict.get("rate_limit_per_day", 5000)))
-                _cache_ttl  = max(0, min(300, int(values_dict.get("cache_ttl_seconds", 60))))
-            except (TypeError, ValueError) as _e:
-                self.logger.warning(f"\t⚠️  Could not parse Phase 2 settings, keeping "
-                                    f"the current values: {_e}")
+                self._apply_prefs(values_dict)
+            finally:
+                self.logger.removeHandler(warnings)
+            if warnings.count:
+                self.logger.warning(
+                    f"Configuration saved, with {warnings.count} warning(s) above to read.")
             else:
-                self.rate_limit_per_minute = _per_minute
-                self.rate_limit_per_day    = _per_day
-                self.cache_ttl_seconds     = _cache_ttl
-            try:
-                if self.mcp_handler:
-                    limiter = self.mcp_handler.rate_limiter
-                    limiter.per_minute = self.rate_limit_per_minute
-                    limiter.per_day    = self.rate_limit_per_day
-                    self.mcp_handler.tool_cache.set_ttl(self.cache_ttl_seconds)
-                    admin = limiter.effective_limits()["admin"]
-                    self.logger.info(
-                        f"\t✅ Rate limits updated: {self.rate_limit_per_minute}/min, "
-                        f"{self.rate_limit_per_day}/day per access key (an admin key gets "
-                        f"{admin['per_minute']}/min, {admin['per_day']}/day); "
-                        f"cache TTL {self.cache_ttl_seconds}s"
-                    )
-            except Exception as _e:
-                self.logger.warning(f"\t⚠️  Could not apply Phase 2 settings to the "
-                                    f"running handler: {_e}")
+                self.logger.info(
+                    "✅ Configuration updated successfully. Changes will take effect on next "
+                    "MCP request.")
 
-            # Claude Code's connection (3.8.0): rewrite ~/.mcp.json at once when
-            # the transport or the auto-configure box changed, rather than at
-            # the next plugin start.
-            if (self._claude_code_setting(values_dict)
-                    != getattr(self, "_applied_claude_code", None)):
-                self._configure_claude_code(values_dict)
+    def _log_confirm_list_change(self, old_text: str, new_text: str) -> None:
+        """Name the devices a Configure save added to or took off the confirm
+        list. One plain click in the list replaces the whole selection, so a
+        protected device can drop off unseen; this line makes it seen."""
+        def ids(text):
+            return {w for w in str(text or "").replace(",", " ").split() if w.isdigit()}
 
-            # Apply webhook config live (enable/disable + allow-list) — no restart needed
-            try:
-                self._reconfigure_webhooks()
-            except Exception as _we:
-                self.logger.warning(f"\t⚠️  Could not apply webhook settings: {_we}")
+        def names(id_set):
+            out = []
+            for did in sorted(id_set, key=int):
+                try:
+                    out.append(f"'{indigo.devices[int(did)].name}' ({did})")
+                except Exception:
+                    out.append(f"device {did}")
+            return ", ".join(out)
 
-            # Republish runtime config (same as startup — see runtime_config.py
-            # for why this does not go through os.environ).
-            runtime_config.configure(
-                allow_destructive_delete = self.allow_destructive_delete,
-                confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
-                confirm_devices          = getattr(self, "confirm_devices", ""),
-            )
+        before, after = ids(old_text), ids(new_text)
+        if before == after:
+            return
+        if after - before:
+            self.logger.info(f"Confirm step: added {names(after - before)}")
+        if before - after:
+            self.logger.warning(f"Confirm step: {names(before - after)} no longer need(s) "
+                                f"confirming. If that was a slip, Command-click to pick "
+                                f"several devices in the list.")
 
-            self.logger.info(
-                "✅ Configuration updated successfully. Changes will take effect on next MCP request."
-            )
+    def _apply_prefs(self, values_dict) -> None:
+        """The body of a Configure save (closedPrefsConfigUi)."""
+        self.logger.info("Applying configuration changes...")
+
+        # Update ALL configuration values from the dialog
+        try:
+            self.log_level = int(values_dict.get("log_level", 20))
+        except (TypeError, ValueError):
+            self.log_level = logging.INFO
+        self.indigo_log_handler.setLevel(self.log_level)
+        self.plugin_file_handler.setLevel(self.log_level)
+        logging.getLogger("Plugin").setLevel(self.log_level)
+
+        # Coerce the checkboxes via as_bool: a saved dialog can hand back
+        # the string 'false', and bool('false') is True.
+        self.allow_destructive_delete = as_bool(
+            values_dict.get("allow_destructive_delete"), False)
+        self.confirm_step_enabled = as_bool(values_dict.get("confirm_step_enabled"), True)
+        new_confirm = confirm_ids_text(values_dict.get("confirm_devices"))
+        self._log_confirm_list_change(getattr(self, "confirm_devices", ""), new_confirm)
+        self.confirm_devices = new_confirm
+        self.external_tools_allow_writes = as_bool(
+            values_dict.get("external_tools_allow_writes"), True)
+
+        # Phase 2 — apply rate-limit / cache changes live (no restart needed).
+        # Coerce ALL three before assigning any: a single try around both the
+        # coercions and the live push meant a bad cache_ttl_seconds left the
+        # two rate-limit fields already reassigned while the running limiter
+        # kept the old values — plugin state and behaviour diverged silently
+        # until the next restart.
+        try:
+            _per_minute = max(1, int(values_dict.get("rate_limit_per_minute", 120)))
+            _per_day    = max(1, int(values_dict.get("rate_limit_per_day", 5000)))
+            _cache_ttl  = max(0, min(300, int(values_dict.get("cache_ttl_seconds", 60))))
+        except (TypeError, ValueError) as _e:
+            self.logger.warning(f"\t⚠️  Could not parse Phase 2 settings, keeping "
+                                f"the current values: {_e}")
+        else:
+            self.rate_limit_per_minute = _per_minute
+            self.rate_limit_per_day    = _per_day
+            self.cache_ttl_seconds     = _cache_ttl
+        try:
+            if self.mcp_handler:
+                limiter = self.mcp_handler.rate_limiter
+                limiter.per_minute = self.rate_limit_per_minute
+                limiter.per_day    = self.rate_limit_per_day
+                self.mcp_handler.tool_cache.set_ttl(self.cache_ttl_seconds)
+                admin = limiter.effective_limits()["admin"]
+                self.logger.info(
+                    f"\t✅ Rate limits updated: {self.rate_limit_per_minute}/min, "
+                    f"{self.rate_limit_per_day}/day per access key (an admin key gets "
+                    f"{admin['per_minute']}/min, {admin['per_day']}/day); "
+                    f"cache TTL {self.cache_ttl_seconds}s"
+                )
+        except Exception as _e:
+            self.logger.warning(f"\t⚠️  Could not apply Phase 2 settings to the "
+                                f"running handler: {_e}")
+
+        # Claude Code's connection (3.8.0): rewrite ~/.mcp.json at once when
+        # the transport or the auto-configure box changed, rather than at
+        # the next plugin start.
+        if (self._claude_code_setting(values_dict)
+                != getattr(self, "_applied_claude_code", None)):
+            self._configure_claude_code(values_dict)
+
+        # Apply webhook config live (enable/disable + allow-list) — no restart needed
+        try:
+            self._reconfigure_webhooks()
+        except Exception as _we:
+            self.logger.warning(f"\t⚠️  Could not apply webhook settings: {_we}")
+
+        # Republish runtime config (same as startup — see runtime_config.py
+        # for why this does not go through os.environ).
+        runtime_config.configure(
+            allow_destructive_delete = self.allow_destructive_delete,
+            confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
+            confirm_devices          = getattr(self, "confirm_devices", ""),
+        )
 
     ########################################
     # Menu callbacks

@@ -25,6 +25,22 @@ from ..security.egress_guard import Allowlist
 _logger = logging.getLogger("Plugin")
 
 
+def _string_list(data: dict, field: str) -> List[str]:
+    """The field as a list of strings. Anything else in it is skipped and
+    logged, never allowed to break every delivery."""
+    value = data.get(field, [])
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        _logger.error(f"webhook_allowlist.json: '{field}' is not a list; ignoring it")
+        return []
+    good = [v for v in value if isinstance(v, str)]
+    if len(good) != len(value):
+        _logger.error(f"webhook_allowlist.json: {len(value) - len(good)} entr(ies) in "
+                      f"'{field}' are not text; ignoring them")
+    return good
+
+
 def load_allowlist(
     static_entries: Optional[Sequence[str]] = None,
     static_http_entries: Optional[Sequence[str]] = None,
@@ -32,18 +48,27 @@ def load_allowlist(
 ) -> Allowlist:
     """Return a freshly-built Allowlist unioning the static entries with the
     on-disk JSON file (if present)."""
-    entries: List[str] = list(static_entries or [])
-    http_entries: List[str] = list(static_http_entries or [])
+    static: List[str] = list(static_entries or [])
+    static_http: List[str] = list(static_http_entries or [])
+    entries, http_entries = list(static), list(static_http)
 
     if json_path and os.path.exists(json_path):
         try:
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            entries += list(data.get("allow_hosts", []) or [])
-            entries += list(data.get("allow_extra_cidrs", []) or [])
-            http_entries += list(data.get("allow_http_hosts", []) or [])
+            if not isinstance(data, dict):
+                raise ValueError(f"its top level is a {type(data).__name__}, not an object")
+            entries += _string_list(data, "allow_hosts")
+            entries += _string_list(data, "allow_extra_cidrs")
+            http_entries += _string_list(data, "allow_http_hosts")
         except Exception as e:
             # Fail-closed: ignore a bad file, keep only the static entries.
             _logger.error(f"webhook_allowlist.json unreadable ({e}); ignoring it")
+            entries, http_entries = list(static), list(static_http)
 
-    return Allowlist.from_entries(entries, http_entries)
+    try:
+        return Allowlist.from_entries(entries, http_entries)
+    except Exception as e:
+        _logger.error(f"webhook_allowlist.json could not be used ({type(e).__name__}); "
+                      f"using the allow-list from the plugin settings only")
+        return Allowlist.from_entries(static, static_http)

@@ -6,7 +6,7 @@
 #              and ~/.claude/settings.json
 # Author:      CliveS & Claude Opus 5.5
 # Date:        29-09-2026
-# Version:     1.3
+# Version:     1.4
 #
 # Moved out of plugin.py in the 3.0 spring clean so it can be tested against
 # temporary folders. Every path comes in as an argument; nothing here imports
@@ -35,6 +35,14 @@
 #   user_scope_command() gives the matching `claude mcp add-json -s user`
 #   line, because the user-level entry in ~/.claude.json is Claude Code's own
 #   file, rewritten by every running session, and is not edited from here.
+#
+# 1.4 (07-12-2026): a start that reads no key keeps the deployed proxy's
+#   working key instead of writing the placeholder over it; an unchanged proxy
+#   is not rewritten, so "configured" is logged only when something changed;
+#   ~/.mcp.json and ~/.claude/settings.json are replaced in one step keeping
+#   their mode; the settings.json entry is added once, and a user who takes it
+#   out is not overruled; an https HTTP entry keeps the certificate's host,
+#   and an IPv6 host gets its brackets.
 
 import ipaddress
 import json
@@ -226,21 +234,57 @@ def patch_bearer_token(proxy_path: Path, token: str, logger) -> bool:
         return False
 
 
+PLACEHOLDER_TOKEN = "REPLACE_AT_INSTALL"
+
+
+def _deployed_token(dest_proxy: Path) -> str:
+    """The real access key already in a deployed proxy, or "" if there is no
+    file, no token line, or only the placeholder."""
+    try:
+        match = _TOKEN_LINE.search(Path(dest_proxy).read_text(encoding="utf-8"))
+        if not match:
+            return ""
+        token = json.loads(match.group(0)[len(match.group(1)):])
+    except (OSError, ValueError, UnicodeDecodeError):
+        return ""
+    if not isinstance(token, str) or not token.strip() or token == PLACEHOLDER_TOKEN:
+        return ""
+    return token
+
+
+def _same_private_file(path: Path, text: str) -> bool:
+    """True when path already holds exactly text and is owner-only."""
+    try:
+        st = os.stat(path)
+        if (st.st_mode & 0o777) != 0o600:
+            return False
+        return Path(path).read_text(encoding="utf-8") == text
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
                  web_server_url: Optional[str] = None) -> Optional[bool]:
     """Copy the bundled proxy into Indigo's Scripts folder and patch the token
     and the web server's address.
 
-    Returns True when the proxy was deployed with a token, False when it was
-    copied but carries no token, None when the bundle has no proxy to copy.
-    The token comes from Indigo's secrets.json first, then from
-    CLAUDEBRIDGE_BEARER_TOKEN in IndigoSecrets.py (``fallback_token``). The
-    address comes from ``web_server_url`` (indigo.server.getWebServerURL()),
-    falling back to http://localhost:8176."""
+    Returns True when the deployed proxy carries a token, False when it
+    carries none, None when the bundle has no proxy to copy. The token comes
+    from Indigo's secrets.json first, then from CLAUDEBRIDGE_BEARER_TOKEN in
+    IndigoSecrets.py (``fallback_token``). The address comes from
+    ``web_server_url`` (indigo.server.getWebServerURL()), falling back to
+    http://localhost:8176."""
+    return _deploy_proxy(bundle_dir, install_folder, fallback_token, logger,
+                         web_server_url)[0]
+
+
+def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
+                  web_server_url: Optional[str] = None) -> Tuple[Optional[bool], bool]:
+    """deploy_proxy's work. Returns (carries a token, the file changed)."""
     bundle_proxy = Path(bundle_dir) / PROXY_NAME
     if not bundle_proxy.exists():
         logger.warning(f"\t{PROXY_NAME} not found in bundle — skipping proxy setup")
-        return None
+        return None, False
     scripts_dir = scripts_dir_for(install_folder)
     dest_proxy  = scripts_dir / PROXY_NAME
     scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +295,12 @@ def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
         logger.debug(f"\tMCP proxy points at {target[0]}://{target[1]}:{target[2]}")
 
     token = read_iws_token(install_folder, logger) or (fallback_token or "")
+    kept = ""
+    if not token:
+        # A start that cannot read a key (secrets.json mid-edit, say) must not
+        # take a working key away from a proxy that already has one.
+        kept = _deployed_token(dest_proxy)
+        token = kept
     patched = False
     if not token:
         logger.error(
@@ -266,13 +316,25 @@ def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
         new_source = _patch_source(source, token, logger)
         if new_source is not None:
             source, patched = new_source, True
+        elif _deployed_token(dest_proxy):
+            # The bundle's token line is missing: keep the working proxy
+            # rather than replace it with one that cannot authenticate.
+            return True, False
+    if kept and patched:
+        logger.error(
+            "[Config] No access key could be read from Indigo's secrets.json or "
+            "IndigoSecrets.py, so the MCP proxy keeps the key it already had. Fix "
+            "secrets.json and restart the plugin if that key has changed.")
 
     # The deployed proxy may hold the live token, so it is written owner-only
     # from the first byte (it used to be copied at the bundle's mode and
-    # chmodded afterwards).
-    write_private(dest_proxy, source)
+    # chmodded afterwards). Unchanged content is not rewritten, so a start
+    # that changed nothing says so.
+    changed = not _same_private_file(dest_proxy, source)
+    if changed:
+        write_private(dest_proxy, source)
     _remove_compiled_proxy(scripts_dir, logger)
-    return patched
+    return patched, changed
 
 
 def _remove_compiled_proxy(scripts_dir: Path, logger) -> None:
@@ -305,6 +367,15 @@ def mcp_entry(proxy_path: Path, transport: str = TRANSPORT_SCRIPT,
     """The indigo-mcp server entry Claude Code reads, for either transport."""
     if normalise_transport(transport) == TRANSPORT_HTTP:
         scheme, host, port = web_server_target(web_server_url)
+        if scheme == "https":
+            # Claude Code checks the certificate itself, and Indigo's names
+            # the Mac's network name, never "localhost": keep the URL's host.
+            try:
+                host = urlsplit(str(web_server_url or "")).hostname or host
+            except ValueError:
+                pass
+        if ":" in host:
+            host = f"[{host}]"          # an IPv6 literal needs its brackets back
         return {
             "type": "http",
             "url": f"{scheme}://{host}:{port}{MCP_PATH}",
@@ -317,6 +388,34 @@ def mcp_entry(proxy_path: Path, transport: str = TRANSPORT_SCRIPT,
 def user_scope_command(entry: dict) -> str:
     """The Terminal line that makes the user-level indigo-mcp entry match."""
     return f"claude mcp add-json -s user {SERVER_KEY} {shlex.quote(json.dumps(entry))}"
+
+
+def write_keeping_mode(path: Path, text: str) -> None:
+    """Replace a file the user owns in one step (a temp file beside it, then
+    os.replace), keeping its mode, so a crash mid-write never leaves it cut
+    short. A new file is made owner-only."""
+    path = Path(path)
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o600
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def update_mcp_json(home, proxy_path: Path, logger, entry: Optional[dict] = None) -> bool:
@@ -332,31 +431,59 @@ def update_mcp_json(home, proxy_path: Path, logger, entry: Optional[dict] = None
         if data.get("mcpServers", {}).get(SERVER_KEY) == entry:
             return False
         data.setdefault("mcpServers", {})[SERVER_KEY] = entry
-        mcp_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        write_keeping_mode(mcp_json_path, json.dumps(data, indent=2) + "\n")
         return True
     except Exception as exc:
         logger.warning(f"\t⚠️  Could not update ~/.mcp.json: {exc}")
         return False
 
 
-def update_claude_settings(home, logger) -> bool:
-    """Add indigo-mcp to enabledMcpjsonServers in ~/.claude/settings.json.
-    True when the file changed; every other setting is left as it was."""
+SETTINGS_MARKER = "claude-settings-entry-added"
+
+
+def update_claude_settings(home, logger, marker: Optional[Path] = None) -> bool:
+    """Add indigo-mcp to enabledMcpjsonServers in ~/.claude/settings.json,
+    once. That list is user-level, so it approves a project .mcp.json entry
+    of that name in any folder the user trusts. `marker` records that it was
+    added (or found): after that a user who takes it out is not overruled at
+    the next start. True when the file changed; every other setting is left
+    as it was."""
     settings_path = Path(home) / ".claude" / "settings.json"
     try:
         data = (json.loads(settings_path.read_text(encoding="utf-8"))
                 if settings_path.exists() else {})
         enabled = data.get("enabledMcpjsonServers", [])
         if SERVER_KEY in enabled:
+            _touch(marker)
+            return False
+        if marker is not None and Path(marker).exists():
+            logger.debug(f"\t{SERVER_KEY} was taken out of enabledMcpjsonServers; left out")
             return False
         enabled.append(SERVER_KEY)
         data["enabledMcpjsonServers"] = enabled
         settings_path.parent.mkdir(parents=True, exist_ok=True)
-        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        write_keeping_mode(settings_path, json.dumps(data, indent=2) + "\n")
+        _touch(marker)
         return True
     except Exception as exc:
         logger.warning(f"\t⚠️  Could not update ~/.claude/settings.json: {exc}")
         return False
+
+
+def _touch(marker: Optional[Path]) -> None:
+    if marker is None:
+        return
+    try:
+        Path(marker).parent.mkdir(parents=True, exist_ok=True)
+        Path(marker).touch()
+    except OSError:
+        pass
+
+
+def settings_marker_for(install_folder) -> Path:
+    """Where the plugin records that it added the settings.json entry."""
+    return (Path(install_folder) / "Preferences" / "Plugins"
+            / "com.clives.indigoplugin.claudebridge" / SETTINGS_MARKER)
 
 
 def setup_claude_code_integration(logger, *, bundle_dir, install_folder, home,
@@ -371,8 +498,9 @@ def setup_claude_code_integration(logger, *, bundle_dir, install_folder, home,
     # Only claim the proxy was configured when the token actually went in -
     # reporting success on the no-token and patch-failed paths is how a broken
     # deployment looks healthy.
-    if deploy_proxy(bundle_dir, install_folder, fallback_token, logger,
-                    web_server_url=web_server_url):
+    patched, proxy_changed = _deploy_proxy(bundle_dir, install_folder, fallback_token,
+                                           logger, web_server_url=web_server_url)
+    if patched and proxy_changed:
         changed.append("proxy script")
     # The proxy is deployed for either transport: over HTTP it is what hands
     # Claude Code the access key.
@@ -380,12 +508,12 @@ def setup_claude_code_integration(logger, *, bundle_dir, install_folder, home,
     entry = mcp_entry(proxy_path, transport, web_server_url)
     if update_mcp_json(home, proxy_path, logger, entry):
         changed.append("~/.mcp.json")
-    if update_claude_settings(home, logger):
+    if update_claude_settings(home, logger, marker=settings_marker_for(install_folder)):
         changed.append("~/.claude/settings.json")
 
     if changed:
         logger.info(f"\t✅ Claude Code integration configured: {', '.join(changed)}")
         logger.info("\t   Restart Claude Code to activate the indigo-mcp tools")
     else:
-        logger.info("\t✅ Claude Code integration already up to date")
+        logger.debug("\tClaude Code integration already up to date")
     return changed

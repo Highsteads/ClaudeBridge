@@ -11,9 +11,10 @@
 #              would shadow a built-in tool is skipped, loudly. Every write
 #              tool checks the write gate at call time, so the Configure
 #              checkbox applies without a restart.
+#              1.1 (07-12-2026): passes a late outcome on to its listener; comment on the argument check corrected.
 # Author:      CliveS & Claude Fable 5.1
-# Date:        10-09-2026
-# Version:     1.0
+# Date:        07-12-2026
+# Version:     1.1
 
 import logging
 from typing import Callable, Dict, Iterable, List, Optional
@@ -35,6 +36,7 @@ class ExternalToolManager:
         self_plugin_id: str = "",
         write_gate_supplier: Optional[Callable[[], bool]] = None,
         get_plugin: Optional[Callable[[str], object]] = None,
+        late_outcome_listener: Optional[Callable[..., None]] = None,
     ):
         self.logger = logger or logging.getLogger("Plugin")
         self.self_plugin_id = self_plugin_id
@@ -42,6 +44,9 @@ class ExternalToolManager:
         # takes effect immediately.
         self.write_gate_supplier = write_gate_supplier or (lambda: True)
         self._get_plugin = get_plugin
+        # Called as (tool=<exposed name>, call_id, ok, error, seconds) when a
+        # call whose reply went back as "running" finally lands.
+        self.late_outcome_listener = late_outcome_listener
         self.manifests: List[ProviderManifest] = []
         self.rejected: List[str] = []        # manifests refused this scan, for the menu print
         self.skipped_names: List[str] = []   # exposed names dropped for colliding with a built-in
@@ -142,8 +147,10 @@ class ExternalToolManager:
             # **kwargs, so an unknown argument cannot TypeError here: the
             # provider's own validation is the authority and its refusal
             # comes back in-band for the model to correct on. The handler's
-            # schema check already refused arguments the manifest does not
-            # declare.
+            # schema check refuses arguments the manifest does not declare,
+            # but only for a tool that declares at least one property: a
+            # tool with no properties gets whatever is sent, and must ignore
+            # or refuse it itself.
             if tool.write and not self.write_gate_supplier():
                 return safe_json_dumps({"success": False, "provider": manifest.plugin_id,
                                         "error": WRITE_GATE_MESSAGE})
@@ -156,6 +163,15 @@ class ExternalToolManager:
                 timeout_seconds=tool.timeout_seconds,
                 logger=self.logger,
                 get_plugin=self._get_plugin,
+                on_late_outcome=lambda call_id, ok, error, seconds: self._late_outcome(
+                    exposed, call_id, ok, error, seconds),
             ))
-        fn.__name__ = manifest.exposed_name(tool)
+        exposed = manifest.exposed_name(tool)
+        fn.__name__ = exposed
         return fn
+
+    def _late_outcome(self, tool: str, call_id: str, ok: bool,
+                      error: Optional[str], seconds: float) -> None:
+        listener = self.late_outcome_listener
+        if listener is not None:
+            listener(tool=tool, call_id=call_id, ok=ok, error=error, seconds=seconds)

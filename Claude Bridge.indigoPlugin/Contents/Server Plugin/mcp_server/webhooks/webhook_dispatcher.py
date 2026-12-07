@@ -51,12 +51,29 @@ import time
 from typing import Any, Callable, Dict, Optional, Sequence
 from urllib.parse import urlsplit
 
-from ..security.egress_guard import EgressDenied, vet_url
+from ..security.egress_guard import EgressDenied, display_url, vet_url
+from ..security.secret_redactor import is_credential_name
 
 # How much of a receiver's response body to read before hanging up. Only the
 # status code matters to us, so this is purely about not letting a receiver
 # decide how much memory we spend.
 _RESPONSE_READ_CAP = 64 * 1024
+
+# Dropped events (queue full, rate cap) are reported once when dropping starts,
+# then at most once a minute with a count, never once per event.
+_DROP_REPORT_SECONDS = 60
+_REDACTED = "[redacted]"
+
+
+def _blank_credential_keys(value: Any) -> Any:
+    """A copy with every credential-named key's value replaced."""
+    if isinstance(value, dict):
+        return {k: (_REDACTED if is_credential_name(str(k).split(".")[-1])
+                    and v not in (None, "") else _blank_credential_keys(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_blank_credential_keys(v) for v in value]
+    return value
 
 
 def host_header(url: str) -> str:
@@ -81,6 +98,8 @@ class WebhookDispatcher:
         logger: Optional[logging.Logger] = None,
         on_expired: Optional[Callable[[Any], None]] = None,
         persist: Optional[Callable[[], None]] = None,
+        on_quarantined: Optional[Callable[[Any], None]] = None,
+        redact: Optional[Callable[[Any], Any]] = None,
         connect_timeout: int = 5,
         total_timeout: int = 10,
         max_retries: int = 3,
@@ -93,6 +112,13 @@ class WebhookDispatcher:
         self._logger = logger or logging.getLogger(__name__)
         self._on_expired = on_expired
         self._persist = persist
+        self._on_quarantined = on_quarantined
+        # Blanks known secret values (IndigoSecrets.py, secrets.json) in the
+        # body, as tool replies are. None = no values known.
+        self._redact = redact
+        self._drop_counts: Dict[str, int] = {}       # reason -> drops not yet reported
+        self._drop_reported: Dict[str, float] = {}   # reason -> monotonic time last reported
+        self._drop_lock = threading.Lock()
         self._connect_timeout = connect_timeout
         self._total_timeout = total_timeout
         self._max_retries = max_retries
@@ -179,10 +205,22 @@ class WebhookDispatcher:
             self._queue.put_nowait((sub, event))
         except queue.Full:
             self._dropped += 1
-            self._logger.warning(
-                f"webhook delivery queue full ({self._queue.maxsize}); event dropped "
-                f"(total dropped this run: {self._dropped})")
+            self._report_drop("queue",
+                              f"the webhook delivery queue is full ({self._queue.maxsize}), "
+                              f"so events are being dropped")
 
+    def _report_drop(self, reason: str, message: str) -> None:
+        """One WARNING when dropping starts, then at most one a minute with
+        the count since the last, never one per event."""
+        now = time.monotonic()
+        with self._drop_lock:
+            self._drop_counts[reason] = self._drop_counts.get(reason, 0) + 1
+            last = self._drop_reported.get(reason)
+            if last is not None and now - last < _DROP_REPORT_SECONDS:
+                return
+            count = self._drop_counts.pop(reason)
+            self._drop_reported[reason] = now
+        self._logger.warning(f"{message} ({count} dropped since the last report)")
     def get_stats(self) -> Dict[str, Any]:
         return {"queue_depth": self._queue.qsize(), "running": bool(self._worker and self._worker.is_alive())}
 
@@ -239,14 +277,26 @@ class WebhookDispatcher:
             allowlist = self._allowlist_provider()
             vetted = vet_url(sub.webhook_url, allowlist, resolve=True)
         except EgressDenied as e:
-            sub.record_failure(f"send-time egress check failed: {e}")
-            self._logger.warning(f"webhook {sub.subscription_id} dropped: {e}")
+            self._fail(sub, f"send-time egress check failed: {e}")
+            return
+        except Exception as e:
+            # A broken allow-list source must cost this event, recorded,
+            # never a traceback per event with nothing counted.
+            self._fail(sub, f"the allow-list could not be read ({type(e).__name__})")
             return
 
         # 2. body + size cap (measured on encoded bytes; over-cap => fail, never truncate-send)
-        body = json.dumps(event.to_dict(), default=str).encode("utf-8")
+        try:
+            body = json.dumps(self._safe_payload(event.to_dict()), default=str).encode("utf-8")
+        except Exception as e:
+            sub.record_dropped(f"event not sent: it could not be checked for credentials "
+                               f"({type(e).__name__})")
+            self._logger.warning(f"webhook {sub.subscription_id}: an event was not sent because "
+                                 f"it could not be checked for credentials "
+                                 f"({type(e).__name__})")
+            return
         if len(body) > sub.max_body_bytes:
-            sub.record_failure(f"payload {len(body)}B exceeds cap {sub.max_body_bytes}B")
+            self._fail(sub, f"payload {len(body)}B exceeds cap {sub.max_body_bytes}B")
             return
 
         # 3. GLOBAL rate cap — checked LAST of the pre-send gates so a token is
@@ -258,7 +308,9 @@ class WebhookDispatcher:
         # otherwise-healthy ones by exhausting the global budget.
         if not self._rate_ok():
             sub.record_dropped("global webhook rate cap reached; delivery dropped")
-            self._logger.warning(f"webhook {sub.subscription_id}: rate cap hit, dropped")
+            self._report_drop("rate", f"the webhook rate cap ({self._per_minute} a minute, "
+                                      f"{self._per_day} a day) is reached, so events are "
+                                      f"being dropped")
             return
 
         # 4. sign
@@ -285,6 +337,10 @@ class WebhookDispatcher:
             retryable = False
             try:
                 status = self._post_pinned(sub.webhook_url, pinned, headers, body, sub.verify_ssl)
+            except (UnicodeError, ValueError) as e:
+                # A header or URL http.client refuses to send: the same
+                # request fails the same way every time, so no retry.
+                error, http_status = f"delivery error: {e}", None
             except Exception as e:
                 error, http_status, retryable = f"delivery error: {e}", None, True
             else:
@@ -304,9 +360,39 @@ class WebhookDispatcher:
                 continue
             if retryable and attempt > 0:
                 error += f" (after {attempt + 1} attempts)"
-            sub.record_failure(error, http_status=http_status)
+            self._fail(sub, error, http_status=http_status)
             self._save()
             return
+
+    def _safe_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """The event with credential-named state keys blanked and every known
+        secret value replaced, as a tool reply would be."""
+        payload = dict(payload)
+        payload["state"] = _blank_credential_keys(payload.get("state") or {})
+        if self._redact is not None:
+            payload = self._redact(payload)
+        return payload
+
+    def _fail(self, sub: Any, error: str, http_status: Optional[int] = None) -> None:
+        """Record one failed event and say so in the event log: a WARNING for
+        the event, and an ERROR once when the failure run switches the
+        subscription off."""
+        was_enabled = sub.enabled
+        sub.record_failure(error, http_status=http_status)
+        name = sub.description or sub.subscription_id
+        self._logger.warning(f"Webhook '{name}' to {display_url(sub.webhook_url)}: "
+                             f"delivery failed: {error}")
+        if was_enabled and not sub.enabled:
+            self._logger.error(
+                f"Webhook '{name}' ({sub.subscription_id}) is switched off after "
+                f"{sub.stats.get('consecutive_failures')} failed events in a row. Fix the "
+                f"receiver, then choose Plugins > Claude Bridge > Re-enable Quarantined Event "
+                f"Webhooks.")
+            if self._on_quarantined is not None:
+                try:
+                    self._on_quarantined(sub)
+                except Exception:
+                    self._logger.exception("on_quarantined callback failed (contained)")
 
     def _backoff(self, attempt: int) -> bool:
         """Interruptible exponential backoff. Returns True if shutdown was

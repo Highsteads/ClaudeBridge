@@ -22,6 +22,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..common.state_filter import StateFilter
+from ..security.egress_guard import display_url
 from .event_model import Event
 from .subscription_model import Subscription
 from .subscription_store import SubscriptionStore
@@ -36,8 +37,15 @@ class SubscriptionManager:
         logger: Optional[logging.Logger] = None,
         store: Optional[SubscriptionStore] = None,
         dispatch_callback: Optional[Callable[[Subscription, Event], None]] = None,
+        entity_reader: Optional[Callable[[str, Any], Optional[Dict[str, Any]]]] = None,
     ):
         self._logger = logger or logging.getLogger(__name__)
+        # (entity_type, id) -> the entity as a dict now, or None if it is gone.
+        # Read when a dwell timer runs out, so the event sent is checked
+        # against the entity as it is then, not as it was when the timer was
+        # armed. None (unit tests) sends the armed event unchecked.
+        self._entity_reader = entity_reader
+        self._dispatch: Optional[Callable[[Subscription, Event], None]] = None
         self._subs: Dict[str, Subscription] = {}
         self._lock = threading.Lock()
         # Held across snapshot AND write, so two saves cannot cross: with the
@@ -58,8 +66,39 @@ class SubscriptionManager:
 
     def set_dispatch_callback(self, callback: Callable[[Subscription, Event], None]) -> None:
         """Wire the callback a dwell timer fires when its duration elapses."""
-        self._dwell = DwellTimerQueue(on_elapsed=callback, logger=self._logger)
+        self._dispatch = callback
+        self._dwell = DwellTimerQueue(on_elapsed=self._dwell_elapsed, logger=self._logger)
 
+    def set_entity_reader(self, reader: Callable[[str, Any], Optional[Dict[str, Any]]]) -> None:
+        self._entity_reader = reader
+
+    def _dwell_elapsed(self, sub: Subscription, pending: "_PendingDwell") -> None:
+        """A dwell timer ran out. Send only if the subscription is still on,
+        the entity still exists and the condition still holds, with the state
+        as it is now."""
+        if not sub.enabled or self.get(sub.subscription_id) is not sub:
+            return
+        event = pending.armed_event
+        if self._entity_reader is not None:
+            try:
+                current = self._entity_reader(sub.entity_type, pending.entity_id)
+            except Exception as exc:
+                self._logger.warning(f"Webhook {sub.subscription_id}: the {sub.entity_type} "
+                                     f"could not be read when its dwell ran out "
+                                     f"({type(exc).__name__}), so nothing was sent")
+                return
+            if current is None:
+                return                              # deleted while the timer ran
+            try:
+                still = StateFilter.matches_state(current, sub.conditions)
+            except Exception:
+                still = False
+            if not still:
+                return                              # reverted unseen (quarantine, unwatched field)
+            event = pending.build_event(pending.orig, current, sub)
+            event.state["dwell_seconds"] = sub.duration_seconds
+        if self._dispatch is not None:
+            self._dispatch(sub, event)
     # ------------------------------------------------------------------
     # CRUD + persistence
     # ------------------------------------------------------------------
@@ -90,7 +129,7 @@ class SubscriptionManager:
         self._logger.info(
             f"Webhook subscription added: {sub.subscription_id} "
             f"({sub.entity_type}{':' + str(sub.entity_id) if sub.entity_id is not None else ''}) "
-            f"-> {sub.webhook_url}"
+            f"-> {display_url(sub.webhook_url)}"
         )
         return sub
 
@@ -141,6 +180,44 @@ class SubscriptionManager:
             self._save()
             self._logger.info(f"Re-enabled {len(lifted)} quarantined webhook subscription(s)")
         return [s.subscription_id for s in lifted]
+
+    def note_quarantined(self, sub: Subscription) -> None:
+        """The dispatcher switched a subscription off after repeated failures:
+        drop its pending dwell timers (their events may be stale by the time
+        it is switched back on) and stop watching for it."""
+        if self._dwell:
+            self._dwell.cancel_subscription(sub.subscription_id)
+        with self._lock:
+            self._rebuild_watch_locked()
+        self._save()
+
+    def entity_deleted(self, entity_type: str, entity_id: Any) -> List[str]:
+        """A device or variable was deleted. Its pending dwell timers are
+        cancelled, and every subscription scoped to it is switched off with
+        last_error 'entity deleted' (left in place, so the owner sees it in
+        webhook_list). Returns the ids switched off."""
+        try:
+            entity_id = int(entity_id)
+        except (TypeError, ValueError):
+            return []
+        with self._lock:
+            subs = [s for s in self._subs.values() if s.entity_type == entity_type]
+            orphaned = [s for s in subs if s.entity_id == entity_id and s.enabled]
+            for s in orphaned:
+                s.enabled = False
+                s.stats["last_error"] = f"entity deleted: {entity_type} {entity_id} no longer exists"
+            if orphaned:
+                self._rebuild_watch_locked()
+        if self._dwell:
+            for s in subs:
+                self._dwell.cancel(s.subscription_id, entity_id)
+        for s in orphaned:
+            name = s.description or s.subscription_id
+            self._logger.warning(f"Webhook '{name}' ({s.subscription_id}) is switched off: the "
+                                 f"{entity_type} it watched ({entity_id}) was deleted")
+        if orphaned:
+            self._save()
+        return [s.subscription_id for s in orphaned]
 
     def get(self, subscription_id: str) -> Optional[Subscription]:
         with self._lock:
@@ -197,13 +274,27 @@ class SubscriptionManager:
         self, orig_dev: Dict[str, Any], new_dev: Dict[str, Any]
     ) -> List[Tuple[Subscription, Event]]:
         """Return (sub, event) pairs whose condition just transitioned into match."""
-        if not self._device_changed(orig_dev, new_dev):
-            return []
         device_id = new_dev.get("id")
         with self._lock:
             subs = [s for s in self._subs.values()
                     if s.enabled and s.entity_type == "device"]
+        # A condition may name any top-level field (errorState, enabled ...),
+        # so a change to a field some subscription names counts as a change.
+        watched = self._condition_fields(subs)
+        if not (self._device_changed(orig_dev, new_dev)
+                or any(orig_dev.get(k) != new_dev.get(k) for k in watched)):
+            return []
         return self._evaluate(subs, orig_dev, new_dev, device_id, self._build_device_event)
+
+    @staticmethod
+    def _condition_fields(subs) -> List[str]:
+        """Top-level field names the subscriptions' conditions name."""
+        fields = set()
+        for s in subs:
+            if isinstance(s.conditions, dict):
+                fields.update(str(k) for k in s.conditions
+                              if k not in ("any_change", "states"))
+        return sorted(fields)
 
     def evaluate_variable_change(
         self, orig_var: Dict[str, Any], new_var: Dict[str, Any]
@@ -225,7 +316,7 @@ class SubscriptionManager:
 
             if sub.conditions.get("any_change"):
                 # The quick-reject above already proved a real change happened.
-                self._emit(sub, build_event(orig, new, sub), entity_id, matches)
+                self._emit(sub, build_event(orig, new, sub), entity_id, matches, orig, build_event)
                 continue
 
             # One webhook's conditions must never stop the others being
@@ -239,16 +330,17 @@ class SubscriptionManager:
                                      f"skipped for this change")
                 continue
             if new_match and not old_match:
-                self._emit(sub, build_event(orig, new, sub), entity_id, matches)
+                self._emit(sub, build_event(orig, new, sub), entity_id, matches, orig, build_event)
             elif old_match and not new_match:
                 if sub.duration_seconds and self._dwell:
                     self._dwell.cancel(sub.subscription_id, entity_id)
         return matches
 
-    def _emit(self, sub, event, entity_id, matches):
+    def _emit(self, sub, event, entity_id, matches, orig=None, build_event=None):
         """Either fire now, or arm a dwell timer if the subscription is duration-gated."""
         if sub.duration_seconds and self._dwell:
-            self._dwell.start(sub, event, sub.duration_seconds, entity_id)
+            self._dwell.start(sub, _PendingDwell(event, orig or {}, entity_id, build_event),
+                              sub.duration_seconds, entity_id)
         else:
             matches.append((sub, event))
 
@@ -264,10 +356,12 @@ class SubscriptionManager:
         return orig.get("states", {}) != new.get("states", {})
 
     @staticmethod
-    def _changed_keys(orig: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
+    def _changed_keys(orig: Dict[str, Any], new: Dict[str, Any],
+                      extra: Optional[List[str]] = None) -> List[str]:
         changed = []
-        for key in ("onState", "onOffState", "brightness", "brightnessLevel", "value"):
-            if key in new and orig.get(key) != new.get(key):
+        for key in ("onState", "onOffState", "brightness", "brightnessLevel", "value",
+                    *(extra or [])):
+            if key in new and key not in changed and orig.get(key) != new.get(key):
                 changed.append(key)
         o_states = orig.get("states", {}) or {}
         n_states = new.get("states", {}) or {}
@@ -279,7 +373,7 @@ class SubscriptionManager:
     def _build_device_event(self, orig, new, sub) -> Event:
         device_id = new.get("id")
         name = new.get("name", "Unknown")
-        changed = self._changed_keys(orig, new)
+        changed = self._changed_keys(orig, new, self._condition_fields([sub]))
         old_state, new_state = {}, {}
         for key in changed:
             if key.startswith("states."):
@@ -314,3 +408,15 @@ class SubscriptionManager:
             trigger={"subscription_id": sub.subscription_id, "conditions": sub.conditions},
             human={"title": f"{name} changed", "summary": f"{name}: {old_value} -> {new_value}"},
         )
+
+
+class _PendingDwell:
+    """What a dwell timer needs to check the entity again when it runs out."""
+
+    __slots__ = ("armed_event", "orig", "entity_id", "build_event")
+
+    def __init__(self, armed_event, orig, entity_id, build_event):
+        self.armed_event = armed_event
+        self.orig = orig
+        self.entity_id = entity_id
+        self.build_event = build_event

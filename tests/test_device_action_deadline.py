@@ -56,6 +56,7 @@ def rig(tmp_path, monkeypatch):
     log.addHandler(rec)
     handler = PluginControlHandler(data_provider=None, logger=log)
     handler.ACTION_DEADLINE_SECONDS = 0.3
+    handler.STUCK_GRACE_SECONDS = 0.2
     fetched = []
     logged = []
     monkeypatch.setattr(pch.indigo.server, "log", lambda msg, *a, **k: logged.append(msg),
@@ -110,7 +111,7 @@ def test_a_plugin_with_a_stuck_action_gets_nothing_more_until_it_finishes(rig):
     try:
         assert first["timed_out"] is True
         again = rig.handler.execute_device_action("open_valve", plugin_id="com.acme.valves")
-        assert again["success"] is False and "still running" in again["error"]
+        assert again["success"] is False and "still busy" in again["error"]
         assert "open_valve" in again["still_running"]
         assert len(plugin.calls) == 1, "a retry must not start a second blocked call"
     finally:

@@ -2,9 +2,21 @@
 # -*- coding: utf-8 -*-
 # Filename:    indigo_mcp_proxy.py
 # Description: stdio-to-HTTP proxy for Indigo MCP Server plugin (no OAuth)
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.10)
-# Date:        29-09-2026
-# Version:     1.10
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.11)
+# Date:        07-12-2026
+# Version:     1.11
+#
+# v1.11 (07-12-2026, deep review batch E): a tools/call whose retry fails after
+#   it was sent says it may have run; an initialize or server/discover also
+#   waits out a 404 or 502 inside the boot window (the web server can answer
+#   before Claude Bridge has loaded); a line that is not a JSON-RPC object is
+#   answered -32700 or -32600 instead of killing the proxy, and one message's
+#   fault never ends the loop; a 401 re-reads the key from this file once, so
+#   a key changed while the client runs is picked up; a client's reply to a
+#   server request (no method) is passed on and never answered; a body that is
+#   not UTF-8 is read with replacement characters; a 5xx on a call that is not
+#   safe to repeat says it may have run; and the 503 hint is given only for
+#   Claude Bridge's own 503.
 #
 # v1.10 (29-09-2026): `--headers` prints the Authorization header as JSON and
 #   exits, for a Claude Code that connects straight to Indigo over HTTP. Its
@@ -90,6 +102,8 @@
 import base64
 import errno
 import ipaddress
+import os
+import re
 import sys
 import json
 import ssl
@@ -171,11 +185,14 @@ class _HttpError(Exception):
         if status == 401:
             hint = (" — the bearer token was rejected. Check that the plugin "
                     "patched a real token into this proxy (Claude Bridge logs "
-                    "an error if it could not).")
+                    "an error if it could not), or the key was changed after "
+                    "this client started: restart the client.")
         elif status == 404:
             hint = (" — not found: the session has expired, or the endpoint is missing. "
                     "Is the Claude Bridge plugin enabled?")
-        elif status == 503:
+        elif status == 503 and "MCP server unavailable" in body:
+            # Only Claude Bridge's own 503 says this; any other 503 is the web
+            # server's, with a cause this proxy cannot know (U3).
             hint = (" — Claude Bridge is running but its MCP server did not start. "
                     "The Indigo event log says why; reload the plugin once it is fixed.")
         detail = f": {body.strip()[:200]}" if body.strip() else ""
@@ -286,7 +303,8 @@ def _build_headers(data=None) -> dict:
         headers["MCP-Protocol-Version"] = version
         headers["Mcp-Method"] = method
         field = _MCP_NAME_FIELD.get(method)
-        value = (data.get("params") or {}).get(field) if field else None
+        params = data.get("params")
+        value = params.get(field) if field and isinstance(params, dict) else None
         if value is not None:
             headers["Mcp-Name"] = _header_value(str(value))
     elif session_id:
@@ -334,7 +352,7 @@ def _read_response(resp):
         for raw in resp:
             if done:
                 continue          # keep consuming so the response reaches EOF
-            line = raw.decode("utf-8").rstrip("\r\n")
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             if line.startswith("data: "):
                 payload = line[6:]
                 if payload == "[DONE]":
@@ -356,7 +374,7 @@ def _read_response(resp):
         except Exception:
             pass
     else:
-        body_str = resp.read().decode("utf-8").strip()
+        body_str = resp.read().decode("utf-8", errors="replace").strip()
         if body_str:
             try:
                 parsed = json.loads(body_str)
@@ -418,6 +436,7 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
 
     reused = _connection is not None
     sent = False
+    repeatable = is_notification or method in _IDEMPOTENT_METHODS
     try:
         conn = _get_connection()
         conn.request("POST", INDIGO_MCP_PATH, body=body, headers=headers)
@@ -435,8 +454,7 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
         #   idempotent method / notification — replay is harmless anyway
         safe_to_retry = (
             (not sent)
-            or is_notification
-            or method in _IDEMPOTENT_METHODS
+            or repeatable
             or (reused and isinstance(e, http.client.RemoteDisconnected))
         )
         if not safe_to_retry:
@@ -444,12 +462,37 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
                 f"Connection error after the request was sent (not retried — "
                 f"'{method}' may have already executed): {e}"
             ) from e
-        # One retry on a guaranteed-fresh connection.
+    except _HttpError:
+        raise
+    except Exception as e:
+        # Anything else after the request went out (v1.11): the connection
+        # may be part-way through a reply, so it is not used again.
+        _drop_connection()
+        if sent and not repeatable:
+            raise _SendFailed(
+                f"Error reading the reply (not retried — '{method}' may have already "
+                f"executed): {e}") from e
+        raise
+    # One retry on a guaranteed-fresh connection. It has its own handling
+    # (v1.11): once its request is written, a failure means the call may have
+    # run, so a call that is not safe to repeat says so.
+    sent = False
+    try:
         conn = _get_connection()
         conn.request("POST", INDIGO_MCP_PATH, body=body, headers=headers)
+        sent = True
         result = _read_response(conn.getresponse())
         _last_exchange = time.monotonic()
         return result
+    except _HttpError:
+        raise
+    except Exception as e:
+        _drop_connection()
+        if sent and not repeatable:
+            raise _SendFailed(
+                f"Connection error on the retry, after the request was sent (not "
+                f"retried again — '{method}' may have already executed): {e}") from e
+        raise
 
 
 def _is_not_listening(exc) -> bool:
@@ -475,15 +518,21 @@ def _attempt_initialize(body: bytes, headers: dict, method: str = "initialize"):
         try:
             result = _attempt(body, headers, method, is_notification=False)
         except Exception as e:
-            if not _is_not_listening(e) or time.monotonic() >= deadline:
+            # A 404 or 502 from a web server that is up but has not yet loaded
+            # Claude Bridge is waited out too (v1.11). A plugin that really is
+            # disabled then takes the whole window to report, which is the
+            # price of not failing an attach made during a restart.
+            loading = isinstance(e, _HttpError) and e.status in (404, 502)
+            if not (_is_not_listening(e) or loading) or time.monotonic() >= deadline:
                 raise
             if not waited:
                 waited = True
                 # One line to the client's MCP log so the wait is diagnosable.
+                what = (f"Indigo's web server answered HTTP {e.status}" if loading else
+                        f"nothing listening on {INDIGO_HOST}:{INDIGO_PORT}")
                 sys.stderr.write(
-                    f"indigo_mcp_proxy: nothing listening on "
-                    f"{INDIGO_HOST}:{INDIGO_PORT} — waiting up to "
-                    f"{BOOT_RETRY_SECONDS:.0f}s for Indigo's web server (boot race)\n"
+                    f"indigo_mcp_proxy: {what} — waiting up to "
+                    f"{BOOT_RETRY_SECONDS:.0f}s for Claude Bridge to answer (boot race)\n"
                 )
                 sys.stderr.flush()
             _drop_connection()
@@ -558,35 +607,86 @@ def _emit(emit_lines, is_notification: bool):
     sys.stdout.flush()
 
 
-def post_message(data: dict):
+def _token_on_disk():
+    """The BEARER_TOKEN value written in this file now, or None. Claude Bridge
+    rewrites the line when the key changes; a proxy started earlier still holds
+    the old one in memory."""
+    try:
+        with open(os.path.abspath(__file__), "r", encoding="utf-8") as f:
+            for line in f:
+                match = re.match(r'\s*BEARER_TOKEN\s*=\s*"([^"]*)"', line)
+                if match:
+                    return match.group(1)
+    except Exception:
+        return None
+    return None
+
+
+def _refresh_token() -> bool:
+    """Take a changed key from this file. True when it changed (v1.11)."""
+    global BEARER_TOKEN
+    fresh = _token_on_disk()
+    if fresh and fresh != BEARER_TOKEN and fresh != "REPLACE_AT_INSTALL":
+        BEARER_TOKEN = fresh
+        return True
+    return False
+
+
+def _with_caveat(error: "_HttpError", method) -> str:
+    """The error text, with a warning that the call may have run when the web
+    server failed (5xx) on a method that is not safe to repeat (U3)."""
+    text = str(error)
+    if error.status >= 500 and method not in _IDEMPOTENT_METHODS:
+        text += " (the call may still have run: check before repeating it)"
+    return text
+
+
+def post_message(data):
     """POST a JSON-RPC message to Indigo MCP and write the response to stdout."""
     global _last_init
 
-    # Notifications have no "id" — MCP spec forbids sending them a response.
-    is_notification = "id" not in data
-    method          = data.get("method")
+    if not isinstance(data, dict):
+        # A batch array or a bare value: not a JSON-RPC message (v1.11).
+        _write_error(None, "Invalid Request: each line must be one JSON-RPC object",
+                     code=-32600)
+        return
+
+    method = data.get("method")
+    # Only a request (a method and an id) is answered. A notification has no
+    # id; a client's reply to a server request has an id but no method, and
+    # writing anything back to it would invent an error (v1.11).
+    is_notification = "id" not in data or "method" not in data
 
     # Downgrade protocol version (Claude Code sends newer than Indigo supports)
     # and cache the handshake so we can replay it to recover a lost session.
-    if method == "initialize" and "params" in data:
+    if method == "initialize" and isinstance(data.get("params"), dict):
         data["params"]["protocolVersion"] = INDIGO_PROTOCOL_VER
         _last_init = json.loads(json.dumps(data))  # deep copy for later replay
 
     body = json.dumps(data).encode("utf-8")
     modern = _modern_version(data) is not None
-    headers = _build_headers(data)
     # Transparent session recovery is for a request whose session the server
     # no longer knows (the plugin restarted, or pruned an idle session). A
     # modern request has no session to lose.
     can_recover = (not modern and not is_notification and method != "initialize"
                    and _last_init is not None)
 
-    try:
+    def _send():
         if method == "initialize" or (modern and method == "server/discover"):
             # The first message of a connection may wait for IWS (see v1.5).
-            messages, emit_lines = _attempt_initialize(body, headers, method)
-        else:
-            messages, emit_lines = _attempt(body, headers, method, is_notification)
+            return _attempt_initialize(body, _build_headers(data), method)
+        return _attempt(body, _build_headers(data), method, is_notification)
+
+    try:
+        try:
+            messages, emit_lines = _send()
+        except _HttpError as e:
+            # A 401 is refused before anything runs, so sending again with a
+            # key that changed on disk is safe (v1.11).
+            if e.status == 401 and _refresh_token():
+                messages, emit_lines = _send()
+            else:
+                raise
     except _SendFailed as e:
         if not is_notification:
             _write_error(data.get("id"), str(e))
@@ -609,7 +709,7 @@ def post_message(data: dict):
         # Answered, but not with JSON-RPC. Report it against the request id
         # rather than as a connection fault — the connection was fine.
         if not is_notification:
-            _write_error(data.get("id"), str(e))
+            _write_error(data.get("id"), _with_caveat(e, method))
         return
     except Exception as e:
         if not is_notification:
@@ -638,8 +738,11 @@ def _replay(data: dict, body: bytes, method):
     Once only: a second session error is reported, not chased."""
     try:
         messages, emit_lines = _attempt(body, _build_headers(), method, False)
-    except (_SendFailed, _HttpError) as e:
+    except _SendFailed as e:
         _write_error(data.get("id"), str(e))
+        return
+    except _HttpError as e:
+        _write_error(data.get("id"), _with_caveat(e, method))
         return
     except Exception as e:
         _write_error(data.get("id"), f"Connection error after re-handshake: {e}")
@@ -650,11 +753,11 @@ def _replay(data: dict, body: bytes, method):
     _emit(emit_lines, False)
 
 
-def _write_error(req_id, message: str):
+def _write_error(req_id, message: str, code: int = -32603):
     err = {
         "jsonrpc": "2.0",
         "id":      req_id,
-        "error":   {"code": -32603, "message": message},
+        "error":   {"code": code, "message": message},
     }
     sys.stdout.write(json.dumps(err) + "\n")
     sys.stdout.flush()
@@ -681,9 +784,17 @@ def main():
             continue
         try:
             data = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            # Answered, with no id to give (v1.11): a client waiting on the
+            # request at least sees why.
+            _write_error(None, "Parse error: the line is not valid JSON", code=-32700)
             continue
-        post_message(data)
+        try:
+            post_message(data)
+        except Exception as e:      # one message's fault must not end the proxy
+            req_id = data.get("id") if isinstance(data, dict) else None
+            if isinstance(data, dict) and "id" in data and "method" in data:
+                _write_error(req_id, f"Proxy error: {e}")
 
 
 if __name__ == "__main__":

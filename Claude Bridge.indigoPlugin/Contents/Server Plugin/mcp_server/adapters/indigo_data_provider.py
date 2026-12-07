@@ -373,7 +373,8 @@ class IndigoDataProvider:
             # Wait for the device to read back the asked-for state and say
             # whether it did, as the lock and setpoint paths do (finding 127).
             result = self._confirmed_reply(device_id, "onState", previous_state, True,
-                                           "its on/off state")
+                                           "its on/off state",
+                                           timeout=self.ONOFF_CONFIRM_TIMEOUT_S)
             result["changed"] = previous_state != result["current"]
             if duration > 0:
                 result["duration_seconds"] = duration
@@ -429,7 +430,8 @@ class IndigoDataProvider:
             # Wait for the device to read back the asked-for state and say
             # whether it did, as the lock and setpoint paths do (finding 127).
             result = self._confirmed_reply(device_id, "onState", previous_state, False,
-                                           "its on/off state")
+                                           "its on/off state",
+                                           timeout=self.ONOFF_CONFIRM_TIMEOUT_S)
             result["changed"] = previous_state != result["current"]
             if duration > 0:
                 result["duration_seconds"] = duration
@@ -636,8 +638,11 @@ class IndigoDataProvider:
         except Exception as e:
             # Raised, not swallowed: an empty list here was reported as a
             # successful read with no entries, which an assistant checking
-            # for errors after a change reads as "none" (finding 132).
-            self.logger.error(f"Error getting event log list: {e}")
+            # for errors after a change reads as "none" (finding 132). Logged
+            # at debug only: the caller reports the failure, and logging it
+            # here too put two error lines in the event log for one fault
+            # (audit D11).
+            self.logger.debug(f"Error getting event log list: {e}")
             raise
 
     def create_variable(
@@ -741,6 +746,10 @@ class IndigoDataProvider:
     # How long a setpoint, lock or speed reply waits for the device to report
     # the new value. Short, because it holds the web server's request thread.
     CONFIRM_TIMEOUT_S = 1.0
+    # On/off waits half that, as it did before 3.12.5 (audit D5): it is the
+    # commonest command and a device that never reports back would otherwise
+    # hold the web server's one thread a full second per call.
+    ONOFF_CONFIRM_TIMEOUT_S = 0.5
 
     @staticmethod
     def _numeric_readings(dev) -> List[float]:
@@ -777,7 +786,8 @@ class IndigoDataProvider:
         return f"{low:g}-{high:g}{suffix}"
 
     def _confirmed_reply(self, device_id: int, attr: str, previous: Any,
-                         requested: Any, what: str) -> Dict[str, Any]:
+                         requested: Any, what: str,
+                         timeout: Optional[float] = None) -> Dict[str, Any]:
         """Wait briefly for `attr` to reach `requested`, then report honestly.
 
         `confirmed` is True only when the device reads back the value asked
@@ -786,7 +796,8 @@ class IndigoDataProvider:
         the result, so it says the change is not yet confirmed.
         """
         current = self._poll_for_change(device_id, attr, previous, target=requested,
-                                        timeout=self.CONFIRM_TIMEOUT_S)
+                                        timeout=(self.CONFIRM_TIMEOUT_S if timeout is None
+                                                 else timeout))
         dev = indigo.devices[device_id]
         confirmed = self._values_match(current, requested)
         reply = {"success": True, "device_name": dev.name, "previous": previous,

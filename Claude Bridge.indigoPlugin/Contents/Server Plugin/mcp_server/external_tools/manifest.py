@@ -12,9 +12,10 @@
 #              provider written for either server works with both; this file
 #              is the single authority here on what a valid manifest is.
 #              Pure stdlib, no indigo import, so it is directly unit-testable.
+#              1.1 (07-12-2026): RecursionError and plain ValueError from json.loads become ManifestError.
 # Author:      CliveS & Claude Fable 5.1
-# Date:        10-09-2026
-# Version:     1.0
+# Date:        07-12-2026
+# Version:     1.1
 
 import json
 import re
@@ -88,7 +89,9 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
     """
     try:
         data = json.loads(text)
-    except (json.JSONDecodeError, TypeError) as exc:
+    except RecursionError:
+        raise ManifestError("not valid JSON: nested too deeply") from None
+    except (ValueError, TypeError) as exc:      # JSONDecodeError is a ValueError
         raise ManifestError(f"not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ManifestError("manifest root must be a JSON object")

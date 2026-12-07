@@ -126,7 +126,10 @@ def variable_create(ctx, name, value="", folder_id=0):
 
 @tool("variable_delete", scope="admin", invalidates={"variable"}, refresh_search=True,
       destructive=True,
-      description="Permanently delete a variable. Destructive — cannot be undone.",
+      description=("Permanently delete a variable. Destructive — cannot be undone. Indigo "
+                   "also deletes the triggers that watch the variable: the refusal that asks "
+                   "for confirm=true names them, and the reply lists in also_deleted every "
+                   "trigger, schedule and action group that went with it."),
       properties={"variable_id": id_or_name("The variable ID")},
       required=["variable_id"])
 def variable_delete(ctx, variable_id):

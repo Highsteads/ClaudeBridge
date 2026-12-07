@@ -477,10 +477,15 @@ class ExtendedToolsHandler(BaseToolHandler):
             vid = _coerce_id(variable_id)
             var = indigo.variables[vid]
             name = var.name
+            # Indigo deletes the triggers watching the variable with it (X2);
+            # read back which automations really went.
+            before = delete_effects.automation_snapshot()
             indigo.variable.delete(vid)
             msg = f"Deleted variable '{name}' (ID {vid})"
             self.log_tool_outcome("variable_delete", True, msg)
-            return {"success": True, "variable_id": vid, "name": name, "message": msg}
+            reply = {"success": True, "variable_id": vid, "name": name, "message": msg}
+            delete_effects.note_removed(reply, before)
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "variable_delete")
 

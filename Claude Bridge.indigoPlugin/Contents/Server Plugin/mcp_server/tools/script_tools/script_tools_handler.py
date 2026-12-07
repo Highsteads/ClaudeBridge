@@ -138,20 +138,25 @@ def _restore_path(original: list, watch: "_RunPath", saved_path: list) -> None:
         # run started without is the run's.
         watch.added.update(Counter(sys.path) - Counter(saved_path))
         watch.removed.update(Counter(saved_path) - Counter(sys.path))
-    result = list(watch)
+    current = sys.path if sys.path is not watch and isinstance(sys.path, list) else watch
     net_added = watch.added - watch.removed
     net_removed = watch.removed - watch.added
-    for entry, count in net_added.items():
+    # The run's changes went to the watch, never to the original list, so the
+    # original needs none of them undone. What it does need is any change
+    # another part of the host made meanwhile through the watch (sys.path).
+    # Changes made straight to the original object, by code that kept a
+    # reference to it, are already there and are kept (audit D10). Applied
+    # in place, so the original list object is the one put back.
+    others_added = (Counter(current) - Counter(saved_path)) - net_added
+    others_removed = (Counter(saved_path) - Counter(current)) - net_removed
+    for entry, count in others_removed.items():
         for _ in range(count):
-            if entry in result:
-                result.remove(entry)
-    for entry, count in net_removed.items():
+            if entry in original:
+                original.remove(entry)
+    for entry, count in others_added.items():
         for _ in range(count):
-            if result.count(entry) >= saved_path.count(entry):
-                break
-            where = saved_path.index(entry) if entry in saved_path else len(result)
-            result.insert(min(where, len(result)), entry)
-    original[:] = result
+            where = current.index(entry) if entry in current else len(original)
+            original.insert(min(where, len(original)), entry)
     sys.path = original
 
 

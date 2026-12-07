@@ -6,7 +6,9 @@
 #              run at a time, and a long run no longer holds the request thread.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        23-09-2026 (3.0 rewrite; the lock itself dates from 25-07-2026)
-# Version:     2.1 (07-12-2026: per-thread capture; a job belongs to its key)
+# Version:     2.2 (07-12-2026: a thread's traceback reaches the reply; pool tasks
+#              routed by who submitted them. 2.1: per-thread capture; a job
+#              belongs to its key)
 
 """
 Why these two tools are serialised
@@ -18,7 +20,10 @@ sys.stdout and sys.stderr are, once installed, a stream that sends a write
 from a job's own worker thread to that job's buffer and every other write to
 the stream it replaced (captured_output below). A thread the job's code starts
 (threading.Thread, a ThreadPoolExecutor's workers, and threads those start)
-inherits the job's route, so what it prints reaches the job's buffer too. A
+inherits the job's route, so what it prints, and the traceback if it raises,
+reaches the job's buffer too. Work handed to a ThreadPoolExecutor is routed
+by the thread that handed it in, task by task, so a pool kept between runs
+sends each run's work to that run, and host work never reaches a reply. A
 thread that is still running when the job ends prints to the host's own
 output from then on. Threads the rest of the host starts are not touched.
 One run at a time is still the rule (the "slot" below), so the jobs and their
@@ -66,6 +71,7 @@ The rules
   after that goes to the replacement, not to the run's buffer.
 """
 
+import concurrent.futures
 import contextlib
 import contextvars
 import hashlib
@@ -74,6 +80,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 # The request thread is Indigo's web server thread too, so every second spent
@@ -172,6 +179,7 @@ def _install_routing() -> None:
         if not isinstance(sys.stderr, _ThreadRoutedStream):
             sys.stderr = _ThreadRoutedStream(sys.stderr, "err")
         _install_thread_inheritance()
+        _install_pool_routing()
 
 
 def _install_thread_inheritance() -> None:
@@ -180,7 +188,20 @@ def _install_thread_inheritance() -> None:
     by any other thread is started exactly as before, at the cost of one
     attribute read. Idempotent: a second call, or a plugin reload that loads
     this module afresh, replaces the wrapper (keeping the original start)
-    rather than wrapping it again. Call with _INSTALL_LOCK held."""
+    rather than wrapping it again. Call with _INSTALL_LOCK held.
+
+    The route is not cleared when run() ends: Thread._bootstrap_inner calls
+    threading.excepthook on the same thread after run() raises, and the
+    traceback it writes must reach the run's reply (audit D1). The route is
+    thread-local, so it goes with the thread; the run closes it (live False,
+    buffers dropped) when it ends, so a thread that outlives its run writes
+    to the host from then on.
+
+    A pool's worker thread is the exception: it is started inside
+    ThreadPoolExecutor.submit (no_inherit is set there) and never takes a
+    route of its own. Each task carries the route of whoever submitted it
+    instead (_install_pool_routing), so a pool kept between runs, or a host
+    pool first started during a run, routes every task by who handed it in."""
     current = threading.Thread.start
     if getattr(current, "_cb_routes", None) is _ROUTES:
         return
@@ -188,15 +209,12 @@ def _install_thread_inheritance() -> None:
 
     def start(self, *args, **kwargs):
         route = getattr(_ROUTES, "route", None)
-        if route is not None and route.live:
+        if route is not None and route.live and not getattr(_ROUTES, "no_inherit", False):
             run = self.run
 
             def _routed_run():
                 _ROUTES.route = route
-                try:
-                    run()
-                finally:
-                    _ROUTES.route = None
+                run()
 
             self.run = _routed_run
         return original(self, *args, **kwargs)
@@ -204,6 +222,52 @@ def _install_thread_inheritance() -> None:
     start._cb_routes = _ROUTES
     start._cb_original_start = original
     threading.Thread.start = start
+
+
+def _install_pool_routing() -> None:
+    """Wrap ThreadPoolExecutor.submit once (map and asyncio.to_thread go
+    through it) so a task runs under the route of the thread that submitted
+    it, for that task alone, and the worker's own route is put back after.
+    A task submitted by a thread with no live route runs with none, so host
+    work never reaches a reply. A task that raises while its route is live
+    has its traceback written to the run's error output as well as stored in
+    its future: an unread future would otherwise lose it without a trace.
+    Idempotent across a reload, as for Thread.start. Call with _INSTALL_LOCK
+    held."""
+    executor = concurrent.futures.ThreadPoolExecutor
+    current = executor.submit
+    if getattr(current, "_cb_routes", None) is _ROUTES:
+        return
+    original = getattr(current, "_cb_original_submit", current)
+
+    def submit(self, fn, /, *args, **kwargs):
+        route = getattr(_ROUTES, "route", None)
+        if route is not None and not route.live:
+            route = None
+
+        def _routed_task(*a, **k):
+            previous = getattr(_ROUTES, "route", None)
+            _ROUTES.route = route
+            try:
+                return fn(*a, **k)
+            except BaseException:
+                if route is not None and route.live and route.err is not None:
+                    route.err.write("A task handed to a thread pool raised:\n")
+                    route.err.write(traceback.format_exc())
+                raise
+            finally:
+                _ROUTES.route = previous
+
+        before = getattr(_ROUTES, "no_inherit", False)
+        _ROUTES.no_inherit = True
+        try:
+            return original(self, _routed_task, *args, **kwargs)
+        finally:
+            _ROUTES.no_inherit = before
+
+    submit._cb_routes = _ROUTES
+    submit._cb_original_submit = original
+    executor.submit = submit
 
 
 def current_route() -> Any:
@@ -226,6 +290,9 @@ def captured_output() -> Iterator[Tuple[io.StringIO, io.StringIO]]:
         yield out, err
     finally:
         route.live = False
+        # A thread or pool worker that outlives the run keeps a reference to
+        # the route; drop the buffers so the run's output is freed with it.
+        route.out = route.err = None
         _ROUTES.route = None
 
 

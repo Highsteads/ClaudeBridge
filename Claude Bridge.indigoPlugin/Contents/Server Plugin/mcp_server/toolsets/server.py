@@ -55,7 +55,9 @@ def home_status(ctx, section="summary", report_sections=None):
           "imported, grid exported, home consumption, max/min SOC and self-sufficiency, over "
           "the last `days` complete days (default 14, max 90), with today's running totals as "
           "today_so_far (under their own date, with stale true, while SigenEnergyManager's "
-          "daily figures are still an earlier day's). compare=true instead sets those days against an equally long earlier "
+          "daily figures are still an earlier day's; left out, with today_so_far_note saying "
+          "why, when no date is given for them). compare=true instead sets those days "
+          "against an equally long earlier "
           "period ending compare_offset_days before them (default: the period just before) "
           "and returns kWh deltas and percentage changes."),
       properties={
