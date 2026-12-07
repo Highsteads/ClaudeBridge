@@ -118,11 +118,12 @@ def test_annotations_follow_scope_and_the_delete_gate(tmp_path):
     listed = {t["name"]: t for t in h._handle_tools_list(1, {})["result"]["tools"]}
     for name, spec in reg.items():
         ann = listed[name]["annotations"]
-        assert ann["readOnlyHint"] is (spec.scope == "read"), name
-        if spec.scope != "read":
+        carries_out = name in registry.CARRIES_OUT_OTHER_CALLS
+        assert ann["readOnlyHint"] is (spec.scope == "read" and not carries_out), name
+        if spec.scope != "read" or carries_out:
             admin_action = any(sc == "admin" for _, sc in spec.action_scopes)
             assert ann["destructiveHint"] is (spec.gated or spec.scope == "admin"
-                                              or admin_action), name
+                                              or carries_out or admin_action), name
     assert listed["delete_device"]["annotations"] == {"readOnlyHint": False, "destructiveHint": True}
     # A write tool with one irreversible action is not an ordinary write.
     assert listed["device_control"]["annotations"] == {"readOnlyHint": False,

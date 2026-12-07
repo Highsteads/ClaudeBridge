@@ -57,6 +57,12 @@ BUCKETS = frozenset({
 # Buckets freshened by the TTL alone — nothing in Claude Bridge changes them.
 TTL_ONLY_BUCKETS = frozenset({"external"})
 
+# Tools that carry out another call rather than only reading: `confirm` runs
+# the action it confirms. Its own scope is read (the confirmed call was checked
+# for its own scope), so it must never be advertised as read-only, or a client
+# or the proxy may treat it as safe to send twice (audit F3).
+CARRIES_OUT_OTHER_CALLS = frozenset({"confirm"})
+
 # The buckets the plugin's Indigo change callbacks track (see ToolCache): a
 # device, variable or action group changed by anything, not only a tool.
 CHANGE_DOMAINS = frozenset({"device", "variable", "action_group"})

@@ -2,9 +2,14 @@
 # -*- coding: utf-8 -*-
 # Filename:    indigo_mcp_proxy.py
 # Description: stdio-to-HTTP proxy for Indigo MCP Server plugin (no OAuth)
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.12)
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.13)
 # Date:        07-12-2026
-# Version:     1.12
+# Version:     1.13
+#
+# v1.13 (07-12-2026, audit F): `confirm` is never sent twice, whatever a
+#   tools/list says of it (it carries out the call it confirms). A reply cut
+#   off inside its headers reads as an empty reply, and for a call that is not
+#   safe to repeat it now also says the call may or may not have run.
 #
 # v1.12 (07-12-2026, audit E): a tools/call is sent once only. It always goes
 #   on a fresh connection, never a reused idle one, and if that connection
@@ -278,6 +283,23 @@ _IDEMPOTENT_METHODS = {
 }
 
 
+# Tools never sent twice even if a tools/list marks them read-only: `confirm`
+# carries out the call it confirms (v1.13; Claude Bridge 3.12.8 and later also
+# stop marking it read-only).
+_NEVER_REPEAT_TOOLS = frozenset({"confirm"})
+
+
+def _empty_reply(repeatable: bool) -> str:
+    """The error for a request answered with nothing. A reply cut off inside
+    its headers reads this way too, after the call went out, so a call that
+    is not safe to repeat says it may have run (v1.13)."""
+    text = "Indigo's web server sent an empty reply"
+    if not repeatable:
+        text += (" (the call may or may not have run, as it may have already executed; "
+                 "check before repeating it)")
+    return text
+
+
 def _repeatable(method, data, is_notification: bool) -> bool:
     """True when sending this message a second time can do no harm: a
     notification, an idempotent method, or a tools/call of a tool the last
@@ -287,7 +309,8 @@ def _repeatable(method, data, is_notification: bool) -> bool:
     if method == "tools/call" and isinstance(data, dict):
         params = data.get("params")
         name = params.get("name") if isinstance(params, dict) else None
-        return isinstance(name, str) and name in _read_only_tools
+        return (isinstance(name, str) and name in _read_only_tools
+                and name not in _NEVER_REPEAT_TOOLS)
     return False
 
 
@@ -788,7 +811,7 @@ def post_message(data):
 
     if not is_notification and not emit_lines:
         # A request must always be answered, or the client waits for ever.
-        _write_error(data.get("id"), "Indigo's web server sent an empty reply")
+        _write_error(data.get("id"), _empty_reply(repeatable))
         return
 
     # Transparent session recovery, as a plugin before 3.3.0 reported it: HTTP
@@ -808,9 +831,9 @@ def post_message(data):
 def _replay(data: dict, body: bytes, method):
     """Send a request again after a re-handshake and write whatever comes back.
     Once only: a second session error is reported, not chased."""
+    repeatable = _repeatable(method, data, False)
     try:
-        messages, emit_lines = _attempt(body, _build_headers(), method, False,
-                                        _repeatable(method, data, False))
+        messages, emit_lines = _attempt(body, _build_headers(), method, False, repeatable)
     except _SendFailed as e:
         _write_error(data.get("id"), str(e))
         return
@@ -821,7 +844,7 @@ def _replay(data: dict, body: bytes, method):
         _write_error(data.get("id"), f"Connection error after re-handshake: {e}")
         return
     if not emit_lines:
-        _write_error(data.get("id"), "Indigo's web server sent an empty reply")
+        _write_error(data.get("id"), _empty_reply(repeatable))
         return
     if method == "tools/list":
         _note_tool_list(data, messages)

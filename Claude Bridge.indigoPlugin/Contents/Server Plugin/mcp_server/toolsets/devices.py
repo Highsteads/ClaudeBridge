@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..common import device_capabilities
 from ..common.paging import paged_reply, paging_args
-from ..common.state_filter import (REGEX_MAX_PATTERN, REGEX_MAX_VALUE,
+from ..common.state_filter import (REGEX_MAX_COUNT, REGEX_MAX_PATTERN, REGEX_MAX_VALUE,
                                   check_conditions)
 from ..common.indigo_device_types import DeviceTypeResolver, IndigoDeviceType, IndigoEntityType
 from ..registry import tool
@@ -199,16 +199,18 @@ _RESOLVE_TOP_K = 50
 
 _REGEX_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. A regex runs on "
                "Indigo's web server thread, so it must be at most "
-               f"{REGEX_MAX_PATTERN} characters, with no repeat inside a repeat such as "
-               "(a+)+ (except inside a small bounded one, each round ending in a character "
-               "the inner repeat cannot match, as in (\\d+\\.){3}\\d+), no repeated "
-               "alternation, no back-reference, and not many repeats of varying length "
-               "(*, +, ?, {m,n}) one after another: one .* is allowed and two are refused "
-               "unless the second ends the pattern. A repeat at the very end costs nothing, "
-               "and one followed by a character it can never match (as in [a-z]+ ) costs "
-               "little, except under (?i) or inside a group that sets a flag, such as "
-               f"(?i:...) or (?s:...), where it counts in full. It searches the first {REGEX_MAX_VALUE} "
-               "characters of each value. A pattern that breaks these rules is refused.")
+               f"{REGEX_MAX_PATTERN} characters and use only plain characters, classes, "
+               "the dot, anchors (^ $ \\A \\Z \\b \\B), groups (flag groups such as "
+               "(?i:...) included), | and greedy or lazy repeats with counts up to "
+               f"{REGEX_MAX_COUNT}. Back-references, lookahead and lookbehind, atomic groups, "
+               "possessive repeats, conditionals and a repeat of something that can match "
+               "nothing are refused. The check also bounds how many ways the pattern can "
+               "match: one .* in the middle is allowed and two are refused, and a repeat of "
+               "varying length inside another repeat is allowed only when each round ends in "
+               "a character the inner repeat cannot match, as in (\\d+\\.){3}\\d+ (never under (?i) or inside a "
+               "group that sets a flag). It searches the first "
+               f"{REGEX_MAX_VALUE} characters of each value. A pattern that breaks these "
+               "rules is refused.")
 
 
 def _state_filter_refusal(state_filter) -> Optional[Dict[str, Any]]:

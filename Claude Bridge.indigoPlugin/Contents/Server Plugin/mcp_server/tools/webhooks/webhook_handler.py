@@ -102,6 +102,10 @@ class WebhookHandler(BaseToolHandler):
             if not self._enabled():
                 return {"success": False, "argument_refused": True, "error": "Event Webhooks are disabled. Enable them "
                         "in Plugins -> Claude Bridge -> Configure (and set an egress allow-list)."}
+            # A pasted URL often carries a space or newline at either end;
+            # trim it (a space inside is still refused when it is vetted).
+            if isinstance(webhook_url, str):
+                webhook_url = webhook_url.strip()
             if not webhook_url or not isinstance(webhook_url, str):
                 return {"success": False, "argument_refused": True, "error": "webhook_url is required"}
             if entity_type not in _ALLOWED_ENTITY_TYPES:

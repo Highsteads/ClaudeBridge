@@ -1325,16 +1325,22 @@ class MCPHandler:
     def _tool_annotations(name: str, info: Dict[str, Any]) -> Dict[str, Any]:
         """MCP tool annotations, derived from what the tool already declares.
 
-        readOnlyHint comes from the read scope. destructiveHint is True for
-        the gated deletes and for every admin tool — arbitrary code, plugin
-        restarts and the like can undo things as surely as a delete — and
-        False for an ordinary write. These are hints for a client's own
-        prompting; the scope and delete gates stay the real enforcement.
+        readOnlyHint comes from the read scope, except for `confirm`: it needs
+        only read scope because the call it confirms was already checked for
+        its own, but it carries that call out (a lock, a garage door), so it
+        is neither read-only nor safe to send twice. destructiveHint is True
+        for the gated deletes, for `confirm`, and for every admin tool —
+        arbitrary code, plugin restarts and the like can undo things as
+        surely as a delete — and False for an ordinary write. These are hints
+        for a client's own prompting (and for the stdio proxy, which resends a
+        read-only call after a dropped connection); the scope, delete and
+        confirm gates stay the real enforcement.
         """
         spec = registry.spec_for(name)
         if spec is not None:
-            read_only = spec.scope == "read"
-            destructive = (spec.gated or spec.scope == "admin"
+            carries_out = name in registry.CARRIES_OUT_OTHER_CALLS
+            read_only = spec.scope == "read" and not carries_out
+            destructive = (spec.gated or spec.scope == "admin" or carries_out
                            or any(sc == "admin" for _, sc in spec.action_scopes))
         elif info.get("external_provider"):
             read_only = not info.get("write", True)

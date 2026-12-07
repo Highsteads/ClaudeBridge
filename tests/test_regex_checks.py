@@ -6,7 +6,7 @@
 #              now refused is reported rather than left silently dead.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.0
+# Version:     1.1
 #
 # Audit C of 3.12.4, items C3 and C4.
 
@@ -28,9 +28,11 @@ _LOG = logging.getLogger("test-regex-checks")
 
 # ── C3: nothing the checker meets can raise ─────────────────────────────────
 
-def test_an_atomic_group_is_judged_not_raised():
-    assert regex_problem(r"(?>Kitchen)") is None
-    assert "repeat inside a repeat" in regex_problem(r"(?>(a+)+)")
+def test_an_atomic_group_is_refused_in_words_not_raised():
+    # 1.1: the checker allows only node types its cost model handles, so an
+    # atomic group is now refused by name rather than judged.
+    assert "atomic group" in regex_problem(r"(?>Kitchen)")
+    assert "atomic group" in regex_problem(r"(?>(a+)+)")
 
 
 def test_a_checker_fault_is_refused_in_words(monkeypatch):
@@ -63,20 +65,22 @@ def test_webhook_create_refuses_an_unusable_pattern_plainly(tmp_path, monkeypatc
 # ── C4: a small bounded repeat around a delimited repeat is allowed ─────────
 
 @pytest.mark.parametrize("pattern", [r"(\d+\.){3}\d+", r"(\d{1,2}:){2}\d{2}",
-                                     r"(\w+\s){3}", r"(\d+\.\d+,){3}"])
+                                     r"(\w+\s){3}", r"(\d+\.\d+,){3}",
+                                     r"(\d+a){20}", r"((\d+\.){3}x){4}"])
 def test_bounded_delimited_nesting_is_allowed(pattern):
     assert regex_problem(pattern) is None
 
 
-@pytest.mark.parametrize("pattern", [r"(a+){3}$", r"(\d+\d){3}", r"(\d+a){20}",
-                                     r"(\S+\.){2}", r"(a+)+", r"((\d+\.){3}x){4}"])
+@pytest.mark.parametrize("pattern", [r"(a+){3}$", r"(\d+\d){3}", r"(\S+\.){2}",
+                                     r"(a+)+", r"((\d+\.?){3}x){4}"])
 def test_ambiguous_or_large_nesting_is_still_refused(pattern):
     assert "repeat inside a repeat" in regex_problem(pattern)
 
 
 def test_allowed_bounded_patterns_stay_fast():
     import re
-    for pattern in (r"(\d+\.){3}\d+", r"(\d{1,2}:){2}\d{2}", r"(\w+\s){3}"):
+    for pattern in (r"(\d+\.){3}\d+", r"(\d{1,2}:){2}\d{2}", r"(\w+\s){3}",
+                    r"(\d+a){20}", r"((\d+\.){3}x){4}"):
         for text in ("1" * 200, "1." * 100, "a " * 100, "12:" * 66):
             start = time.monotonic()
             re.search(pattern, text[:state_filter.REGEX_MAX_VALUE])

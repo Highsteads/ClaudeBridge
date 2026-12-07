@@ -10,20 +10,31 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
-### 3.12.7 (2026-12-07)
-The mends the audit of 3.12.6 asked for. This is the release that carries 3.12.4, 3.12.5 and 3.12.6, none of which went out by itself.
+### 3.12.8 (2026-12-07)
+The pattern check on `state_filter` rebuilt, with the mends the audit of 3.12.7 asked for. This is the release that carries 3.12.4 to 3.12.7, none of which went out by itself.
 
-- **The pattern check on `state_filter` is now sound.** 3.12.6 could still be beaten by a pattern under `(?i)` or inside a flag group such as `(?i:…)`, or one followed by a letter beyond Latin-1, and such a pattern could take seconds on one value. A repeat is now counted in full unless the check can prove that nothing matches both it and what follows. The cost is that a few harmless patterns are refused under `(?i)`, an IP address pattern among them. Everyday filters such as `(?i)motion`, `.*door.*` and `Bed(room)? \d` work as before.
-- **The proxy never sends a tool call twice.** After a dropped connection it used to send the call again, which could send a device command twice. A call now goes out once, on a fresh connection, and if the connection drops afterwards the reply says the call may or may not have run. A read-only tool may still be asked again.
+- **The pattern check now allows only what it can cost.** Three audits running found a pattern that passed the check and then took seconds, each time through a construct the check did not know about. It now reads Python's own parse of the pattern, allows a short list of constructs and refuses everything else by name. A pattern may use plain characters, classes such as `[a-z]` and `\d`, the dot, anchors, groups, `|` and repeats, up to 100 characters. One `.*` in the middle is fine and two are not. Lookahead, lookbehind, back-references, conditionals, atomic groups and possessive repeats are refused, and so is a repeat of something that can match nothing.
+- **More everyday patterns pass than in 3.12.7**: `^\w+ \w+ \w+$`, a MAC address and a dotted IP address among them. The slowest of 429,138 allowed patterns tried took 21.5 ms.
+- **`confirm` is no longer advertised as read-only**, so the proxy never sends it twice. In 3.12.7 a dropped connection could resend it, and the caller was told the token had been used for an action that had in fact run.
+- **A reply cut off part way** to a call that changes something now says the call may or may not have run.
+- **A webhook URL pasted with a space or newline on the end is trimmed**, where 3.12.7 refused it. A masked URL in the log keeps its host name readable.
+
+Still 75 tools, 34 of them read-only.
+
+### 3.12.7 (2026-12-07)
+The mends the audit of 3.12.6 asked for. It was not released by itself and went out with 3.12.8.
+
+- **The pattern check on `state_filter` is tighter again.** 3.12.6 could still be beaten by a pattern under `(?i)` or inside a flag group such as `(?i:…)`, or one followed by a letter beyond Latin-1, and such a pattern could take seconds on one value. A repeat is now counted in full unless the check can prove that nothing matches both it and what follows. The cost is that a few harmless patterns are refused under `(?i)`, an IP address pattern among them. Everyday filters such as `(?i)motion`, `.*door.*` and `Bed(room)? \d` work as before.
+- **The proxy no longer resends a tool call that changes something.** After a dropped connection it used to send the call again, which could send a device command twice. A call now goes out once, on a fresh connection, and if the connection drops afterwards the reply says the call may or may not have run. A read-only tool may still be asked again.
 - **A dotfile that is a link stays a link.** Client set-up in 3.12.6 would have replaced a linked `~/.mcp.json` or `~/.claude/settings.json` with a plain file. It now follows the link and writes the real file.
 - **A webhook URL can no longer reach the log through an error.** A URL with a space or control character is refused when the webhook is created, and every delivery error has the URL masked before it is logged or stored.
 - **A webhook saved with a long dwell keeps working.** 3.12.6 would have skipped a stored webhook whose dwell was over the new seven-day limit. The limit now applies to new webhooks only, and `webhook_list` marks the old one.
-- **The tests cannot read a live install by accident.** One test still read the house's database without the switch. Any test that opens a file under the Indigo folder without `CLAUDEBRIDGE_LIVE_TESTS=1` now fails.
+- **The tests cannot read a live install by accident.** One test still read the house's database without the switch. A test that opens a file under the Indigo folder without `CLAUDEBRIDGE_LIVE_TESTS=1` now fails, as long as it does so in the test process itself.
 
 Still 75 tools, 34 of them read-only.
 
 ### 3.12.6 (2026-12-07)
-Last numbered batch from the December review: webhooks, other plugins' tools, the proxy, client set-up and start-up, with the mends the audit of 3.12.5 asked for. It was not released by itself: 3.12.4, 3.12.5 and this one went out with 3.12.7.
+Last numbered batch from the December review: webhooks, other plugins' tools, the proxy, client set-up and start-up, with the mends the audit of 3.12.5 asked for. It was not released by itself and went out with 3.12.8.
 
 - **An error in a thread a script starts comes back in the reply.** 3.12.5 returned what such a thread printed but lost its traceback. A thread pool kept between runs now sends each run's output to that run, and a pool task's output follows the run that handed it over.
 - **The pattern check on `state_filter` is tighter.** 3.12.4 refused nested repeats, but a row of repeats could still take seconds on one value. A pattern may not chain repeats of varying length whose possible lengths multiply past 500, so one `.*` in the middle is fine and two are refused: `.*door.*` works, `.*kitchen.*light` does not. A saved webhook that uses a refused pattern is flagged when it loads.
@@ -41,7 +52,7 @@ Last numbered batch from the December review: webhooks, other plugins' tools, th
 Still 75 tools, 34 of them read-only.
 
 ### 3.12.5 (2026-12-07)
-Fourth batch from the December review, with the mends the audit of 3.12.4 asked for. It was not released by itself and went out with 3.12.7.
+Fourth batch from the December review, with the mends the audit of 3.12.4 asked for. It was not released by itself and went out with 3.12.8.
 
 - **What a script prints from a thread it starts reaches the reply again.** 3.12.4 captured only the run's own thread and lost the rest. A thread started by the run now inherits its capture, and another plugin thread's output still stays out.
 - **Masking reaches Indigo's own containers.** A password nested inside a device's settings was skipped, because Indigo's dictionaries and lists are not Python's. A login inside a URL (`user:pass@`), a cookie, a one-time code and a value held as bytes are masked too.
@@ -59,7 +70,7 @@ Fourth batch from the December review, with the mends the audit of 3.12.4 asked 
 Still 75 tools, 34 of them read-only.
 
 ### 3.12.4 (2026-12-07)
-Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up. It was not released by itself and went out with 3.12.7.
+Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up. It was not released by itself and went out with 3.12.8.
 
 - **The tool explorer opens in a browser again.** 3.12.3 refused it on any install with a `scopes.json`, because a browser sends no key. It now refuses only a key that has no scopes.
 - **A key may hold 200 sessions**, up from the 32 of 3.12.3, which was too few for a house that runs many assistants on one key. Past 200 the one unused for longest goes. Callers with no key share one rate-limit count, so opening a new session no longer brings a fresh allowance.

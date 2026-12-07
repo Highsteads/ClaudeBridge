@@ -78,9 +78,24 @@ def scrub_url(text: str, url: str) -> str:
         forms.add(piece)
         forms.add(repr(piece)[1:-1])                      # as repr() quotes it
         forms.add(piece.encode("unicode_escape").decode("ascii"))
-    for form in sorted(forms, key=len, reverse=True):
-        if len(form) > 1:
-            text = text.replace(form, "/***" if form != str(url) else display_url(url))
+    # The scheme and host are shown anyway (display_url keeps them), so they
+    # are held aside while the shorter pieces are masked: a path segment that
+    # matches part of the host ("hooks" in hooks.example.com/hooks/KEY) must
+    # not garble the host in the log line. A piece that contains the host is
+    # masked before the host is held aside, so none of it shows.
+    keep = sorted((k for k in {p.netloc, f"{p.scheme}://"} if len(k) > 3), key=len, reverse=True)
+    ordered = [f for f in sorted(forms, key=len, reverse=True) if len(f) > 1]
+    first = [f for f in ordered if any(k in f for k in keep)]
+    held = {}
+    for form in first + ["\x00hold\x00"] + [f for f in ordered if f not in first]:
+        if form == "\x00hold\x00":
+            for n, k in enumerate(keep):
+                held[f"\x00{n}\x00"] = k
+                text = text.replace(k, f"\x00{n}\x00")
+            continue
+        text = text.replace(form, "/***" if form != str(url) else display_url(url))
+    for marker, k in held.items():
+        text = text.replace(marker, k)
     return text
 
 

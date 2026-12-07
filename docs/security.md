@@ -200,22 +200,31 @@ run that goes on in the background belongs to the key that started it, and only 
 collect its result.
 
 A `regex` condition in a `state_filter` (on `list_devices`, `search_entities` and the like, and in
-`webhook_create`) runs on Indigo's one web server thread, and Python cannot stop a pattern that
-runs too long. So Claude Bridge checks the pattern first and searches only the first 200
-characters of each value. It refuses a pattern longer than 100 characters, a repeat inside a
-repeat such as `(a+)+` (except a small bounded one whose rounds each end in a character the inner
-repeat cannot match, such as `(\d+\.){3}`), a repeated alternation such as `(a|ab)*`, and a
-back-reference. It also refuses a pattern with too many repeats of varying length (`*`, `+`, `?`
-or `{m,n}`) one after another: it multiplies together how many lengths each one can take, and
-refuses the pattern when that comes to more than 500. A repeat at the very end of the pattern does
-not count, and a repeat of one kind of character followed by a character it cannot match (`[a-z]+ `
-or `colou?r`) counts as two. That discount is given only when the check can prove the two never
-match the same character, letters beyond the Latin alphabet included: under `(?i)`, inside a group
-that sets a flag such as `(?i:...)` or `(?s:...)`, or with a class too wide to check, the repeat
-counts in full. In practice one `.*` in the middle of a pattern is fine and two are refused, so
-`.*door.*` works and `.*kitchen.*light` does not. A test generates thousands of patterns just
-inside this rule, with and without flags, and times each against awkward 200-character values,
-ordinary English and text in other alphabets among them. None takes 50 milliseconds.
+`webhook_create` conditions, which run again on every change of the device they watch) runs on
+Indigo's one web server thread, and Python cannot stop a pattern that runs too long. So Claude
+Bridge checks every pattern before it runs and searches only the first 200 characters of each
+value. The check reads the pattern with Python's own parser and allows only what it knows how to
+cost: plain characters, classes such as `[a-z]` or `\d`, the dot, the anchors `^`, `$`, `\A`,
+`\Z`, `\b` and `\B`, groups (capturing, non-capturing, and flag groups such as `(?i:...)`),
+alternatives with `|`, and greedy or lazy repeats (`*`, `+`, `?`, `{m,n}`). Everything else is
+refused by name: back-references, conditionals, lookahead and lookbehind, atomic groups and
+possessive repeats, and anything a later Python adds. It also refuses a pattern longer than 100
+characters, a count above 1000, and a repeat of something that can match nothing, such as
+`(?:)*` or `(a?)+`. It then works out, for one starting point in the text, an upper bound on the
+steps the search can take: repeats one after another multiply, alternatives add, and a group
+repeated n times multiplies its own cost n times over. A pattern over the limit is refused. One
+saving is allowed, because it can be proved: a repeat of one kind of character followed by a
+character it can never match (`[a-z]+ `, `colou?r`, `\d+\.`) can end in only one place. It is
+given only when the check can prove the two never match the same character, letters beyond the
+Latin alphabet included, so never under `(?i)`, inside a group that sets a flag, or with a class
+too wide to check. In practice one `.*` in the middle of a pattern is fine and two are refused, so
+`.*door.*` and `^(Kitchen|Hall|Landing) .*Light$` work and `.*kitchen.*light` does not, and a
+repeat of varying length inside another repeat works only when each round ends at such a
+character, as in
+`(\d+\.){3}\d+` or `^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$`. A test generates 20,000 patterns
+across everything the check allows, nesting, flags and empty alternatives included, climbs from
+them towards slower ones, and times each against awkward 200-character values, ordinary English
+and text in other alphabets among them. None takes 50 milliseconds.
 
 When `execute_indigo_python` or `run_script` fails, the reply keeps its traceback, output and
 error text, so Claude can see what went wrong without going to the event log. Any credential
