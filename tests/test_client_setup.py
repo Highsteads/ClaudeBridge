@@ -97,6 +97,20 @@ def test_the_deployed_proxy_is_owner_only(env):
     assert stat.S_IMODE(os.stat(env.proxy).st_mode) == 0o600
 
 
+def test_a_compiled_copy_of_the_proxy_is_removed_on_deploy(env):
+    # Finding 164: Scripts/__pycache__ kept a compiled proxy, and the key it
+    # held, after every redeploy and key rotation.
+    cache = env.root / "Scripts" / "__pycache__"
+    cache.mkdir(parents=True)
+    stale = cache / "indigo_mcp_proxy.cpython-313.pyc"
+    stale.write_bytes(b"old compiled proxy")
+    other = cache / "Garden.cpython-313.pyc"
+    other.write_bytes(b"someone else's")
+    _write_secrets(env, ["iws-token-123"])
+    _run(env)
+    assert not stale.exists() and other.exists()
+
+
 def test_the_fallback_token_is_used_when_secrets_json_is_unusable(env):
     for bad in ([], [""], ["   "], [42], {"a": 1}):
         _write_secrets(env, bad)

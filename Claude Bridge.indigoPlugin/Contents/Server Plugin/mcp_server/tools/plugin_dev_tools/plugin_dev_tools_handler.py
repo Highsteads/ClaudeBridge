@@ -682,6 +682,10 @@ class PluginDevToolsHandler(BaseToolHandler):
         """
         self.log_incoming_request("plugin_refresh_deps",
                                   {"plugin_name": plugin_name, "restart": restart})
+        # The word "no", "off" or "0" is a non-empty string, so `if restart:`
+        # restarted the plugin when asked not to (finding 64).
+        from ...toolsets._schema import coerce_bool
+        restart = coerce_bool(restart)
         try:
             installed = _resolve_installed_bundle(plugin_name)
             if not installed:

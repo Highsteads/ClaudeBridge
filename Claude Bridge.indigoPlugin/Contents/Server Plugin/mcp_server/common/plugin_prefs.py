@@ -19,15 +19,15 @@ Preferences/Plugins/<bundle id>.indiPref and is typed XML:
         <networkSecurityKey type="vector"><Item type="integer">..</Item>...
 
 A value is hidden when its name reads as a credential or when the plugin's
-PluginConfig.xml marks the field secure="true". The name test is stricter
-about WORDS than the one used on device props: that one matches "pin" inside
-"pingInterval" and "pass" inside "compass", which is harmless on a device
-reply but would hide half of a plugin's ordinary settings here. Unmistakable
-words (password, secret, token...) still match anywhere in the name, so
-"serverpassword" is caught; the short ambiguous ones (pass, pin, key, pwd,
-psk) must stand as a word of their own, as in "dahuaPass" or "apiKey".
-A hidden value is hidden whatever its type, lists and dicts included: a
-Z-Wave network key is stored as a list of numbers.
+PluginConfig.xml marks the field secure="true". The name test
+(device_props.is_secret_name, shared with device props) matches unmistakable
+words (password, passkey, secret, token...) anywhere in the name, so
+"serverpassword" is caught, and the short ambiguous ones (pass, pin, key,
+pwd, psk, pw, logins) only as a word of their own, as in "dahuaPass",
+"apiKey" or "cameraLogins". A hidden value is hidden whatever its type, lists
+and dicts included: a Z-Wave network key is stored as a list of numbers. The
+search goes into dicts, lists of dicts and text holding JSON, so a list of
+accounts each with its own password is hidden account by account.
 
 What is on disk is what Indigo last saved — it changes when the plugin saves
 its prefs (a Configure dialog, or a clean shutdown), so a value the plugin
@@ -35,7 +35,6 @@ changed in memory since may not be there yet.
 """
 
 import os
-import re
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
@@ -80,49 +79,13 @@ def _value(el: ET.Element) -> Any:
     return text
 
 
-# Match anywhere in the name, whatever the case or spacing.
-_STRONG = re.compile(r"password|passwd|passcode|passphrase|secret|token|apikey|credential"
-                     r"|bearer|privatekey", re.I)
-# Match only as a whole word of the name.
-_WEAK = frozenset({"pass", "pin", "key", "pwd", "psk"})
-_WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
-
-
-def is_secret_name(name: Any) -> bool:
-    """Whether a setting's name marks its value as a credential."""
-    text = str(name or "")
-    if _STRONG.search(text):
-        return True
-    return any(word.lower() in _WEAK for word in _WORDS.findall(text))
-
-
-def _hidden(value: Any) -> bool:
-    """Worth hiding: anything but an empty value or a plain on/off flag."""
-    if value is None or isinstance(value, bool):
-        return False
-    if isinstance(value, (str, list, dict)):
-        return len(value) > 0
-    return True
+is_secret_name = device_props.is_secret_name
 
 
 def mask(prefs: Dict[str, Any], secure: FrozenSet[str]) -> Tuple[Dict[str, Any], list]:
     """A copy with credential values replaced by MASK, and the names hidden."""
-    hidden = []
-
-    def walk(obj: Dict[str, Any], path: str) -> Dict[str, Any]:
-        out = {}
-        for key, value in obj.items():
-            name = f"{path}{key}"
-            if (is_secret_name(key) or key in secure) and _hidden(value):
-                out[key] = MASK
-                hidden.append(name)
-            elif isinstance(value, dict):
-                out[key] = walk(value, name + ".")
-            else:
-                out[key] = value
-        return out
-
-    return walk(prefs, ""), hidden
+    hidden: list = []
+    return device_props.mask_tree(prefs, secure, "", hidden), hidden
 
 
 def read(plugin_id: str) -> Dict[str, Any]:

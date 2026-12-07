@@ -168,25 +168,26 @@ class ListHandlers(BaseToolHandler):
     def resolve_device_folder(self, folder: Any):
         """A device folder given by id or name -> (folder_id, None) or (None, error).
 
-        A name matches exactly first, then ignoring case. An unknown folder is
+        A name matches exactly first, then ignoring case; digits that are no
+        folder's id are tried as a name too. An unknown folder is
         an error naming the folders that do exist, never an empty list — an
         empty list would read as "that folder holds no devices".
         """
         folders = self.data_provider.get_device_folders()
         text = str(folder).strip()
-        if text.lstrip("-").isdigit():
+        if text.lstrip("-").isascii() and text.lstrip("-").isdigit():
             wanted = int(text)
             if wanted == 0 or any(f["id"] == wanted for f in folders):
                 return wanted, None
-        else:
-            for same in (lambda f: f["name"] == text,
-                         lambda f: f["name"].lower() == text.lower()):
-                hits = [f for f in folders if same(f)]
-                if len(hits) == 1:
-                    return hits[0]["id"], None
-                if len(hits) > 1:
-                    return None, (f"{len(hits)} device folders are called '{text}'; "
-                                  f"use the folder id: {[f['id'] for f in hits]}")
+        # Digits that are no folder's id may still be a folder's name ("2024").
+        for same in (lambda f: f["name"] == text,
+                     lambda f: f["name"].lower() == text.lower()):
+            hits = [f for f in folders if same(f)]
+            if len(hits) == 1:
+                return hits[0]["id"], None
+            if len(hits) > 1:
+                return None, (f"{len(hits)} device folders are called '{text}'; "
+                              f"use the folder id: {[f['id'] for f in hits]}")
         names = sorted(f["name"] for f in folders)
         return None, f"No device folder '{text}'. Device folders: {names}"
 

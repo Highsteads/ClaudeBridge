@@ -101,12 +101,21 @@ def _call(h, key, tool, /, **args):
 
 @pytest.mark.parametrize("key", [READ_KEY, ADMIN_KEY])
 @pytest.mark.parametrize("name", ["indigo_mcp_proxy", "indigo_mcp_proxy.py",
-                                  "INDIGO_MCP_PROXY.PY", "../Scripts/indigo_mcp_proxy.py"])
+                                  "INDIGO_MCP_PROXY.py", "Indigo_Mcp_Proxy",
+                                  "../Scripts/indigo_mcp_proxy.py"])
 def test_read_script_never_returns_the_proxy(pa, handler, key, name):
+    # Finding 161: each name must reach the REFUSAL, not merely miss the file.
     is_error, text = _call(handler, key, "read_script", name=name)
     assert is_error
     assert TOKEN not in text
-    assert "proxy" in text.lower()
+    assert json.loads(text).get("protected_script") is True, text
+
+
+def test_an_upper_case_extension_is_simply_not_found(pa, handler):
+    # ".PY" is not ".py", so the name becomes INDIGO_MCP_PROXY.PY.py: no such
+    # file, and no token either way.
+    is_error, text = _call(handler, ADMIN_KEY, "read_script", name="INDIGO_MCP_PROXY.PY")
+    assert is_error and TOKEN not in text and "not found" in text
 
 
 def test_a_link_to_the_proxy_under_another_name_is_refused(pa, handler):

@@ -73,6 +73,10 @@ says the contents are to go too. Putting the Z-Wave controller into exclusion mo
 (`zwave` with `action="enter_exclusion"`) is behind the same two conditions: it removes the next
 device whose button is pressed from the network, and getting it back means pairing it again.
 
+`delete_script` is not behind them. It moves the script to `_backups/_archived/` in the script
+folder, where it can be taken back by hand, and nothing is lost. Archiving a script a schedule or
+trigger runs does stop that automation until the script is put back, so it needs admin.
+
 A tool another plugin provides is behind the same two conditions only when its manifest says
 `"destructive": true` (see [Plugin-provided tools](providers.md)). The delete setting covers Claude
 Bridge's own deletes and those tools, and nothing else: a provider tool that does not declare itself
@@ -108,7 +112,11 @@ are checked:
 - `all_devices`: when one of Indigo's own (non-plugin) devices that the broadcast reaches is held.
   The reply lists them.
 - `action_execute_group`, `fire_trigger` and `execute_schedule_now`: when the steps act on a held
-  device, run a script, run action groups nested more than five deep, or cannot be read.
+  device, run a script, run action groups nested more than five deep, or cannot be read. A step
+  that switches the whole house (*All Off*, *All Lights On* or *All Lights Off*) is judged as
+  `all_devices` is, and a device step whose kind Claude Bridge does not know and that names no
+  device is held. So is an automation whose condition is a script, because Indigo runs that script
+  when it checks the condition.
 - `fire_indigo_event`: when any Claude Event trigger it would run is held for one of those reasons.
   The reply names the triggers.
 - A tool from another plugin, when that plugin asks for the step in its manifest (see
@@ -117,8 +125,10 @@ are checked:
 Claude Bridge works out what a call acts on the same way the tool does, once, before it decides. A
 name, a partial name or an id written as `123.0` reaches the same device either way. The call then
 runs, or waits for its token, with that object's id, so a name cannot come to mean something else
-before it is confirmed. An argument that names nothing is refused and nothing runs. If Claude Bridge
-cannot work out the target or read the steps, the call is held, not waved through.
+before it is confirmed. An argument that names nothing is refused and nothing runs. If the lookup
+itself fails (the search is not answering, say), the call is refused with that reason and nothing
+runs, so Claude can try again. If Claude Bridge cannot read an automation's steps, the call is
+held, not waved through.
 
 - A token works once, only for the key it was issued to, and expires after two minutes, counted on
   a clock that keeps going while the Mac sleeps.
@@ -150,7 +160,7 @@ it on purpose:
 - **Tools from other plugins** that do not ask for the step in their manifest.
 - **Recent edits in the Indigo client.** The steps are read from Indigo's database file, which the
   server writes a few minutes after a change, so for those minutes an automation is judged on its
-  old steps. While that file fails to read, every automation call is held.
+  old steps. While that file fails to read, or has gone missing, every automation call is held.
 
 What that means for you: every route in the code and menu groups needs admin. So for a key with
 admin, such as the one Claude Code on your Mac usually has, the step is a second look at requests
@@ -167,15 +177,45 @@ you do not control a read key. The step relies on Claude judging where a request
 and it is full code execution on the Indigo server: give an admin key only to a client you would
 trust with a terminal on that Mac.
 
+`run_script` runs a script inside Claude Bridge's own plugin host too, not in a process of its own
+as Indigo runs a script file. A module the script imports stays loaded for later runs, so an edited
+helper module may not be read again until Claude Bridge restarts. After each run Claude Bridge puts
+back the module search path, the working folder and the default network timeout. Both tools capture
+only what their own code prints: output from a thread that code starts goes to the plugin's own
+output, and what other parts of the plugin print while a run is going never reaches the reply. A
+run that goes on in the background belongs to the key that started it, and only that key can
+collect its result.
+
 When `execute_indigo_python` or `run_script` fails, the reply keeps its traceback, output and
 error text, so Claude can see what went wrong without going to the event log. Any credential
 value that appears in them is replaced with a marker such as `[redacted MQTT_PASSWORD]`. Claude
 Bridge knows the values from the settings in `IndigoSecrets.py` whose names mark them as
 credentials (KEY, TOKEN, PASSWORD, PASS, SECRET, PIN and so on), from Indigo's own API keys, and
 from its own credential settings. Addresses, usernames and email addresses are left alone, as
-are values shorter than six characters. If the values cannot be read, the reply falls back to a
-bare "see the event log". The other sensitive tools (email, notifications, webhooks, script
-creation) always return that bare message on failure.
+are values shorter than six characters. The whole output is checked before it is cut to length,
+so a value that straddles the cut is not left half shown. If the values cannot be read, the reply
+falls back to a bare "see the event log", and a failed run's output is withheld. The other
+sensitive tools (email, notifications, webhooks, script creation) always return that bare message
+on failure.
+
+`send_notification` and `send_email` hand the message to the Pushover and Email+ plugins, which
+report nothing about delivery. A success means handed over, not received. Both refuse when that
+plugin is not enabled and running. `send_notification` accepts only priorities -2 to 1, so a key
+cannot send Pushover's emergency priority, which repeats every ten minutes for up to a day.
+
+## Credentials in replies
+
+A device's settings, a plugin's saved settings (`get_plugin_status` with `include_prefs`), and the
+settings Indigo keeps on variables and action groups can hold passwords. Claude Bridge replaces
+each of those values with `********` before any reply leaves it, for every key, admin included. A
+value is hidden when its plugin marks the field `secure`, or when its name reads as a credential:
+words such as password, passkey, pincode, secret and token anywhere in the name, and the short ones
+(pass, pin, key, pwd, psk, pw, logins) only as a word of their own, so `apiKey` and `userPin` are
+hidden and `pingInterval`, `signalThreshold` and `gpioPin` are not. It looks inside dicts, lists of
+dicts and text holding JSON, so a list of camera logins loses each password and keeps each user
+name. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
+or a weather station's `passkey`, is hidden too. A value under some other name is not seen, and
+Python run with an admin key can still read anything.
 
 ## The change log
 

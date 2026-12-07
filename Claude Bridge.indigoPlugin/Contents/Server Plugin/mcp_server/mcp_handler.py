@@ -59,6 +59,12 @@ class ResourceNotFound(Exception):
     """A resource read for an object that does not exist (-32002)."""
 
 
+class BadResourceId(ValueError):
+    """A resource URI whose id is not a number (-32602). Only this is called
+    "Invalid params" and echoed: any other ValueError a reader raises is a
+    fault, whose text stays in the event log."""
+
+
 # What a key with no scopes is told when it asks to see anything.
 NO_SCOPES_MESSAGE = ("This access key has no scopes in scopes.json, so Claude Bridge shows it "
                      "nothing. Give it scopes there and choose Reload scopes.json.")
@@ -72,7 +78,13 @@ class MCPHandler:
 
     # Most sessions one access key may hold. initialize past it evicts that
     # key's own least recently used session, never another key's.
-    SESSION_MAX_PER_KEY = 32
+    # Sessions one key may hold. One key is often shared by every Claude Code,
+    # Codex and Claude Desktop window on a Mac, so this is set well above what
+    # they use: a client that does not re-initialise on 404 would otherwise
+    # lose a live session. Past it, the key's least recently used goes, so a
+    # session used in the last hour is dropped only when all of that key's
+    # sessions are that fresh. SESSION_MAX stays the hard stop for all keys.
+    SESSION_MAX_PER_KEY = 200
     # initialize is logged at INFO once per key per this many seconds.
     INIT_LOG_INTERVAL = 3600.0
 
@@ -160,6 +172,10 @@ class MCPHandler:
         # the moment one finishes.
         from .common import exec_lock
         exec_lock.set_finish_listener(self._on_exec_job_finished)
+        # A failed run's output is redacted whole BEFORE it is clipped, so a
+        # credential that straddles the clip point is not left half shown.
+        from .common import output_clip
+        output_clip.set_failure_redactor(self._redact_error_text)
         self.scope_manager = ScopeManager(
             scopes_file=scopes_file or "",
             logger=self.logger,
@@ -366,6 +382,9 @@ class MCPHandler:
         from .common import exec_lock
         if exec_lock._on_finished == self._on_exec_job_finished:
             exec_lock.set_finish_listener(None)
+        from .common import output_clip
+        if output_clip._failure_redactor == self._redact_error_text:
+            output_clip.set_failure_redactor(None)
         if getattr(self, "change_log", None) is not None:
             self.change_log.stop()
         if self.entity_index_manager:
@@ -986,19 +1005,12 @@ class MCPHandler:
         return self._json_error(msg_id, -32099, NO_SCOPES_MESSAGE)
 
     def _rate_key(self, bearer: Optional[str], headers: Optional[Dict[str, str]]) -> str:
-        """The rate-limit bucket for a caller: its key; with no Bearer
-        header, a session this server issued; else one shared bucket. A
-        session id the client made up never gets a bucket of its own, or
-        rotating it would escape the limit."""
-        if bearer:
-            return bearer
-        sid = (headers or {}).get("mcp-session-id") or ""
-        lock = getattr(self, "_sessions_lock", None)
-        if sid and lock is not None:
-            with lock:
-                if sid in getattr(self, "_sessions", {}):
-                    return sid
-        return "anonymous"
+        """The rate-limit bucket for a caller: its key, or with no Bearer
+        header one shared "anonymous" bucket. Never a session id: initialize
+        is free, so a caller with no key that took a new session for each
+        burst would get a fresh bucket each time, and a session id the client
+        made up would do the same."""
+        return bearer or "anonymous"
 
     def _rate_limit_refusal(self, msg_id: Any, headers: Optional[Dict[str, str]],
                             what: str) -> Optional[Dict[str, Any]]:
@@ -1317,16 +1329,19 @@ class MCPHandler:
         # inside the lookups below and come back as -32603 with a traceback.
         if not isinstance(tool_name, str):
             return self._json_error(msg_id, -32602, "Invalid params: the tool name must be a string")
+        # Arguments that are not an object are refused only after the rate
+        # limit, so the refusal cannot write to the permanent change log
+        # faster than the limit allows.
+        args_not_object = False
         if tool_args is None:
             tool_args = {}
         elif not isinstance(tool_args, dict):
-            if tool_name in self._tools:
-                self._log_change(self._extract_bearer(headers), tool_name, {}, "refused",
-                                 error="the arguments were not a JSON object")
-            return self._json_error(msg_id, -32602,
-                                    f"Invalid params: arguments for {tool_name} must be a JSON object")
+            args_not_object, tool_args = True, {}
 
         if tool_name not in self._tools:
+            if args_not_object:
+                return self._json_error(
+                    msg_id, -32602, f"Invalid params: arguments for {tool_name} must be a JSON object")
             return self._json_error(msg_id, -32602, f"Unknown tool: {tool_name}")
 
         # ── Bearer / session identification ─────────────────────────────
@@ -1353,6 +1368,12 @@ class MCPHandler:
                 self._log_change(bearer, tool_name, tool_args, "refused",
                                  error=message + " (further refusals this minute not recorded)")
             return self._json_error(msg_id, -32099, message)
+
+        if args_not_object:
+            self._log_change(bearer, tool_name, {}, "refused",
+                             error="the arguments were not a JSON object")
+            return self._json_error(msg_id, -32602,
+                                    f"Invalid params: arguments for {tool_name} must be a JSON object")
 
         # ── A confirmed call becomes the call it confirms ────────────────
         # The token stands for one exact call made earlier by this same key.
@@ -1473,21 +1494,32 @@ class MCPHandler:
         # confirm step judges exactly what the tool will act on, and a token
         # stores the id, not a name that could mean something else later.
         target = None
-        target_error = None
+        resolve_started = time.perf_counter()
         if spec is not None and spec.actuates:
             try:
                 target = confirm_gate.resolve_target(self, tool_name, tool_args)
             except Exception as exc:                            # noqa: BLE001
-                target_error = exc
+                # Refused, never held: a token for a call whose target is not
+                # known would let the confirm resolve the name afresh and run
+                # on an object nobody was shown. Nothing runs; the client may
+                # simply try again.
                 self.logger.warning(f"Confirm step: could not resolve the target of "
                                     f"{tool_name}: {exc}")
-            if target is not None:
-                if target.refusal is not None:
-                    self._log_change(bearer, tool_name, tool_args, "failed",
-                                     error=str(target.refusal.get("error")))
-                    return self._tool_result(msg_id, tool_name, json.dumps(target.refusal),
-                                             is_error=True)
-                tool_args = target.args
+                what = ("look the device up" if spec.actuates == "device"
+                        else "work out what this call acts on")
+                refusal = {"success": False,
+                           "error": f"Claude Bridge could not {what} just now ({exc}), so "
+                                    f"nothing was done. Try again in a moment."}
+                self._log_change(bearer, tool_name, tool_args, "failed",
+                                 error=refusal["error"])
+                return self._tool_result(msg_id, tool_name, json.dumps(refusal),
+                                         is_error=True)
+            if target.refusal is not None:
+                self._log_change(bearer, tool_name, tool_args, "failed",
+                                 error=str(target.refusal.get("error")))
+                return self._tool_result(msg_id, tool_name, json.dumps(target.refusal),
+                                         is_error=True)
+            tool_args = target.args
 
             # Switching a lock through device_control is locking or unlocking
             # it, which needs admin as lock_control does. Applies with the
@@ -1502,7 +1534,7 @@ class MCPHandler:
                         f"(token='{self.scope_manager.name_for_token(bearer)}', has={sd.granted})")
                     self._log_change(bearer, tool_name, tool_args, "refused", error=str(sd))
                     return self._json_error(
-                        msg_id, -32099, f"{sd} (switching a lock is locking or unlocking it)")
+                        msg_id, -32099, f"{sd} ({confirm_gate.lock_scope_note(target)})")
 
         # Locks, garage and door controllers, the devices the owner lists, and
         # automations that reach them do nothing on the first call: the reply
@@ -1515,18 +1547,14 @@ class MCPHandler:
                 store = getattr(self, "indidb_store", None)
                 reader = getattr(store, "get_structure", None) or (lambda kind, eid: None)
                 failing = getattr(store, "current_file_failing", None)
-                if target_error is not None:
-                    detail = {"reason": "Claude Bridge could not work out what this call "
-                                        "acts on", "action": tool_name}
-                else:
-                    try:
-                        detail = confirm_gate.check(tool_name, tool_args, target, reader,
-                                                    plugin=getattr(self, "plugin", None),
-                                                    parse_failing=failing)
-                    except Exception as exc:                    # noqa: BLE001
-                        self.logger.warning(f"Confirm step: could not check {tool_name}: {exc}")
-                        detail = {"reason": "Claude Bridge could not check this call",
-                                  "action": tool_name}
+                try:
+                    detail = confirm_gate.check(tool_name, tool_args, target, reader,
+                                                plugin=getattr(self, "plugin", None),
+                                                parse_failing=failing)
+                except Exception as exc:                        # noqa: BLE001
+                    self.logger.warning(f"Confirm step: could not check {tool_name}: {exc}")
+                    detail = {"reason": "Claude Bridge could not check this call",
+                              "action": tool_name}
             elif spec is None and self._tools[tool_name].get("confirm"):
                 provider = self._tools[tool_name].get("external_provider")
                 detail = {"reason": f"the plugin that provides it ({provider}) asks for every "
@@ -1553,12 +1581,24 @@ class MCPHandler:
             # Tools return an {"error": ...} payload instead of raising, so the
             # cache must NOT store an error result (it would be replayed as a
             # "hit" for the full TTL). cache_ok gates storage on a healthy result.
-            result, cache_hit = self.tool_cache.get_or_compute(
-                tool_name, tool_args, _compute, no_cache=no_cache,
-                cache_ok=self._result_ok,
-            )
+            # The key making the call, so a background job it starts belongs
+            # to it, and only it can collect the job's result.
+            from .common import exec_lock
+            caller_token = exec_lock.set_caller(bearer)
+            try:
+                result, cache_hit = self.tool_cache.get_or_compute(
+                    tool_name, tool_args, _compute, no_cache=no_cache,
+                    cache_ok=self._result_ok,
+                )
+            finally:
+                exec_lock.reset_caller(caller_token)
             if target is not None and target.match:
-                result = self._with_match_note(result, target.match)
+                note = dict(target.match)
+                if tool_name == "device_control":
+                    # The time from the name to the reply, as the tool gave it
+                    # when it resolved the name itself.
+                    note["elapsed_ms"] = round((time.perf_counter() - resolve_started) * 1000)
+                result = self._with_match_note(result, note)
             # A result that carries an error is a FAILED call. The earlier
             # except-only handling never saw it (the tool swallowed its own
             # exception and returned an error dict), so telemetry counted it as a
@@ -2013,7 +2053,7 @@ class MCPHandler:
         except ResourceNotFound as nf:
             self.logger.debug(f"Resource {uri}: {nf}")
             return self._json_error(msg_id, -32002, f"Resource not found: {uri} ({nf})")
-        except ValueError as bad:
+        except BadResourceId as bad:
             self.logger.debug(f"Resource {uri}: {bad}")
             return self._json_error(msg_id, -32602, f"Invalid params: {bad}")
         except Exception as e:
@@ -2201,7 +2241,7 @@ class MCPHandler:
         }
     
     # Resource implementation methods. Each returns the resource's JSON text
-    # or RAISES: ResourceNotFound for an object that does not exist, ValueError
+    # or RAISES: ResourceNotFound for an object that does not exist, BadResourceId
     # for an id that is not a number. _handle_resources_read turns those into
     # error replies; until 3.12.3 they came back as a successful read whose
     # text was an error object.
@@ -2210,7 +2250,7 @@ class MCPHandler:
         try:
             return int(raw)
         except (TypeError, ValueError):
-            raise ValueError(f"the {what} id must be a number, got {raw!r}") from None
+            raise BadResourceId(f"the {what} id must be a number, got {raw!r}") from None
 
     def _resource_list_devices(self) -> str:
         """List all devices resource."""
@@ -2292,7 +2332,12 @@ class MCPHandler:
         details = self.automation_detail_handler.get_details(
             kind, self._resource_id(raw_id, kind), include_scripts=True)
         if isinstance(details, dict) and details.get("error") and not details.get("success", True):
-            raise ResourceNotFound(str(details["error"]))
+            # "Not found" only for an object that really is missing. A database
+            # that could not be read, or any other fault, takes the -32603 path,
+            # which keeps its text out of the reply.
+            if details.get("not_found"):
+                raise ResourceNotFound(str(details["error"]))
+            raise RuntimeError(str(details["error"]))
         return safe_json_dumps(details)
 
     # Helper methods

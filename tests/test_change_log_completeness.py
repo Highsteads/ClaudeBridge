@@ -76,6 +76,27 @@ def test_a_delete_gate_refusal_is_recorded(tmp_path):
     h.change_log.stop()
 
 
+def test_arguments_that_are_not_an_object_are_recorded(tmp_path):
+    h = _handler(tmp_path, {"variable_update": _tool(lambda **kw: "{}", {"variable": {}})}, SCOPES)
+    assert _call(h, "variable_update", 1)["error"]["code"] == -32602
+    (e,) = _entries(h.change_log)
+    assert e["outcome"] == "refused" and "not a JSON object" in e["error"] and e["key"] == "desk"
+    h.change_log.stop()
+
+
+def test_arguments_that_are_not_an_object_cannot_outrun_the_rate_limit(tmp_path):
+    # Any key IWS admits, listed or not, could grow the permanent log at
+    # request speed while this refusal ran before the rate limit.
+    h = _handler(tmp_path, {"variable_update": _tool(lambda **kw: "{}", {"variable": {}})}, SCOPES)
+    h.rate_limiter.per_minute = 5
+    h.rate_limiter.admin_multiplier = 1.0
+    codes = [_call(h, "variable_update", 1, key="unlisted-key-90817263")["error"]["code"]
+             for _ in range(40)]
+    assert codes.count(-32099) == 35
+    assert len(_entries(h.change_log)) <= 6
+    h.change_log.stop()
+
+
 # ── a write that fails is counted ────────────────────────────────────────────
 
 def test_a_failed_write_is_counted_and_reported_in_the_next_entry(tmp_path, monkeypatch):
@@ -132,16 +153,34 @@ def test_health_reports_the_change_log_to_an_admin(tmp_path):
 
 # ── reading ──────────────────────────────────────────────────────────────────
 
-def test_a_since_with_an_offset_reads_last_months_file(tmp_path):
-    local = datetime.now().astimezone().tzinfo
-    first = datetime(2026, 10, 1, 0, 30, tzinfo=local)
-    late_sept = first - timedelta(hours=1)               # 30 Sep 23:30 local
+@pytest.fixture
+def pinned_tz(monkeypatch):
+    """Pin the process time zone for one test, then put it back. The month
+    files are named in local time, so this test must not depend on where or
+    in which season it runs (B9: it passed without the fix in UK winter)."""
+    import time as _time
+
+    def pin(zone):
+        monkeypatch.setenv("TZ", zone)
+        _time.tzset()
+    yield pin
+    monkeypatch.undo()
+    _time.tzset()
+
+
+@pytest.mark.parametrize("zone", ["Europe/London", "America/New_York", "UTC"])
+def test_a_since_with_an_offset_reads_last_months_file(tmp_path, pinned_tz, zone):
+    from zoneinfo import ZoneInfo
+    pinned_tz(zone)
+    late_sept = datetime(2026, 9, 30, 23, 30, tzinfo=ZoneInfo(zone))   # 30 Sep 23:30 local
     log = _log(tmp_path, clock=lambda: late_sept.timestamp())
     log.record(key="k", tool="fire_trigger", args={}, outcome="ok")
     assert log.flush()
+    assert [os.path.basename(p) for p in log.files()][0].endswith("2026-09.jsonl")
     # The same instant as two hours before late_sept, written in a zone well
-    # east of local time, so its own year and month may say October.
+    # east of local time, so its own year and month say October.
     since = (late_sept - timedelta(hours=2)).astimezone(timezone(timedelta(hours=14)))
+    assert since.month == 10
     assert [e["tool"] for e in log.read(since=since.isoformat())["entries"]] == ["fire_trigger"]
     log.stop()
 
@@ -169,6 +208,99 @@ def test_reading_stops_after_the_file_cap(tmp_path, monkeypatch):
     got = log.read(tool="nothing")
     assert got["scan_limit_reached"] is True and got["lines_scanned"] == 2
     log.stop()
+
+
+def _month_file(tmp_path, lines):
+    folder = tmp_path / "change-log"
+    os.makedirs(folder, exist_ok=True)
+    path = folder / "changes-2026-11.jsonl"
+    path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in lines),
+                    encoding="utf-8")
+    return folder, path
+
+
+def test_a_since_search_stops_at_the_first_older_entry(tmp_path, monkeypatch):
+    # B7: it read on past `since` to the line cap and then said older matches
+    # might exist, when none can.
+    monkeypatch.setattr(cl, "MAX_LINES_SCANNED", 10)
+    old = [{"time": f"2026-11-01T{h:02d}:00:00+00:00", "tool": "x"} for h in range(20)]
+    new = [{"time": "2026-11-20T10:00:00+00:00", "tool": "y"}]
+    folder, _ = _month_file(tmp_path, old + new)
+    log = cl.ChangeLog(str(folder), secret_values=dict)
+    got = log.read(since="2026-11-10T00:00:00+00:00", tool="nothing")
+    assert got.get("scan_limit_reached") is not True and got["entries"] == []
+    got = log.read(since="2026-11-10T00:00:00+00:00")
+    assert [e["tool"] for e in got["entries"]] == ["y"]
+    log.stop()
+
+
+def test_an_entry_with_no_readable_time_does_not_end_a_since_search(tmp_path):
+    lines = [{"time": "2026-11-20T09:00:00+00:00", "tool": "a"},
+             {"time": "not a time", "tool": "b"},
+             {"time": "2026-11-20T10:00:00+00:00", "tool": "c"}]
+    folder, _ = _month_file(tmp_path, lines)
+    log = cl.ChangeLog(str(folder), secret_values=dict)
+    got = log.read(since="2026-11-10T00:00:00+00:00")
+    assert [e["tool"] for e in got["entries"]] == ["c", "a"]
+    log.stop()
+
+
+def test_a_search_reads_only_the_end_of_a_large_file(tmp_path, monkeypatch):
+    # B7: the whole month file was read into memory before the cap applied.
+    lines = [{"time": "2026-11-20T10:00:00+00:00", "tool": "x", "args": {"i": i, "pad": "p" * 200}}
+             for i in range(5000)]
+    folder, path = _month_file(tmp_path, lines)
+    size = os.path.getsize(path)
+    read_bytes = {"n": 0}
+    real_open = open
+
+    class _Counting:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def read(self, n=-1):
+            data = self._fh.read(n)
+            read_bytes["n"] += len(data)
+            return data
+
+        def readlines(self):
+            data = self._fh.readlines()
+            read_bytes["n"] += sum(len(x) for x in data)
+            return data
+
+        def __iter__(self):
+            for line in self._fh:
+                read_bytes["n"] += len(line)
+                yield line
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+    monkeypatch.setattr(cl, "open", lambda *a, **k: _Counting(real_open(*a, **k)), raising=False)
+    log = cl.ChangeLog(str(folder), secret_values=dict)
+    got = log.read(limit=3)
+    assert [e["args"]["i"] for e in got["entries"]] == [4999, 4998, 4997]
+    assert read_bytes["n"] < size // 10
+    log.stop()
+
+
+@pytest.mark.parametrize("block", [1, 7, 64, 4096])
+def test_reading_backwards_in_blocks_gives_every_entry_once(tmp_path, monkeypatch, block):
+    monkeypatch.setattr(cl, "READ_BLOCK", block)
+    lines = [{"time": "2026-11-20T10:00:00+00:00", "tool": "x", "note": f"caf\u00e9 {i} \u2603"}
+             for i in range(40)]
+    folder, path = _month_file(tmp_path, lines)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("not json\n\n")
+    got = list(cl._read_lines_newest_first(str(path)))
+    assert got[0] is None
+    assert [e["note"] for e in got[1:]] == [f"caf\u00e9 {i} \u2603" for i in reversed(range(40))]
 
 
 # ── a key without admin ──────────────────────────────────────────────────────

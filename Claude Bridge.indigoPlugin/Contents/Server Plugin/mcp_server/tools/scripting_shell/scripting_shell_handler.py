@@ -31,11 +31,9 @@ that cannot read the menu cannot reliably drive it.
 Scope: ADMIN.
 """
 
-import io
 import logging
 import os
 import subprocess
-import sys
 import traceback
 from typing import Any, Dict, Optional
 
@@ -184,15 +182,11 @@ class ScriptingShellHandler(BaseToolHandler):
                     "error": f"mode must be 'exec' or 'eval', got {mode!r}"}
 
         def _work() -> Dict[str, Any]:
-            captured_out = io.StringIO()
-            captured_err = io.StringIO()
             ns: Dict[str, Any] = {"__name__": "__mcp_exec__", "indigo": indigo}
             error_msg = tb_text = value_repr = None
-            # Restore each stream only if it is still the one installed here, so
-            # a worker that finishes late cannot point stdout at its dead buffer.
-            old_stdout, old_stderr = sys.stdout, sys.stderr
-            sys.stdout, sys.stderr = captured_out, captured_err
-            try:
+            # What this worker thread prints is captured; other threads of
+            # the plugin host print as normal (exec_lock.captured_output).
+            with exec_lock.captured_output() as (captured_out, captured_err):
                 try:
                     if mode == "eval":
                         value = eval(compile(code, "<mcp_exec>", "eval"), ns)  # noqa: S307
@@ -210,22 +204,18 @@ class ScriptingShellHandler(BaseToolHandler):
                 except Exception as exc:
                     error_msg = f"{type(exc).__name__}: {exc}"
                     tb_text = traceback.format_exc()
-            finally:
-                if sys.stdout is captured_out:
-                    sys.stdout = old_stdout
-                if sys.stderr is captured_err:
-                    sys.stderr = old_stderr
 
-            result: Dict[str, Any] = {"success": error_msg is None, "mode": mode}
-            clip_into(result, "stdout", captured_out.getvalue(), 8000)
-            clip_into(result, "stderr", captured_err.getvalue(), 4000)
+            failed = error_msg is not None
+            result: Dict[str, Any] = {"success": not failed, "mode": mode}
+            clip_into(result, "stdout", captured_out.getvalue(), 8000, failed=failed)
+            clip_into(result, "stderr", captured_err.getvalue(), 4000, failed=failed)
             if mode == "eval" and value_repr is not None:
-                clip_into(result, "value", value_repr, 4000)
+                clip_into(result, "value", value_repr, 4000, failed=failed)
             if error_msg:
                 result["error"] = error_msg
                 # Keep the TAIL: the exception itself is the last line, and a deep
                 # traceback cut from the front used to lose exactly that line.
-                clip_into(result, "traceback", tb_text, 4000, keep="tail")
+                clip_into(result, "traceback", tb_text, 4000, keep="tail", failed=True)
             # A failure here is the CALLER's code, returned in the reply — not a
             # fault in Claude Bridge — so it logs at DEBUG. At WARNING/ERROR it
             # filled the event log (and Log_Error_Watch) with red lines.

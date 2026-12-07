@@ -68,6 +68,10 @@ class IndiDbStructureStore:
         self._failed_key: Optional[tuple] = None
         self._failed_count = 0
         self._failed_retry_at = 0.0
+        # True while the file cannot be found or stat'd at all (its path is
+        # unknown, it has gone, or stat fails), so whatever get_structure
+        # returns is from an earlier read.
+        self._file_missing = False
 
     # ── Public accessors — degrade to None/empty rather than raising ────────
 
@@ -81,10 +85,11 @@ class IndiDbStructureStore:
 
     def current_file_failing(self) -> bool:
         """True while the newest database file seen has failed to parse, so
-        what get_structure returns is from an older file. The confirm step
-        holds an automation then rather than judge it on old steps."""
+        what get_structure returns is from an older file, and while the file
+        cannot be found at all. The confirm step holds an automation then
+        rather than judge it on old steps."""
         with self._lock:
-            return self._failed_key is not None
+            return self._failed_key is not None or self._file_missing
 
     def get_all_structures(self, kind: str) -> Dict[int, dict]:
         snapshot = self._refresh_if_stale()
@@ -150,8 +155,10 @@ class IndiDbStructureStore:
                 path = self._db_path_supplier()
             except Exception as exc:
                 self.logger.debug(f"[indidb] db path lookup failed: {exc}")
+                self._file_missing = True
                 return self._snapshot
             if not path or not os.path.isfile(path):
+                self._file_missing = True
                 return self._snapshot
 
             self._last_stat_time = now
@@ -159,7 +166,9 @@ class IndiDbStructureStore:
                 stat = os.stat(path)
             except OSError as exc:
                 self.logger.debug(f"[indidb] stat failed: {exc}")
+                self._file_missing = True
                 return self._snapshot
+            self._file_missing = False
 
             # Path is part of the key: a server database SWITCH (same-ish
             # mtime/size on a different file) must invalidate the snapshot.

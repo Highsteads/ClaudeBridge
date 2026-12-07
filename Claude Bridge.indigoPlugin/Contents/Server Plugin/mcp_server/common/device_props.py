@@ -26,6 +26,7 @@
 #
 # RULE: never read a foreign device's props directly. Call device_props(dev).
 
+import json
 import os
 import plistlib
 import re
@@ -39,7 +40,6 @@ try:
 except ImportError:
     pass
 
-from ..security.secret_redactor import is_credential_name
 
 # Property keys that plugins commonly use to hold a network address. Checked in
 # order, after the native `dev.address` attribute. Many plugins leave the native
@@ -159,9 +159,85 @@ def device_address(dev) -> str:
 
 MASK = "********"
 
-# Names the shared credential test misses. It already catches pin, pass, key,
-# token and secret; these are the usual spellings it does not.
-_EXTRA_CREDENTIAL_NAME = re.compile(r"(pwd|psk|passcode|passphrase)", re.IGNORECASE)
+# Which names mark a value as a credential, for device props, plugin settings
+# and (strong words only) device states. Unmistakable words match anywhere in
+# the name, so "serverpassword" is caught. The short, ambiguous ones must be a
+# word of the name on their own, so "dahuaPass", "apiKey" and "userPin" are
+# hidden but "pingInterval", "compass", "signalThreshold" and "assignedRoom"
+# are not. Two of them need their neighbours: "pin" after a word that names a
+# board connection ("gpioPin", "ledPin") is a pin number, not a PIN; and
+# "auth" counts only as the last word ("basicAuth", not "authMode").
+_STRONG = re.compile(r"password|passwd|passcode|passphrase|passkey|pincode|secret|token"
+                     r"|apikey|credential|bearer|privatekey", re.I)
+_WEAK = frozenset({"pass", "pin", "key", "pwd", "psk", "pw", "logins"})
+_HARDWARE_PIN = frozenset({"gpio", "led", "relay", "io", "input", "output", "data", "clock",
+                           "sda", "scl", "button", "sensor", "trigger", "echo", "reset",
+                           "enable", "power", "pwm", "analog", "digital", "tx", "rx", "pir",
+                           "dht", "motor", "servo", "buzzer", "interrupt", "irq"})
+_WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def is_secret_name(name: Any) -> bool:
+    """Whether a setting's or prop's name marks its value as a credential."""
+    text = str(name or "")
+    if _STRONG.search(text):
+        return True
+    words = [w.lower() for w in _WORDS.findall(text)]
+    for i, word in enumerate(words):
+        if word == "pin" and i > 0 and words[i - 1] in _HARDWARE_PIN:
+            continue
+        if word in _WEAK:
+            return True
+    return bool(words) and words[-1] == "auth"
+
+
+def is_secret_state_name(name: Any) -> bool:
+    """A device state is hidden only for an unmistakable name ("pincode",
+    "passkey", "token"...): states are what every reader comes for, and the
+    short words would hide too many of them."""
+    return bool(_STRONG.search(str(name or "")))
+
+
+def _worth_masking(value: Any) -> bool:
+    """Anything but an empty value or a plain on/off flag."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (str, list, tuple, dict)):
+        return len(value) > 0
+    return True
+
+
+def mask_tree(value: Any, secure: FrozenSet[str] = frozenset(), path: str = "",
+              hidden: Optional[list] = None) -> Any:
+    """A copy of a settings value with every credential replaced by MASK,
+    through dicts, lists, dicts inside lists and strings holding JSON. A
+    value is hidden, whatever its type, when its own name is a credential
+    name or a field the plugin marks secure. `hidden` collects the dotted
+    names hidden (list items as name[0])."""
+    hidden = [] if hidden is None else hidden
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            name = f"{path}{key}"
+            if (is_secret_name(key) or str(key) in secure) and _worth_masking(item):
+                out[key] = MASK
+                hidden.append(name)
+            else:
+                out[key] = mask_tree(item, secure, name + ".", hidden)
+        return out
+    if isinstance(value, (list, tuple)):
+        base = path[:-1] if path.endswith(".") else path
+        return [mask_tree(item, secure, f"{base}[{i}].", hidden)
+                for i, item in enumerate(value)]
+    if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        before = len(hidden)
+        masked = mask_tree(parsed, secure, path, hidden)
+        return json.dumps(masked) if len(hidden) > before else value
+    return value
 
 # The dict(dev) keys that carry props: the owner's view, the repaired read,
 # the shared set, and globalProps, which holds EVERY plugin's props by id.
@@ -180,11 +256,6 @@ _PLUGIN_RESCAN_SECONDS = 300.0
 
 # Test hook: a folder of .indigoPlugin bundles to use instead of Indigo's own.
 PLUGINS_DIR_OVERRIDE: Optional[str] = None
-
-
-def _is_credential_key(name: Any) -> bool:
-    text = str(name or "")
-    return is_credential_name(text) or bool(_EXTRA_CREDENTIAL_NAME.search(text))
 
 
 def _plugins_dir() -> Optional[str]:
@@ -253,30 +324,43 @@ def _secure_fields(plugin_id: str, xml_name: str = "Devices.xml") -> FrozenSet[s
         return frozenset()
 
 
-def _masked(value: Any) -> bool:
-    """Worth masking: a non-empty string or a number (a PIN can be an int)."""
-    if isinstance(value, bool) or value is None:
-        return False
-    if isinstance(value, str):
-        return value != ""
-    return isinstance(value, (int, float))
-
-
 def redact_props(props: Any, plugin_id: str = "", xml_name: str = "Devices.xml") -> Any:
     """A copy of one plugin's props with credential values replaced by MASK.
 
-    A value is masked when its key reads as a credential name, or when the
-    owning plugin's Devices.xml (PluginConfig.xml for plugin settings)
-    declares that field secure."""
+    A value is masked, whatever its type, when its key reads as a credential
+    name, or when the owning plugin's Devices.xml (PluginConfig.xml for plugin
+    settings) declares that field secure; dicts, lists and JSON text inside
+    the props are searched the same way (see mask_tree)."""
     if not isinstance(props, dict):
         return props
-    secure = _secure_fields(plugin_id, xml_name)
-    return {k: (MASK if _masked(v) and (_is_credential_key(k) or str(k) in secure) else v)
-            for k, v in props.items()}
+    return mask_tree(props, _secure_fields(plugin_id, xml_name))
+
+
+def redact_states(states: Any) -> Any:
+    """A copy of a device's states with credential-named ones masked (a
+    HomeKit bridge's setup code, a weather station's pass key)."""
+    if states is None:
+        return states
+    try:
+        plain = dict(states)
+    except Exception:
+        return states
+    return {k: (MASK if is_secret_state_name(k) and _worth_masking(v) else v)
+            for k, v in plain.items()}
+
+
+def redact_entity_data(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Mask credentials in the props blocks of a serialised variable or
+    action group (dict(var) carries globalProps, pluginProps and sharedProps
+    as a device does), in place."""
+    if isinstance(data, dict):
+        redact_device_data(data, "")
+    return data
 
 
 def redact_device_data(data: Dict[str, Any], plugin_id: str = "") -> Dict[str, Any]:
-    """Mask credentials in every props block of a serialised device, in place."""
+    """Mask credentials in every props block of a serialised device, and in
+    its states, in place."""
     for block in _PROP_BLOCKS:
         if isinstance(data.get(block), dict):
             data[block] = redact_props(data[block], plugin_id)
@@ -288,6 +372,8 @@ def redact_device_data(data: Dict[str, Any], plugin_id: str = "") -> Dict[str, A
                                    for pid, scoped in plain.items()}
         except Exception:
             data["globalProps"] = {}
+    if "states" in data:
+        data["states"] = redact_states(data["states"])
     return data
 
 

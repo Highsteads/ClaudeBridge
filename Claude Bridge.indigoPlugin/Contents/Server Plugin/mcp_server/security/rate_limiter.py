@@ -6,7 +6,8 @@ Two limits, both sliding-window (more accurate than fixed buckets):
   - Per-day     (default 5000)
 
 The limits count calls per ACCESS KEY (the bearer token), not per session: a
-client that opens a new session keeps its key's count. A key with the 'admin'
+client that opens a new session keeps its key's count, and every caller
+with no key shares one count. A key with the 'admin'
 scope gets 10x the configured figures — and with no scopes.json every key is
 admin, so on a stock install the limits actually applied are 1,200 a minute
 and 50,000 a day. /health reports the limits in force for each key.
@@ -42,8 +43,9 @@ class RateLimiter:
     """
     Sliding-window limiter keyed by caller: the dispatcher passes the bearer
     token when there is one (so a client that rotates sessions still shares
-    one bucket per credential), else the Mcp-Session-Id only if this server
-    issued it, else "anonymous" (a made-up session id never gets a bucket).
+    one bucket per credential), else one shared "anonymous" bucket for every
+    caller with no key (never a session id: a new session costs nothing, so
+    it must not bring a fresh count).
     tools/call, resources/read and prompts/get are counted.
 
     Args:

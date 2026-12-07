@@ -177,6 +177,16 @@ class ScopeDenied(Exception):
 
 # ─── Manager ─────────────────────────────────────────────────────────────────
 
+
+def _shown(scopes) -> List[str]:
+    """Scope names fit to log or show: the ones this server knows, then one
+    "N unknown" marker for the rest. An unknown name is never shown, because a
+    mis-nested scopes.json can put an access key where a scope name goes."""
+    from .. import registry
+    known = [s for s in scopes if s in registry.SCOPES]
+    unknown = len(set(scopes) - set(registry.SCOPES))
+    return known + ([f"{unknown} unknown"] if unknown else [])
+
 class ScopeManager:
     """
     Loads and queries the scopes.json file. Reload-friendly — call ``reload()``
@@ -232,9 +242,14 @@ class ScopeManager:
         anything else is rejected loudly rather than silently mangled.
         """
         if isinstance(raw, str):
+            # The text is named only when it is a scope this server knows: a
+            # mis-nested file can put an access key here, and the event log
+            # is readable by a read key.
+            from .. import registry
+            shown = f'"{raw}"' if raw in registry.SCOPES else "one name"
             self.logger.warning(
-                f"\tscopes.json: {where} is the string {raw!r}; reading it as "
-                f'["{raw}"]. Use a JSON list to silence this.'
+                f"\tscopes.json: {where} is a string, not a list; reading it as "
+                f"the single scope {shown}. Use a JSON list to silence this."
             )
             return self._warn_unknown([raw], where)
         if isinstance(raw, (list, tuple, set)):
@@ -247,11 +262,16 @@ class ScopeManager:
         nothing either way, but "Admin" or "wirte" looks right in the file
         while the token silently lacks the scope the owner meant to give."""
         from .. import registry
-        unknown = sorted({s for s in scopes if s not in registry.SCOPES})
+        unknown = {s for s in scopes if s not in registry.SCOPES}
         if unknown:
+            # A count, never the text: a key pasted into a scopes list would
+            # otherwise be written whole to the event log.
+            count = len(unknown)
             self.logger.warning(
-                f"\tscopes.json: {where} names unknown scope(s) {unknown}; they grant "
-                f"nothing. The scopes are {list(registry.SCOPES)} (lower case)."
+                f"\tscopes.json: {where} names {count} scope{'s' if count != 1 else ''} "
+                f"this server does not know, which {'grant' if count != 1 else 'grants'} "
+                f"nothing. The scopes are "
+                f"{list(registry.SCOPES)} (lower case)."
             )
         return scopes
 
@@ -335,7 +355,7 @@ class ScopeManager:
             return False
         self._state = new_state
         self._ever_loaded_ok = True
-        default_text = (new_state.default if new_state.default_explicit
+        default_text = (_shown(new_state.default) if new_state.default_explicit
                         else "(deny unknown tokens)")
         self._set_status("loaded", f"scopes.json loaded: {len(new_state.tokens)} key(s), "
                                    f"default {default_text}.")
@@ -376,11 +396,15 @@ class ScopeManager:
                     f'{{"name": "...", "scopes": ["read"]}}, so that key gets no scopes.')
                 new_tokens[token] = {"name": "", "scopes": []}
                 continue
-            stray = sorted(str(k) for k in info if k not in TOKEN_ENTRY_FIELDS)
+            stray = sum(1 for k in info if k not in TOKEN_ENTRY_FIELDS)
             if stray:
+                # A count, never the field names: a closing brace moved by one
+                # line makes the next access key a field of this entry.
                 self.logger.warning(
-                    f"\tscopes.json: {label} has field(s) {stray} that mean nothing here; "
-                    f"an entry takes only {list(TOKEN_ENTRY_FIELDS)}.")
+                    f"\tscopes.json: {label} has {stray} field{'s' if stray != 1 else ''} "
+                    f"that {'mean' if stray != 1 else 'means'} nothing here (a misplaced "
+                    f"brace can cause this); an "
+                    f"entry takes only {list(TOKEN_ENTRY_FIELDS)}.")
             raw_scopes = info.get("scopes")
             if raw_scopes is None:
                 # No scopes given is NOT "inherit the default": with no
@@ -505,10 +529,10 @@ class ScopeManager:
         return {
             "configured":        state.configured,
             "tokens_configured": len(state.tokens),
-            "default_scopes":    (list(state.default)
+            "default_scopes":    (_shown(state.default)
                                   if (state.default_explicit or not state.configured) else []),
             "names": [
-                {"name": info["name"] or "unnamed", "scopes": info["scopes"]}
+                {"name": info["name"] or "unnamed", "scopes": _shown(info["scopes"])}
                 for info in state.tokens.values()
             ],
             "last_reload":       dict(self.last_reload),

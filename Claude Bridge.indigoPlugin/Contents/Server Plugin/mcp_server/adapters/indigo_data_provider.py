@@ -11,7 +11,7 @@ import logging
 import time
 from typing import Dict, List, Any, Optional
 
-from ..common.device_props import device_dict
+from ..common.device_props import device_dict, redact_entity_data
 from ..common.json_encoder import filter_json, KEYS_TO_KEEP_MINIMAL_DEVICES
 
 
@@ -148,7 +148,7 @@ class IndigoDataProvider:
         try:
             if variable_id in indigo.variables:
                 var = indigo.variables[variable_id]
-                return dict(var)
+                return redact_entity_data(dict(var))
         except Exception as e:
             self.logger.error(f"Error getting variable {variable_id}: {e}")
 
@@ -165,7 +165,7 @@ class IndigoDataProvider:
         try:
             for var_id in indigo.variables:
                 var = indigo.variables[var_id]
-                variables.append(dict(var))
+                variables.append(redact_entity_data(dict(var)))
         except Exception as e:
             self.logger.error(f"Error getting all variables (unfiltered): {e}")
 
@@ -182,7 +182,7 @@ class IndigoDataProvider:
         try:
             for action_id in indigo.actionGroups:
                 action = indigo.actionGroups[action_id]
-                actions.append(dict(action))
+                actions.append(redact_entity_data(dict(action)))
         except Exception as e:
             self.logger.error(f"Error getting all actions: {e}")
             
@@ -201,7 +201,7 @@ class IndigoDataProvider:
         try:
             if action_id in indigo.actionGroups:
                 action = indigo.actionGroups[action_id]
-                return dict(action)
+                return redact_entity_data(dict(action))
         except Exception as e:
             self.logger.error(f"Error getting action {action_id}: {e}")
             
@@ -1054,6 +1054,25 @@ class IndigoDataProvider:
             self.logger.error(f"Error finding device by name '{name}': {e}")
             return None
 
+    # The priorities send_notification offers. Pushover's 2 (emergency) repeats
+    # every 10 minutes for up to a day, and nothing outside this list may reach
+    # it, whatever the caller sends (finding 86).
+    NOTIFICATION_PRIORITIES = ("-2", "-1", "0", "1")
+    PUSHOVER_PLUGIN_ID = "io.thechad.indigoplugin.pushover"
+    EMAIL_PLUGIN_ID = "com.indigodomo.email"
+
+    @staticmethod
+    def _plugin_not_ready(plugin_id: str, label: str) -> Optional[str]:
+        """Why the plugin that does the sending cannot take a message now, or
+        None. A plugin that is enabled but not running takes nothing either."""
+        plugin = indigo.server.getPlugin(plugin_id)
+        if not plugin or not plugin.isEnabled():
+            return f"the {label} plugin is not installed or not enabled"
+        is_running = getattr(plugin, "isRunning", None)
+        if callable(is_running) and not is_running():
+            return f"the {label} plugin is enabled but not running"
+        return None
+
     def send_notification(
         self,
         title: str,
@@ -1061,21 +1080,32 @@ class IndigoDataProvider:
         priority: str = "0",
         sound: str = "vibrate",
     ) -> Dict[str, Any]:
-        """Send a Pushover push notification via the Pushover plugin."""
+        """Hand a push notification to the Pushover plugin to send. Pushover's
+        plugin gives no delivery result, so the reply says it was handed over,
+        not that it arrived (finding 85)."""
+        wanted = "0" if priority is None else str(priority).strip()
+        if isinstance(priority, bool) or wanted not in self.NOTIFICATION_PRIORITIES:
+            return {"success": False,
+                    "error": (f"priority must be one of {', '.join(self.NOTIFICATION_PRIORITIES)}, "
+                              f"got {priority!r}. Nothing was sent.")}
         try:
-            pushover = indigo.server.getPlugin("io.thechad.indigoplugin.pushover")
-            if not pushover or not pushover.isEnabled():
-                return {"error": "Pushover plugin not found or not enabled", "success": False}
+            why = self._plugin_not_ready(self.PUSHOVER_PLUGIN_ID, "Pushover")
+            if why:
+                return {"success": False, "error": f"Not sent: {why}."}
+            pushover = indigo.server.getPlugin(self.PUSHOVER_PLUGIN_ID)
             pushover.executeAction("send", props={
                 "msgTitle":    title,
                 "msgBody":     message,
-                "msgPriority": str(priority),
+                "msgPriority": wanted,
                 "msgSound":    sound,
             })
-            self.logger.info(f"Pushover sent: '{title}'")
-            return {"success": True, "title": title, "priority": priority, "sound": sound}
+            self.logger.info(f"Pushover handed to the Pushover plugin: '{title}'")
+            return {"success": True, "status": "handed to Pushover", "title": title,
+                    "priority": wanted, "sound": sound,
+                    "message": ("Handed to the Pushover plugin to send. Claude Bridge cannot "
+                                "see whether Pushover delivered it.")}
         except Exception as e:
-            self.logger.error(f"Error sending Pushover notification: {e}")
+            self.logger.error(f"Error handing a notification to Pushover: {e}")
             return {"error": str(e), "success": False}
 
     def send_email(
@@ -1084,11 +1114,18 @@ class IndigoDataProvider:
         subject: str,
         body: str,
     ) -> Dict[str, Any]:
-        """Send an email via Indigo's configured SMTP device."""
+        """Hand an email to Indigo's email plugin (Email+) to send. It is
+        handed over, not known to be delivered (finding 85)."""
         try:
+            why = self._plugin_not_ready(self.EMAIL_PLUGIN_ID, "Email+")
+            if why:
+                return {"success": False, "error": f"Not sent: {why}."}
             indigo.server.sendEmailTo(recipient, subject=subject, body=body)
-            self.logger.info(f"Email sent to {recipient}: '{subject}'")
-            return {"success": True, "recipient": recipient, "subject": subject}
+            self.logger.info(f"Email to {recipient} handed to Email+: '{subject}'")
+            return {"success": True, "status": "handed to Email+", "recipient": recipient,
+                    "subject": subject,
+                    "message": ("Handed to Email+ to send. Claude Bridge cannot see whether the "
+                                "mail server accepted or delivered it.")}
         except Exception as e:
-            self.logger.error(f"Error sending email to {recipient}: {e}")
+            self.logger.error(f"Error handing an email to Email+ for {recipient}: {e}")
             return {"error": str(e), "success": False}

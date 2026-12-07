@@ -271,7 +271,27 @@ def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     # from the first byte (it used to be copied at the bundle's mode and
     # chmodded afterwards).
     write_private(dest_proxy, source)
+    _remove_compiled_proxy(scripts_dir, logger)
     return patched
+
+
+def _remove_compiled_proxy(scripts_dir: Path, logger) -> None:
+    """Delete any compiled copy of the proxy in Scripts/__pycache__. Running
+    the proxy as a script never writes one, but importing it (an audit, a
+    test, an editor) does, and it keeps whatever key the proxy held then,
+    long after that key is rotated (finding 164). Never opened, only removed."""
+    stem = PROXY_NAME[:-3]
+    try:
+        stale = sorted((scripts_dir / "__pycache__").glob(f"{stem}.*.pyc"))
+    except OSError:
+        return
+    for pyc in stale:
+        try:
+            pyc.unlink()
+            logger.debug(f"\tRemoved a compiled copy of the MCP proxy: {pyc.name}")
+        except OSError as exc:
+            logger.warning(f"\tCould not remove {pyc.name} from Scripts/__pycache__ ({exc}); "
+                           f"it may hold an old access key")
 
 
 def normalise_transport(value) -> str:

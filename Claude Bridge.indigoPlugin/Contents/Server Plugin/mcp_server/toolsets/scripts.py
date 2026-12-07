@@ -19,7 +19,10 @@ _JOB_NOTE = (
     "going in the background: the reply is {status: 'running', job_id}, and calling again with "
     "that job_id waits a little longer and returns the finished result. Only one run of this "
     "tool or its sibling can hold the output capture at a time, so another is refused at once, "
-    f"naming the running job. Results are kept {exec_lock.RESULT_TTL_SECONDS // 60} minutes.")
+    "naming the running job, and only the access key that started a run can collect it. "
+    f"Results are kept {exec_lock.RESULT_TTL_SECONDS // 60} minutes. Only what the run's own "
+    "code prints is captured: output from a thread that code starts goes to the plugin host's "
+    "own output, not the reply.")
 
 
 # Neither script reader is cached. Scripts are edited outside Claude Bridge
@@ -66,7 +69,9 @@ def write_script(ctx, name, content, create=False):
 
 @tool("delete_script", scope="admin", invalidates={"script"},
       description=("Safely archive a Python script (moves to _backups/_archived/). Does not "
-                   "permanently delete — can be recovered manually."),
+                   "permanently delete — can be recovered manually. Because nothing is lost, "
+                   "it is not held by the 'Allow deletions' setting. Claude Bridge's own MCP "
+                   "proxy script is refused."),
       properties={"name": string("Script filename to archive")},
       required=["name"])
 def delete_script(ctx, name):
@@ -76,7 +81,13 @@ def delete_script(ctx, name):
 @tool("run_script", scope="admin", invalidates={"*"}, sensitive=True, redact=True,
       description=("Execute a Python script from the Python Scripts folder in the Indigo Python "
                    "context, with full access to the indigo module. Use for triggering "
-                   "automation logic, one-off tasks, or testing scripts. Returns stdout/stderr."
+                   "automation logic, one-off tasks, or testing scripts. Returns stdout/stderr. "
+                   "The script runs inside Claude Bridge's own plugin host, not in a process of "
+                   "its own as Indigo runs a script file. So a module it imports stays loaded "
+                   "for later runs (an edited helper module may not be read again until Claude "
+                   "Bridge restarts), and anything kept at module level in those modules lasts "
+                   "too. sys.path, the working folder and the default socket timeout are put "
+                   "back after each run."
                    + _JOB_NOTE),
       properties={"name": string("Script filename (with or without .py extension)"),
                   "wait_seconds": _WAIT, "job_id": _JOB_ID})
@@ -103,7 +114,8 @@ def execute_indigo_python(ctx, code=None, mode="exec", wait_seconds=None, job_id
         code, mode, wait_seconds=wait_seconds, job_id=job_id)
 
 
-@tool("execute_plugin_menu_item", scope="admin",
+# A menu item can change anything, so every cached read is dropped after one.
+@tool("execute_plugin_menu_item", scope="admin", invalidates={"*"},
       description=("Click a plugin's menu item under the Indigo client's Plugins menu (e.g. "
                    "plugin_name='Zigbee2MQTT Bridge', menu_item_name='Refresh Device "
                    "Capabilities'). Uses AppleScript GUI scripting — requires the Indigo GUI "
@@ -119,7 +131,7 @@ def execute_plugin_menu_item(ctx, plugin_name, menu_item_name, timeout=15):
         plugin_name, menu_item_name, timeout)
 
 
-@tool("execute_client_menu_item", scope="admin",
+@tool("execute_client_menu_item", scope="admin", invalidates={"*"},
       description=(
           "Click any item in the Indigo client's own menu bar, given the full path (e.g. "
           "path=['Interfaces','Z-Wave','Disable']). Use this for the client commands that have "

@@ -17,7 +17,11 @@ from ._schema import enum, string
 @tool("send_notification", scope="write", sensitive=True,
       description=("Send a Pushover push notification to the user's own devices (the Pushover "
                    "account set up in Indigo, and the caller cannot choose another recipient). Use "
-                   "for important alerts, confirmations, or proactive updates."),
+                   "for important alerts, confirmations, or proactive updates. The message is "
+                   "handed to the Pushover plugin, which reports no delivery, so a success means "
+                   "handed over, not received. Refused if the Pushover plugin is not running. "
+                   "Only the four priorities listed are accepted (Pushover's emergency priority "
+                   "is not)."),
       properties={
           "title": string("Notification title"),
           "message": string("Notification body text"),
@@ -33,7 +37,9 @@ def send_notification(ctx, title, message, priority="0", sound="vibrate"):
 @tool("send_email", scope="admin", sensitive=True,
       description=("Send an email via Indigo's configured SMTP device to any address. Use for "
                    "detailed reports, logs, or non-urgent notifications. ADMIN scope: it sends "
-                   "data out of the house to a recipient the caller chooses."),
+                   "data out of the house to a recipient the caller chooses. The mail is handed "
+                   "to Indigo's Email+ plugin, so a success means handed over, not delivered. "
+                   "Refused if Email+ is not running."),
       properties={
           "recipient": string("Recipient email address"),
           "subject": string("Email subject line"),
@@ -50,7 +56,8 @@ def send_email(ctx, recipient, subject, body):
                    "that the user can see in the Indigo UI."),
       properties={
           "message": string("Message text to log"),
-          "level": enum(["INFO", "WARNING", "ERROR", "DEBUG"], "Log level (default INFO)"),
+          "level": enum(["INFO", "WARNING", "ERROR", "DEBUG"],
+                        "Log level (default INFO). Any other level is refused."),
       },
       required=["message"])
 def log_message(ctx, message, level="INFO"):

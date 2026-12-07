@@ -345,3 +345,20 @@ def test_a_late_ping_refusal_is_logged_in_plain_words(zw, caplog):
             time.sleep(0.01)
     assert "Z-Wave is turned off" in caplog.text and not _errors(caplog)
     assert "Nothing was sent" not in caplog.text
+
+
+# ── start_optimize: false or 0.0 is not "the whole network" (finding 91) ────
+
+@pytest.mark.parametrize("device_id", [False, True, 0.0, 9.0])
+def test_start_optimize_refuses_a_boolean_or_float_id(zw, device_id):
+    ext, z = zw(reply=None)
+    out = ext.zwave_start_network_optimize(device_id)
+    assert out["success"] is False and "device_id" in out["error"]
+    assert z.calls == []
+
+
+@pytest.mark.parametrize("device_id", [None, "", "0", 0])
+def test_start_optimize_whole_network_is_still_reached_on_purpose(zw, device_id):
+    ext, z = zw(reply=None)
+    ext.zwave_start_network_optimize(device_id)
+    assert z.calls and z.calls[0][0] == "startNetworkOptimize" and z.calls[0][1:] == ((), {})

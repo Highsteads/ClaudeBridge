@@ -157,7 +157,11 @@ def test_no_mutator_is_left_stale_after_its_own_change():
 
 def test_the_redacted_tools_are_exactly_the_code_runners():
     assert registry.redact_names() == {"execute_indigo_python", "run_script"}
-    assert registry.clear_all_names() == {"execute_indigo_python", "run_script"}
+    # A menu item can change anything too (finding 71), so it drops every
+    # cached read, but its reply is not code output and is not redacted.
+    assert registry.clear_all_names() == {"execute_indigo_python", "run_script",
+                                          "execute_plugin_menu_item",
+                                          "execute_client_menu_item"}
 
 
 def test_a_provider_tool_cannot_take_a_built_in_name(tmp_path):

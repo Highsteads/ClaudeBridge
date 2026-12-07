@@ -93,3 +93,43 @@ def test_an_mcp_endpoint_fault_shows_no_exception_text(tmp_path):
     assert reply["status"] == 500 and body["id"] == 4
     assert "/private/path" not in body["error"]["message"]
     assert "reference" in body["error"]["message"]
+
+
+# B1: a browser never sends a Bearer header on a page load; IWS admitted it by
+# user and password or the local secret. Such a request keeps the pre-3.12.3
+# behaviour; only a Bearer that scopes.json gives no scopes is refused.
+OWNER_SHAPE = {"default_scopes": [],
+               "tokens": {"desk-admin-key-4821": {"name": "desk", "scopes": ["read", "write", "admin"]},
+                          "quarantined-key-7730": {"name": "q", "scopes": []},
+                          "reader-key-5512": {"name": "r", "scopes": ["read"]}}}
+
+
+@pytest.mark.parametrize("auth", [None, "Basic dXNlcjpwYXNz", 'Digest username="u", nonce="n"'])
+def test_the_explorer_serves_a_browser_with_no_bearer(tmp_path, auth):
+    plugin = _plugin(tmp_path, scopes=OWNER_SHAPE)
+    headers = {"Authorization": auth} if auth else {}
+    reply = plugin.handle_explorer_endpoint(SimpleNamespace(props={"headers": headers}))
+    assert reply["status"] == 200 and "list_devices" in reply["content"]
+
+
+def test_the_explorer_still_refuses_a_bearer_with_no_scopes_under_an_empty_default(tmp_path):
+    plugin = _plugin(tmp_path, scopes=OWNER_SHAPE)
+    reply = plugin.handle_explorer_endpoint(_action(key="quarantined-key-7730"))
+    assert reply["status"] == 403 and "list_devices" not in reply["content"]
+
+
+def test_the_explorer_serves_a_bearer_with_read(tmp_path):
+    plugin = _plugin(tmp_path, scopes=OWNER_SHAPE)
+    assert plugin.handle_explorer_endpoint(_action(key="reader-key-5512"))["status"] == 200
+
+
+def test_a_health_fault_shows_no_exception_text(tmp_path):
+    plugin = _plugin(tmp_path)
+
+    def boom(*a, **k):
+        raise RuntimeError("/private/path/secret.py line 9")
+    plugin.mcp_handler.health_for_caller = boom
+    reply = plugin.handle_health_endpoint(_action())
+    assert reply["status"] == 500
+    assert "/private/path" not in reply["content"] and "reference" in reply["content"]
+    assert "/private/path" in plugin.errors[0]

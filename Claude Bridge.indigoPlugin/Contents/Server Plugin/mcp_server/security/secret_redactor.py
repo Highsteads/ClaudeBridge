@@ -71,14 +71,58 @@ def _leaf_strings(value: Any) -> Iterable[str]:
             yield from _leaf_strings(v)
 
 
+def _credential_leaves(value: Any, secret: bool, label: str) -> Iterable[Tuple[str, str]]:
+    """(text, label) for every leaf that is a credential: all of them under a
+    credential name, and otherwise those whose own key, or a parent key, is
+    one (CAMERA_LOGINS = {"<ip>": {"user": ..., "password": ...}}). The label
+    is the setting's own name, so a marker never repeats a key inside it."""
+    if secret:
+        for text in _leaf_strings(value):
+            yield text, label
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            name = str(key)
+            yield from _credential_leaves(item, is_credential_name(name), label)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _credential_leaves(item, False, label)
+
+
+def _statements(body: list) -> Iterable[ast.stmt]:
+    """Top-level statements, and those inside if, try and with blocks, which
+    run when the file is loaded. Function and class bodies do not."""
+    for node in body:
+        yield node
+        if isinstance(node, (ast.If, ast.Try, ast.With)) or (
+                hasattr(ast, "TryStar") and isinstance(node, getattr(ast, "TryStar"))):
+            for attr in ("body", "orelse", "finalbody"):
+                yield from _statements(getattr(node, attr, None) or [])
+            for handler in getattr(node, "handlers", None) or []:
+                yield from _statements(handler.body)
+
+
+def _pairs(target: ast.AST, value: Any) -> Iterable[Tuple[str, Any]]:
+    """(name, value) for a plain name, or for each name of a tuple target
+    unpacked from a literal of the same length."""
+    if isinstance(target, ast.Name):
+        yield target.id, value
+    elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (tuple, list)) \
+            and len(target.elts) == len(value):
+        for elt, item in zip(target.elts, value):
+            yield from _pairs(elt, item)
+
+
 def credential_values_from_source(source: str) -> Dict[str, str]:
     """Map secret value -> setting name for the credential settings in a
-    Python source file. Literal assignments only; a name assigned from an
-    earlier name (``UNIFI_PASSWORD = SMLIGHT_PASSWORD``) is followed."""
+    Python source file. Literal assignments only, at the top level or inside
+    if, try and with blocks, tuple unpacking included; a name assigned from an
+    earlier name (``UNIFI_PASSWORD = SMLIGHT_PASSWORD``) is followed. A value
+    nested under a credential key counts even when the setting's own name
+    does not (CAMERA_LOGINS)."""
     tree = ast.parse(source)
     literals: Dict[str, Any] = {}
     found: Dict[str, str] = {}
-    for node in tree.body:
+    for node in _statements(tree.body):
         if isinstance(node, ast.Assign):
             targets, value_node = node.targets, node.value
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -93,14 +137,11 @@ def credential_values_from_source(source: str) -> Dict[str, str]:
             except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
                 continue
         for target in targets:
-            if not isinstance(target, ast.Name):
-                continue
-            literals[target.id] = value
-            if not is_credential_name(target.id):
-                continue
-            for text in _leaf_strings(value):
-                if len(text) >= MIN_SECRET_LENGTH:
-                    found[text] = target.id
+            for name, item in _pairs(target, value):
+                literals[name] = item
+                for text, label in _credential_leaves(item, is_credential_name(name), name):
+                    if len(text) >= MIN_SECRET_LENGTH:
+                        found[text] = label
     return found
 
 

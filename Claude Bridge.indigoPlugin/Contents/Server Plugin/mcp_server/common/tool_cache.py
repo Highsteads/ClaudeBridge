@@ -78,6 +78,10 @@ class ToolCache:
 
     DEFAULT_TTL = 60   # seconds
     MAX_TTL     = 300  # cap to keep "stale" honest
+    # Most entries kept at once. Each distinct argument set is an entry, so a
+    # client looping over arguments could otherwise hold thousands of replies
+    # in the plugin host until their TTL ran out. Past it the oldest goes.
+    MAX_ENTRIES = 500
 
     def __init__(
         self,
@@ -220,6 +224,9 @@ class ToolCache:
             if store_it:
                 # Stamp expiry from AFTER compute() so a slow compute does not
                 # shorten the effective TTL.
+                self._store.pop(key, None)          # re-insert as the newest
+                while len(self._store) >= self.MAX_ENTRIES:
+                    self._store.pop(next(iter(self._store)))
                 self._store[key] = (time.monotonic() + self.default_ttl,
                                     result, stamp_now)
             self.misses += 1

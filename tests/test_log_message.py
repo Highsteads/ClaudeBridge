@@ -12,6 +12,8 @@
 
 import logging
 
+import pytest
+
 
 # ── log_message level → real logging int (a string is silently ignored) ──────
 #
@@ -78,6 +80,9 @@ def test_log_message_error_sets_iserror(monkeypatch):
     assert result["level"] == "ERROR"
 
 
-def test_log_message_unknown_level_falls_back_to_info(monkeypatch):
-    _result, (_msg, kwargs) = _live_log_message(monkeypatch, "SHOUTY")
-    assert kwargs["level"] == logging.INFO
+def test_log_message_unknown_level_is_refused_not_logged_at_info(monkeypatch):
+    # Until 07-12-2026 an unknown level was logged at Info and echoed back as
+    # if honoured (finding 87). It is refused now and nothing is logged; the
+    # full cases are in test_script_tools_and_notices.py.
+    with pytest.raises(AssertionError, match="never called"):
+        _live_log_message(monkeypatch, "SHOUTY")

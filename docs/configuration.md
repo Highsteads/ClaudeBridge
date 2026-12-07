@@ -15,9 +15,9 @@ Open **Plugins → Claude Bridge → Configure**. Every setting takes effect whe
 
 | Setting | What it does |
 |---|---|
-| **Rate limit (per minute)** | How many requests each access key may make in a minute. Tool calls, resource reads and prompt fetches count, listing them does not. The default is 120, and it can be anything from 1 to 100,000. |
+| **Rate limit (per minute)** | How many requests each access key may make in a minute. Tool calls, resource reads and prompt fetches count, listing them does not. Every caller without a key shares one count, whatever session it opens. The default is 120, and it can be anything from 1 to 100,000. |
 | **Rate limit (per day)** | How many requests each access key may make in a day. The default is 5,000, and it can be anything from 1 to 10,000,000. |
-| **Read-cache TTL (seconds)** | How long the plugin keeps the answer to a question that only reads, so the same question asked again comes back at once. The default is 60 seconds, 0 turns it off, and the most is 300. Anything that changes — through Claude or in Indigo — clears the answers it affects straight away. |
+| **Read-cache TTL (seconds)** | How long the plugin keeps the answer to a question that only reads, so the same question asked again comes back at once. The default is 60 seconds, 0 turns it off, and the most is 300. It keeps at most 500 answers, dropping the oldest first. Anything that changes — through Claude or in Indigo — clears the answers it affects straight away. |
 
 Both limits count each access key separately, not each conversation. A key with the **admin** permission gets ten times both figures, and until you create a `scopes.json` (below) every key has admin, so on a new install the limits in force are 1,200 a minute and 50,000 a day. **Plugins → Claude Bridge → Print Plugin Health** shows the limits each key is held to.
 

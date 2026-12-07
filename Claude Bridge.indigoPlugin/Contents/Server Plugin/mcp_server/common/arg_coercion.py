@@ -5,7 +5,8 @@
 #              for — and leave them alone where the schema asks for a string.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        23-09-2026
-# Version:     1.0
+# Version:     1.1 (07-12-2026: booleans, non-finite numbers and fractions for
+#              integers are refused by name instead of passed on)
 
 """
 Schema-aware argument coercion, done on the server.
@@ -28,7 +29,20 @@ float needs a "." or an exponent (so an IP address is never numeric).
 """
 
 import json
+import math
 from typing import Any, Dict, Set
+
+# The one rule for a boolean given as a word, the same as toolsets/_schema.
+# coerce_bool: any other word for a boolean-only property is refused, where it
+# used to reach the handler as a non-empty, so truthy, string
+# (plugin_refresh_deps(restart="no") restarted the plugin).
+TRUE_WORDS = ("true", "1", "yes", "on")
+FALSE_WORDS = ("false", "0", "no", "off")
+
+
+class ArgumentRefused(ValueError):
+    """An argument the schema's type cannot hold; the dispatcher refuses the
+    call with -32602 and this text, which names the argument."""
 
 
 def allowed_types(prop_schema: Any) -> Set[str]:
@@ -64,12 +78,58 @@ def _as_int(text: str):
 
 def _as_float(text: str):
     # float() also reads non-ASCII digits, so the same ASCII-only rule applies.
-    if text.isascii() and any(c in text for c in (".", "e", "E")):
+    # It also reads "1_000.5" (digit grouping) and "1e999" (infinity); neither
+    # is a number anyone means here.
+    if text.isascii() and "_" not in text and any(c in text for c in (".", "e", "E")):
         try:
-            return float(text)
+            value = float(text)
         except ValueError:
             return None
+        return value if math.isfinite(value) else None
     return None
+
+
+def _numeric_only(types: Set[str]) -> bool:
+    return bool(types) and types <= {"integer", "number"}
+
+
+def _check(value: Any, types: Set[str]) -> Any:
+    """Refuse what the schema's type cannot hold; return the value to use."""
+    if types == {"boolean"}:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            word = value.strip().lower()
+            if word in TRUE_WORDS:
+                return True
+            if word in FALSE_WORDS:
+                return False
+        raise ArgumentRefused(
+            f"must be true or false (or one of {', '.join(TRUE_WORDS + FALSE_WORDS)}), "
+            f"got {value!r}")
+    if _numeric_only(types) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ArgumentRefused(f"must be a finite number, got {value!r}")
+        if isinstance(value, str):
+            text = value.strip()
+            low = text.lower().lstrip("+-")
+            if "_" in text or low in ("inf", "infinity", "nan"):
+                raise ArgumentRefused(f"must be a plain number, got {value!r}")
+            try:
+                parsed = float(text) if text.isascii() else None
+            except ValueError:
+                parsed = None
+            if parsed is not None and not math.isfinite(parsed):
+                raise ArgumentRefused(f"must be a finite number, got {value!r}")
+            if types == {"integer"} and parsed is not None and parsed != int(parsed):
+                raise ArgumentRefused(f"must be a whole number, got {value!r}")
+        if types == {"integer"} and isinstance(value, float):
+            if value != int(value):
+                raise ArgumentRefused(f"must be a whole number, got {value!r}")
+            return int(value)
+    return value
 
 
 def coerce_value(value: Any, types: Set[str]) -> Any:
@@ -102,12 +162,21 @@ def coerce_value(value: Any, types: Set[str]) -> Any:
         if as_float is not None:
             return as_float
 
-    if "boolean" in types and text.lower() in ("true", "false"):
-        return text.lower() == "true"
+    if "boolean" in types and text.lower() in TRUE_WORDS + FALSE_WORDS:
+        return text.lower() in TRUE_WORDS
     return value
 
 
 def coerce_to_schema(args: Dict[str, Any], properties: Dict[str, Any]) -> Dict[str, Any]:
-    """Coerce every top-level argument against its property schema."""
-    return {k: coerce_value(v, allowed_types((properties or {}).get(k)))
-            for k, v in (args or {}).items()}
+    """Coerce every top-level argument against its property schema. Raises
+    ArgumentRefused, naming the argument, for a value its type cannot hold:
+    an unknown word for a boolean, a number that is not finite or is written
+    with '_', or a fraction for a whole-number argument."""
+    out: Dict[str, Any] = {}
+    for k, v in (args or {}).items():
+        types = allowed_types((properties or {}).get(k))
+        try:
+            out[k] = _check(coerce_value(v, types), types)
+        except ArgumentRefused as why:
+            raise ArgumentRefused(f"'{k}' {why}") from None
+    return out

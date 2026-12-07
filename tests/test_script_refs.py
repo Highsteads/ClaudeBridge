@@ -105,3 +105,16 @@ def test_bulk_scan_still_maps_ids_to_scripts(folders):
     id_map = scan_scripts_for_ids(folders)
     assert "Python Scripts/Kitchen_Lights_Off.py" in id_map[DEV_ID]
     assert 1367205956 in id_map
+
+
+def test_the_deployed_proxy_is_never_read(tmp_path):
+    # Finding 162: the proxy holds a live access key; every script-folder
+    # reader skips it by the script tools' one rule.
+    from mcp_server.client_setup import PROXY_NAME
+    d = tmp_path / "Scripts"
+    d.mkdir()
+    (d / PROXY_NAME).write_text('TOKEN = "made-up-token-6655"\n', encoding="utf-8")
+    (d / "Garden.py").write_text("print('hi')\n", encoding="utf-8")
+    found = dict(iter_script_files([str(d)]))
+    assert list(found) == ["Garden.py"]
+    assert all("made-up-token" not in text for text in found.values())

@@ -66,8 +66,13 @@ def iter_script_files(script_dirs) -> Iterator[Tuple[str, str]]:
     The display name carries the folder prefix when more than one folder is in
     play, so a caller can tell two same-named scripts apart. open() forces
     UTF-8 (Indigo's embedded Python defaults to ASCII) and tolerates the odd
-    bad byte rather than aborting the whole scan on one file.
+    bad byte rather than aborting the whole scan on one file. The deployed
+    MCP proxy is never opened.
     """
+    # The deployed MCP proxy holds a live access key. Every reader of the
+    # script folders skips it by the one rule the script tools use, so no
+    # later caller that shows a line of context can hand the key out (162).
+    from ..tools.script_tools.script_tools_handler import is_protected_script
     if isinstance(script_dirs, str):
         script_dirs = [script_dirs]
     present = [d for d in script_dirs if os.path.isdir(d)]
@@ -76,6 +81,8 @@ def iter_script_files(script_dirs) -> Iterator[Tuple[str, str]]:
         folder = os.path.basename(d)
         for entry in sorted(os.scandir(d), key=lambda e: e.name.lower()):
             if not entry.name.endswith(".py") or not entry.is_file():
+                continue
+            if is_protected_script(entry.path):
                 continue
             name = f"{folder}/{entry.name}" if multi else entry.name
             try:

@@ -17,6 +17,7 @@
 # and log_tool_outcome on success — so logs match the rest of the plugin.
 
 import logging
+import math
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -51,6 +52,25 @@ def _coerce_id(value) -> int:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     raise ValueError(f"Expected numeric ID, got {value!r}")
+
+
+def _whole_number(value, name: str) -> int:
+    """A whole number from an int, a whole float or a numeric string. A
+    fraction, a boolean or anything that is not a finite number raises
+    ValueError naming the argument: int() silently cut 2.7 to 2, and sent the
+    cut value as if it had been asked for (finding 131)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    if isinstance(value, int):
+        return value
+    try:
+        number = float(str(value).strip()) if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+    if not math.isfinite(number) or number != int(number) or (
+            isinstance(value, str) and "_" in value):
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    return int(number)
 
 
 # ── Z-Wave and ping replies ─────────────────────────────────────────────────
@@ -355,9 +375,9 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                amount = int(amount)
-            except (TypeError, ValueError):
-                return {"success": False, "error": "amount must be an integer"}
+                amount = _whole_number(amount, "amount")
+            except ValueError as bad:
+                return {"success": False, "error": str(bad)}
             if amount <= 0:
                 return {"success": False,
                         "error": f"amount must be a positive number of percentage points, "
@@ -382,9 +402,9 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                amount = int(amount)
-            except (TypeError, ValueError):
-                return {"success": False, "error": "amount must be an integer"}
+                amount = _whole_number(amount, "amount")
+            except ValueError as bad:
+                return {"success": False, "error": str(bad)}
             if amount <= 0:
                 return {"success": False,
                         "error": f"amount must be a positive number of percentage points, "
@@ -650,10 +670,11 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                pidx, psize, pval = int(param_index), int(param_size), int(param_value)
-            except (TypeError, ValueError):
-                return {"success": False,
-                        "error": "param_index, param_size and param_value must be integers"}
+                pidx = _whole_number(param_index, "param_index")
+                psize = _whole_number(param_size, "param_size")
+                pval = _whole_number(param_value, "param_value")
+            except ValueError as bad:
+                return {"success": False, "error": str(bad)}
             if psize not in (1, 2, 4):
                 return {"success": False, "error": "param_size must be 1, 2 or 4 (bytes)"}
             if any(isinstance(v, bool) for v in (param_index, param_size, param_value)):
@@ -716,7 +737,14 @@ class ExtendedToolsHandler(BaseToolHandler):
         one device/node; omit device_id to optimise the whole network."""
         self.log_incoming_request("zwave_start_network_optimize", {"device_id": device_id})
         try:
-            if device_id in (None, "", 0, "0"):
+            # A JSON false or 0.0 compared equal to 0 here and started a whole-
+            # mesh heal; only an absent id, "" or a real 0 means the whole network.
+            if isinstance(device_id, bool) or (isinstance(device_id, float)):
+                return {"success": False,
+                        "error": (f"device_id must be a device id, or left out for the whole "
+                                  f"network, got {device_id!r}")}
+            if device_id is None or (isinstance(device_id, str) and device_id.strip() in ("", "0")) \
+                    or (type(device_id) is int and device_id == 0):
                 indigo.zwave.startNetworkOptimize()
                 target = "whole network"
             else:
@@ -905,9 +933,9 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                index = int(index)
-            except (TypeError, ValueError):
-                return {"success": False, "error": "index must be an integer"}
+                index = _whole_number(index, "index")
+            except ValueError as bad:
+                return {"success": False, "error": str(bad)}
             dev = indigo.devices[did]
             if not isinstance(dev, indigo.SpeedControlDevice):
                 return {"success": False,

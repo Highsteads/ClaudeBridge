@@ -92,4 +92,5 @@ def coerce_bool(value: Any, default: bool = False) -> bool:
         return default
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in ("true", "1", "yes", "on")
+    from ..common.arg_coercion import TRUE_WORDS
+    return str(value).strip().lower() in TRUE_WORDS

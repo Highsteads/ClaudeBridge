@@ -211,7 +211,9 @@ def test_an_unknown_scope_name_is_warned_about(tmp_path, caplog):
     with caplog.at_level(_logging.WARNING, logger=log.name):
         mgr = _SM(scopes_file=str(path), logger=log)
     text = " ".join(r.getMessage() for r in caplog.records)
-    assert "'Read'" in text and "'wirte'" in text and "grant nothing" in text
+    assert "default_scopes names 1 scope this server does not know" in text
+    assert "entry 1 ('x') names 1 scope this server does not know" in text
+    assert "'Read'" not in text and "'wirte'" not in text   # counted, never echoed
     assert mgr.scopes_for_token("t") == {"read", "wirte"}      # grants nothing extra
 
 
@@ -226,4 +228,4 @@ def test_known_scope_names_raise_no_warning(tmp_path, caplog):
     log = _logging.getLogger("test-scope-known")
     with caplog.at_level(_logging.WARNING, logger=log.name):
         _SM(scopes_file=str(path), logger=log)
-    assert not [r for r in caplog.records if "unknown scope" in r.getMessage()]
+    assert not [r for r in caplog.records if "does not know" in r.getMessage()]

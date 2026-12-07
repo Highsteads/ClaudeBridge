@@ -11,10 +11,8 @@
 # Version:     2.0
 
 import builtins
-import io
 import json
 import logging
-import sys
 import threading
 import time
 
@@ -68,10 +66,7 @@ def test_a_quick_run_returns_its_result_exactly_as_before():
         "a collected-inline run must hold nothing afterwards"
 
 
-def test_stdout_is_restored_after_the_run():
-    before = sys.stdout
-    _shell().execute_indigo_python("print('x')", wait_seconds=5)
-    assert sys.stdout is before
+# The host's stdout after a run: test_exec_capture_and_ownership.py.
 
 
 def test_eval_mode_and_a_failure_keep_their_shape():
@@ -247,20 +242,8 @@ def test_work_that_raises_becomes_a_failure_result():
     assert exec_lock.status()["running"] is None
 
 
-def test_abandoned_worker_cannot_clobber_a_healthy_stdout():
-    """A late-finishing worker must not restore over a newer owner's stream —
-    the identity guard both handlers' workers carry."""
-    real_stdout = sys.stdout
-    a_buf, b_buf = io.StringIO(), io.StringIO()
-    a_saved = sys.stdout
-    sys.stdout = a_buf
-    sys.stdout = b_buf                   # a later owner installs its own buffer
-    try:
-        if sys.stdout is a_buf:          # False — B owns it now
-            sys.stdout = a_saved
-        assert sys.stdout is b_buf, "abandoned worker clobbered the live stdout"
-    finally:
-        sys.stdout = real_stdout
+# A late finisher and a newer stdout, through the real handlers:
+# test_exec_capture_and_ownership.py.
 
 
 # ── run_script uses the same jobs ────────────────────────────────────────────

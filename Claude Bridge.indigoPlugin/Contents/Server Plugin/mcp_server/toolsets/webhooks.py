@@ -7,6 +7,7 @@
 # Date:        23-09-2026
 # Version:     1.0
 
+from ..common.state_filter import check_conditions
 from ..registry import tool
 from ._schema import boolean, enum, id_or_name, number, refuse, string
 
@@ -31,7 +32,8 @@ def _webhooks(ctx, method: str, **kwargs):
                          "description": ("Match using bare Indigo state names, e.g. "
                                          "{\"onState\": true}, {\"battery\": {\"lt\": 20}}, or "
                                          "{\"any_change\": true}. Fires on transition INTO "
-                                         "match.")},
+                                         "match. A regex condition follows the same limits as "
+                                         "list_devices' state_filter.")},
           "entity_id": id_or_name("Optional device/variable ID (a number; names are not "
                                   "accepted); omit to watch all of the type"),
           "auth_token": string("Optional extra bearer token sent to the receiver"),
@@ -44,6 +46,10 @@ def _webhooks(ctx, method: str, **kwargs):
       },
       required=["webhook_url", "entity_type", "conditions"])
 def webhook_create(ctx, **kwargs):
+    try:
+        check_conditions(kwargs.get("conditions"))
+    except ValueError as exc:
+        return refuse(str(exc))
     return _webhooks(ctx, "create_subscription", **kwargs)
 
 

@@ -6,7 +6,7 @@
 #              happens until the client calls `confirm` with it.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        01-12-2026
-# Version:     1.1 (07-12-2026: one resolver for gate and tool, fails closed)
+# Version:     1.2 (07-12-2026: house-wide steps, condition scripts, torn reads)
 
 """
 Why a confirm step, when the key already has admin scope.
@@ -30,7 +30,8 @@ the call acts on with the tool's own resolver (resolve_target), puts the
 object's integer id in the arguments, and judges that object; the call runs,
 or is stored with the token, with that id, so a name cannot be resolved to
 something else later. An argument that names nothing is refused before the
-tool runs, and an error while working it out holds the call.
+tool runs, and so is a call whose target could not be worked out (an error
+in the lookup): holding it would let the confirm resolve the name afresh.
 
 What the step does not cover is listed in NOT_COVERED, and docs/security.md
 must name every one of them (a test checks): the admin tools that run code,
@@ -177,9 +178,9 @@ def device_reason(device: Any, listed: Optional[Set[int]] = None) -> Optional[st
     return _SUBTYPE_REASONS.get(_subtype_key(getattr(device, "subType", "")))
 
 
-def is_lock(device: Any) -> bool:
-    """True for a lock by its settings or its sub-type. Unreadable settings
-    count as a lock, so the admin rule below fails closed."""
+def _lock_state(device: Any) -> Optional[bool]:
+    """True for a lock by its settings or its sub-type, False for a device
+    that is plainly not one, None when its settings cannot be read."""
     if device is None:
         return False
     try:
@@ -187,8 +188,24 @@ def is_lock(device: Any) -> bool:
             if _truthy(props.get("IsLockSubType", False)):
                 return True
     except Exception:                                          # noqa: BLE001
-        return True
+        return None
     return _subtype_key(getattr(device, "subType", "")) == "lock"
+
+
+def is_lock(device: Any) -> bool:
+    """True for a lock by its settings or its sub-type. Unreadable settings
+    count as a lock, so the admin rule below fails closed."""
+    return _lock_state(device) is not False
+
+
+def lock_scope_note(target: Any) -> str:
+    """Why device_control_scope asked for admin, in words that are true: a
+    device whose settings cannot be read is not called a lock."""
+    device = getattr(target, "obj", None)
+    if device is not None and _lock_state(device) is None:
+        return ("Claude Bridge could not read this device's settings, so it cannot rule out "
+                "that switching it locks or unlocks a door")
+    return "switching a lock is locking or unlocking it"
 
 
 def device_control_scope(tool_name: str, args: Dict[str, Any], target: Any) -> Optional[str]:
@@ -243,11 +260,60 @@ def _whole_floats_as_ints(value: Any) -> Any:
 
 
 def _has_script(step: Any) -> bool:
+    """A step that runs a script: Class 101, whatever keys it carries, or
+    anything holding embedded or linked script source, at any depth."""
+    if isinstance(step, list):
+        return any(_has_script(v) for v in step)
     if not isinstance(step, dict):
         return False
+    if step.get("Class") == _CLASS_SCRIPT:
+        return True
     if step.get("ScriptSource") or step.get("ScriptLink2"):
         return True
-    return any(_has_script(v) for v in step.values() if isinstance(v, dict))
+    return any(_has_script(v) for v in step.values() if isinstance(v, (dict, list)))
+
+
+def _condition_runs_script(record: Any) -> bool:
+    """A trigger, schedule or action group whose condition is a script runs
+    that script whenever it is evaluated, before any step."""
+    if not isinstance(record, dict):
+        return False
+    holders = [record]
+    if isinstance(record.get("ActionGroup"), dict):
+        holders.append(record["ActionGroup"])
+    return any(_has_script(h.get("Condition")) for h in holders)
+
+
+# Action step classes and the house-wide device actions (adapters/indidb/
+# schema.py: Class 1 is a device action, 101 runs a script; DeviceAction 0,
+# 1 and 2 are all off, all lights on and all lights off, which name no device).
+_CLASS_DEVICE = 1
+_CLASS_SCRIPT = 101
+_BROADCAST_CODES = {0: "all_off", 1: "lights_on", 2: "lights_off"}
+_BROADCAST_WORDS = {"all_off": "all off", "lights_on": "all lights on",
+                    "lights_off": "all lights off"}
+
+
+def _broadcast_step(step: Any, listed: Set[int]) -> Optional[str]:
+    """Why a house-wide device step needs a confirm, or None. A device step
+    whose code Claude Bridge does not know and that names no device could
+    reach anything, so it is held."""
+    if not isinstance(step, dict) or step.get("Class") != _CLASS_DEVICE:
+        return None
+    code = step.get("DeviceAction")
+    if isinstance(code, int) and not isinstance(code, bool) and code in _BROADCAST_CODES:
+        action = _BROADCAST_CODES[code]
+        found = _broadcast_reach(action, listed)
+        if found:
+            more = f" and {len(found) - 1} more" if len(found) > 1 else ""
+            return (f"its '{_BROADCAST_WORDS[action]}' step would switch {found[0]}{more}")
+        return None
+    if _ids_in(step):
+        return None
+    from ..adapters.indidb.schema import DEVICE_ACTION_CODES
+    if not (isinstance(code, int) and code in DEVICE_ACTION_CODES):
+        return "it has a device step Claude Bridge does not recognise and cannot see the reach of"
+    return None
 
 
 def automation_reason(kind: str, entity_id: int,
@@ -280,9 +346,14 @@ def automation_reason(kind: str, entity_id: int,
     steps = _steps_of(record)
     if steps is None:
         return "Claude Bridge could not read what it does"
+    if _condition_runs_script(record):
+        return "its condition is a script, which runs when it is checked and can do anything"
     for step in steps:
         if _has_script(step):
             return "it runs a script, which can do anything"
+        why = _broadcast_step(step, listed)
+        if why:
+            return why
         for ref in _ids_in(step):
             dev = lookup_device(ref)
             if dev is not None:
@@ -311,9 +382,18 @@ def automation_targets(kind: str, entity_id: int,
         if (k, eid) in seen or depth > MAX_GROUP_DEPTH:
             return
         seen.add((k, eid))
-        for step in _steps_of(read_structure(k, eid)) or []:
+        record = read_structure(k, eid)
+        if _condition_runs_script(record) and "a condition script" not in out:
+            out.append("a condition script")
+        for step in _steps_of(record) or []:
             if _has_script(step) and "a script" not in out:
                 out.append("a script")
+            code = step.get("DeviceAction") if isinstance(step, dict) else None
+            if (isinstance(step, dict) and step.get("Class") == _CLASS_DEVICE
+                    and code in _BROADCAST_CODES and not isinstance(code, bool)):
+                words = f"{_BROADCAST_WORDS[_BROADCAST_CODES[code]]} (every native device)"
+                if words not in out:
+                    out.append(words)
             for ref in _ids_in(step):
                 dev = lookup_device(ref)
                 if dev is not None:
@@ -537,7 +617,12 @@ def check(tool_name: str, args: Dict[str, Any], target: Optional[Target],
     def is_action_group(ref):
         return action_groups is not None and ref in action_groups
 
-    stale = bool(parse_failing and parse_failing())
+    # Read only after the structure reads below: the read that finds a torn
+    # or vanished file is the one that sets this, and the call making it must
+    # be judged on that, not on the snapshot it replaced.
+    def stale() -> bool:
+        return bool(parse_failing and parse_failing())
+
     stale_why = ("Indigo's database file is not reading cleanly just now, so Claude Bridge "
                  "could not check what it does")
 
@@ -545,14 +630,14 @@ def check(tool_name: str, args: Dict[str, Any], target: Optional[Target],
         triggers = getattr(plugin, "event_triggers", None)
         if triggers is None:
             return None                      # the tool cannot fire anything either
-        held = []
-        for trig in list(triggers.values()):
-            if getattr(trig, "pluginTypeId", None) != "claudeEvent":
-                continue
-            why = stale_why if stale else automation_reason(
-                "trigger", trig.id, read_structure, lookup_device, is_action_group, listed)
-            if why:
-                held.append(f"{getattr(trig, 'name', trig.id)} ({why})")
+        ours = [t for t in list(triggers.values())
+                if getattr(t, "pluginTypeId", None) == "claudeEvent"]
+        reasons = [automation_reason("trigger", trig.id, read_structure, lookup_device,
+                                     is_action_group, listed) for trig in ours]
+        if ours and stale():
+            reasons = [stale_why] * len(ours)
+        held = [f"{getattr(trig, 'name', trig.id)} ({why})"
+                for trig, why in zip(ours, reasons) if why]
         if not held:
             return None
         return {"reason": f"{len(held)} Claude Event trigger(s) it would run need confirming",
@@ -561,8 +646,10 @@ def check(tool_name: str, args: Dict[str, Any], target: Optional[Target],
 
     kind = how
     obj = target.obj
-    why = stale_why if stale else automation_reason(
-        kind, obj.id, read_structure, lookup_device, is_action_group, listed)
+    why = automation_reason(kind, obj.id, read_structure, lookup_device, is_action_group,
+                            listed)
+    if stale():
+        why = stale_why
     if not why:
         return None
     return {"reason": why, "object": obj.name, "object_id": obj.id,

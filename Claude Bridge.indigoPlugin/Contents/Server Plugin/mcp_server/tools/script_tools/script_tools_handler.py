@@ -25,7 +25,9 @@ import logging
 import os
 import re
 import shutil
+import socket
 import stat as _stat
+import sys
 import tempfile
 import traceback as _traceback
 from datetime import datetime
@@ -37,6 +39,7 @@ except ImportError:
     pass
 
 from ...client_setup import PROXY_NAME, scripts_dir_for
+from ...common import exec_lock
 from ...common.output_clip import clip_into
 from ..base_handler import BaseToolHandler, CallerError
 from typing import TYPE_CHECKING
@@ -56,7 +59,9 @@ def _backup_name_re(stem: str) -> "re.Pattern":
     One pattern for pruning and listing: a plain startswith("<stem>.") also
     matches a SIBLING script whose name starts with this one plus a dot (e.g.
     'foo' would sweep up 'foo.bar' backups)."""
-    return re.compile(r"^" + re.escape(stem) + r"\.\d{8}_\d{6}(?:_\d+)?\.py$")
+    # Case-blind, like the disk (APFS): backups written under two spellings
+    # of one script's name are one script's backups (finding 90).
+    return re.compile(r"^" + re.escape(stem) + r"\.\d{8}_\d{6}(?:_\d+)?\.py$", re.IGNORECASE)
 
 
 def _script_stem(name: str) -> str:
@@ -75,6 +80,21 @@ def _exit_failure(exc: SystemExit) -> Optional[str]:
         return None
     return f"SystemExit: {code}"
 
+
+
+def _restore_host(saved_path: list, saved_cwd: str, saved_timeout: Any) -> None:
+    """Put back what a script run changed in the shared plugin host: the
+    module search path, the working folder and the default socket timeout.
+    Imported modules are left cached (see run_script's description)."""
+    if sys.path != saved_path:
+        sys.path[:] = saved_path
+    try:
+        if os.getcwd() != saved_cwd:
+            os.chdir(saved_cwd)
+    except OSError:
+        pass
+    if socket.getdefaulttimeout() != saved_timeout:
+        socket.setdefaulttimeout(saved_timeout)
 
 
 def _scripts_dir() -> str:
@@ -171,7 +191,7 @@ def _resolve(name: str) -> str:
         return any(full == a or full.startswith(a + os.sep) for a in allowed)
 
     for folder in _all_scripts_dirs():
-        candidate = os.path.join(folder, name)
+        candidate = os.path.join(folder, _on_disk_name(folder, name))
         if os.path.isfile(candidate) and _contained(candidate):
             if is_protected_script(candidate):
                 raise ProtectedScriptError(name)
@@ -183,6 +203,36 @@ def _resolve(name: str) -> str:
     if is_protected_script(target):
         raise ProtectedScriptError(name)
     return target
+
+
+def _on_disk_name(folder: str, name: str) -> str:
+    """The spelling the file has on disk, if a file in `folder` matches `name`
+    ignoring case; else `name` unchanged. The disk is case-blind, so a path in
+    the caller's spelling opens the file, but backups and replies named after
+    it split one script into two (finding 90)."""
+    try:
+        entries = os.listdir(folder)
+    except OSError:
+        return name
+    if name in entries:
+        return name
+    wanted = name.casefold()
+    for entry in entries:
+        if entry.casefold() == wanted:
+            return entry
+    return name
+
+
+def _content_problem(content: Any) -> Optional[str]:
+    """Why `content` cannot be written as a script, or None. Checked before
+    any backup or file is made, so a refusal leaves nothing behind (84)."""
+    if not isinstance(content, str):
+        return f"content must be text (a string), got {type(content).__name__}"
+    try:
+        content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return f"content cannot be saved as UTF-8 text ({exc.reason} at position {exc.start})"
+    return None
 
 
 def _make_backup(script_path: str) -> Optional[str]:
@@ -225,6 +275,9 @@ def _make_backup(script_path: str) -> Optional[str]:
         pass
 
     return dest
+
+
+_LOG_MESSAGE_LEVELS = ("INFO", "WARNING", "ERROR", "DEBUG")
 
 
 class ScriptToolsHandler(BaseToolHandler):
@@ -289,6 +342,9 @@ class ScriptToolsHandler(BaseToolHandler):
         Fails if the script does not already exist — write_script(create=true) makes new ones.
         """
         self.log_incoming_request("write_script", {"name": name})
+        problem = _content_problem(content)
+        if problem:
+            return {"success": False, "error": f"Script '{name}' not written: {problem}."}
         try:
             path = _resolve(name)
             if not os.path.isfile(path):
@@ -322,7 +378,7 @@ class ScriptToolsHandler(BaseToolHandler):
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(content)
                 os.replace(tmp_path, path)
-            except OSError as e:
+            except Exception as e:      # noqa: BLE001 - the temp file must always go
                 if tmp_path and os.path.exists(tmp_path):
                     try:
                         os.unlink(tmp_path)
@@ -357,6 +413,9 @@ class ScriptToolsHandler(BaseToolHandler):
         Fails if a script with that name already exists.
         """
         self.log_incoming_request("create_script", {"name": name})
+        problem = _content_problem(content)
+        if problem:
+            return {"success": False, "error": f"Script '{name}' not created: {problem}."}
         try:
             path = _resolve(name)
             if os.path.isfile(path):
@@ -368,13 +427,23 @@ class ScriptToolsHandler(BaseToolHandler):
             # "x" fails if the file appeared since the check above, rather than
             # overwriting a script someone else has just written.
             try:
-                with open(path, "x", encoding="utf-8") as fh:
-                    os.fchmod(fh.fileno(), NEW_SCRIPT_MODE)
-                    fh.write(content)
+                fh = open(path, "x", encoding="utf-8")
             except FileExistsError:
                 return {"success": False,
                         "error": (f"Script '{name}' already exists. To update it, "
                                   f"call write_script without create (a backup is kept).")}
+            try:
+                with fh:
+                    os.fchmod(fh.fileno(), NEW_SCRIPT_MODE)
+                    fh.write(content)
+            except BaseException:
+                # The file was made by this call: a failed write must not leave
+                # an empty or half-written script a schedule could run.
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
 
             lines = content.count("\n") + 1
             result = {
@@ -408,11 +477,16 @@ class ScriptToolsHandler(BaseToolHandler):
             archive_dir = os.path.join(_backup_dir(), "_archived")
             os.makedirs(archive_dir, exist_ok=True)
             dest = os.path.join(archive_dir, os.path.basename(path))
-            # Avoid overwriting existing archive
+            # Never overwrite an earlier archived copy: shutil.move replaces
+            # an existing file without a word. Microseconds, then a counter.
             if os.path.exists(dest):
-                ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
+                ts   = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 stem = os.path.basename(path)[:-3]
                 dest = os.path.join(archive_dir, f"{stem}.{ts}.py")
+                n = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(archive_dir, f"{stem}.{ts}_{n}.py")
+                    n += 1
 
             shutil.move(path, dest)
             result = {
@@ -447,8 +521,6 @@ class ScriptToolsHandler(BaseToolHandler):
         running after that returns a job_id to collect it with (see
         common/exec_lock.py).
         """
-        from ...common import exec_lock
-
         self.log_incoming_request("run_script", {"name": name, "job_id": job_id})
         try:
             if job_id:
@@ -466,46 +538,43 @@ class ScriptToolsHandler(BaseToolHandler):
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 source = fh.read()
 
-            import io
-            import sys as _sys
-
             def _work() -> Dict[str, Any]:
-                captured_out = io.StringIO()
-                captured_err = io.StringIO()
                 error_msg = tb_text = None
-                # Restore each stream only if it is still the one installed
-                # here, so a late finisher cannot clobber a healthy stdout.
-                old_stdout, old_stderr = _sys.stdout, _sys.stderr
-                _sys.stdout, _sys.stderr = captured_out, captured_err
-                try:
-                    code = compile(source, path, "exec")
-                    ns = {"__file__": path, "__name__": "__main__", "indigo": indigo}
+                # The script runs inside Claude Bridge's own plugin host, not
+                # in a process of its own as Indigo runs a script file. Put
+                # back the search path and the working folder it changed, so
+                # a script that inserts into sys.path on every run does not
+                # grow it for ever and a chdir does not move the plugin.
+                saved_path, saved_cwd = list(sys.path), os.getcwd()
+                saved_timeout = socket.getdefaulttimeout()
+                with exec_lock.captured_output() as (captured_out, captured_err):
                     try:
-                        exec(code, ns)  # noqa: S102
-                    except SystemExit as exc:
-                        # sys.exit() / sys.exit(0) is a clean finish; any other
-                        # code is the script saying it failed.
-                        error_msg = _exit_failure(exc)
-                    except Exception as exc:
-                        # Type included: a KeyError used to arrive as just 'foo'.
+                        code = compile(source, path, "exec")
+                        ns = {"__file__": path, "__name__": "__main__", "indigo": indigo}
+                        try:
+                            exec(code, ns)  # noqa: S102
+                        except SystemExit as exc:
+                            # sys.exit() / sys.exit(0) is a clean finish; any
+                            # other code is the script saying it failed.
+                            error_msg = _exit_failure(exc)
+                        except Exception as exc:
+                            # Type included: a KeyError used to arrive as 'foo'.
+                            error_msg = f"{type(exc).__name__}: {exc}"
+                            tb_text = _traceback.format_exc()
+                    except SyntaxError as exc:
                         error_msg = f"{type(exc).__name__}: {exc}"
                         tb_text = _traceback.format_exc()
-                except SyntaxError as exc:
-                    error_msg = f"{type(exc).__name__}: {exc}"
-                    tb_text = _traceback.format_exc()
-                finally:
-                    if _sys.stdout is captured_out:
-                        _sys.stdout = old_stdout
-                    if _sys.stderr is captured_err:
-                        _sys.stderr = old_stderr
+                    finally:
+                        _restore_host(saved_path, saved_cwd, saved_timeout)
 
-                result = {"success": error_msg is None,
+                failed = error_msg is not None
+                result = {"success": not failed,
                           "name": os.path.basename(path), "path": path}
-                clip_into(result, "stdout", captured_out.getvalue(), 4000)
-                clip_into(result, "stderr", captured_err.getvalue(), 2000)
+                clip_into(result, "stdout", captured_out.getvalue(), 4000, failed=failed)
+                clip_into(result, "stderr", captured_err.getvalue(), 2000, failed=failed)
                 if error_msg:
                     result["error"] = error_msg
-                    clip_into(result, "traceback", tb_text, 4000, keep="tail")
+                    clip_into(result, "traceback", tb_text, 4000, keep="tail", failed=True)
                 # A failure here is the SCRIPT's, reported to the caller in the
                 # reply — not a fault in Claude Bridge — so it logs at DEBUG and
                 # never reaches the event log as a red error.
@@ -537,8 +606,16 @@ class ScriptToolsHandler(BaseToolHandler):
         The message appears immediately in the Indigo Log Viewer.
         """
         self.log_incoming_request("log_message", {"message": message, "level": level})
+        # An unknown level used to be logged at Info and echoed back as if
+        # honoured, and a number raised (finding 87). Refuse both by name.
+        if level is None:
+            level = "INFO"
+        if not isinstance(level, str) or level.strip().upper() not in _LOG_MESSAGE_LEVELS:
+            return {"success": False,
+                    "error": (f"level must be one of {', '.join(_LOG_MESSAGE_LEVELS)}, got "
+                              f"{level!r}. Nothing was logged.")}
         try:
-            level_upper = (level or "INFO").upper()
+            level_upper = level.strip().upper()
             # indigo.server.log(level=...) wants a Python logging INT. A STRING is
             # silently ignored and the line logs as plain Info — so passing
             # level_upper straight through meant every WARNING/DEBUG request was

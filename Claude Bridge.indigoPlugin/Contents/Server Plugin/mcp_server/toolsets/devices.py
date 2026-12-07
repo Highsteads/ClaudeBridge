@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..common import device_capabilities
 from ..common.paging import paged_reply, paging_args
+from ..common.state_filter import (REGEX_MAX_PATTERN, REGEX_MAX_VALUE,
+                                  REGEX_MAX_WIDE_REPEATS, check_conditions)
 from ..common.indigo_device_types import DeviceTypeResolver, IndigoDeviceType, IndigoEntityType
 from ..registry import tool
 from ..tools.device_control.color_names import parse_color
@@ -169,6 +171,24 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
 _RESOLVE_TOP_K = 50
 
 
+_REGEX_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. A regex runs on "
+               "Indigo's web server thread, so it must be at most "
+               f"{REGEX_MAX_PATTERN} characters, with no repeat inside a repeat such as "
+               "(a+)+, no repeated alternation, no back-reference and at most "
+               f"{REGEX_MAX_WIDE_REPEATS} open-ended repeats such as .*; it searches "
+               f"the first {REGEX_MAX_VALUE} characters of each value. A pattern that "
+               "breaks these rules is refused.")
+
+
+def _state_filter_refusal(state_filter) -> Optional[Dict[str, Any]]:
+    """A refusal when a state_filter's regex is refused (see state_filter.py)."""
+    try:
+        check_conditions(state_filter)
+    except ValueError as exc:
+        return refuse(str(exc))
+    return None
+
+
 def resolve_device(ctx, device) -> Tuple[Optional[int], Dict[str, Any], Optional[Dict[str, Any]]]:
     """Turn a `device` argument (id or name) into a device id.
 
@@ -243,7 +263,8 @@ def _resolve_types(device_types) -> Tuple[Optional[List[str]], Optional[Dict[str
                                            "action (singular; 'action' means action groups). "
                                            "Omit to search all three.")},
           "state_filter": {"type": "object",
-                           "description": "Optional state conditions to filter results"},
+                           "description": "Optional state conditions to filter results. " +
+                                          _REGEX_HELP},
           "detail": enum(["slim", "full"],
                          "Result detail level. 'slim' (default) returns id/name/state/lastChanged "
                          "only — fast. 'full' returns complete device objects including all "
@@ -260,6 +281,10 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
         if refusal:
             refusal["query"] = query
             return refusal
+    bad_filter = _state_filter_refusal(state_filter)
+    if bad_filter:
+        bad_filter["query"] = query
+        return bad_filter
     if entity_types:
         if isinstance(entity_types, str):
             entity_types = [entity_types]
@@ -297,7 +322,7 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
           "state_filter": {"type": "object",
                            "description": ("Optional state conditions using Indigo state names, "
                                            "e.g. {\"onState\": true}, "
-                                           "{\"temperature\": {\"gt\": 21}}")},
+                                           "{\"temperature\": {\"gt\": 21}}. " + _REGEX_HELP)},
           "limit": integer("Page size (default 50 with no filter, 200 with one; most 1000)"),
           "offset": integer("Where the page starts: 0 for the first, then the next_offset "
                             "the previous page gave (default 0)"),
@@ -307,6 +332,9 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
       })
 def list_devices(ctx, device_type=None, state_filter=None, limit=None, detail=None,
                  plugin_id=None, folder=None, fields=None, offset=None):
+    bad_filter = _state_filter_refusal(state_filter)
+    if bad_filter:
+        return bad_filter
     unfiltered = not (device_type or state_filter or plugin_id is not None
                       or folder is not None or fields is not None)
     off, lim, problem = paging_args(offset, limit, 50 if unfiltered else 200)

@@ -230,7 +230,12 @@ class AutomationDetailHandler(BaseToolHandler):
                                  f"valid: {', '.join(AUTOMATION_TYPES)}"}
             resolved_id, record, error = self._resolve_structure(entity_type, entity_id)
             if record is None:
-                return {"success": False, "error": error}
+                # not_found is True only when the database was read and the
+                # object is not in it: a file that is missing or failing to
+                # read is a fault, not an answer about the object.
+                failing = getattr(self.structure_store, "current_file_failing", None)
+                not_found = not (callable(failing) and failing())
+                return {"success": False, "error": error, "not_found": not_found}
 
             if entity_type == "trigger":
                 details = detail_renderer.render_trigger_details(

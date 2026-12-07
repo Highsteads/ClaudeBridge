@@ -10,6 +10,23 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.4 (2026-12-07)
+Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up.
+
+- **The tool explorer opens in a browser again.** 3.12.3 refused it on any install with a `scopes.json`, because a browser sends no key. It now refuses only a key that has no scopes.
+- **A key may hold 200 sessions**, up from the 32 of 3.12.3, which was too few for a house that runs many assistants on one key. Past 200 the one unused for longest goes. Callers with no key share one rate-limit count, so opening a new session no longer brings a fresh allowance.
+- **`scopes.json` warnings never repeat text from the file.** They give a count and the entry's name or place, so a slip that puts a key where a field name belongs cannot reach the log.
+- **The confirm step holds more.** An action group, trigger or schedule with a step that switches every device or every light is held like `all_devices`, and so is one with a script condition or a step whose reach cannot be told. A call whose target cannot be worked out is refused outright, where its confirm could look the name up again and skip the check. A database file that has gone missing holds the call.
+- **Credentials are masked in more places**: inside lists and nested settings, in settings stored as JSON text, on variables and action groups, and in a device state named like a credential. Ordinary settings such as a GPIO pin number are no longer masked by mistake. The output of a failed run is checked for credentials before it is cut to length.
+- **Arguments are read one way everywhere.** "no", "off", "0" and "false" mean false and an unknown word is refused, so `plugin_refresh_deps` with `restart` set to "no" no longer restarts the plugin. Infinity, NaN and a fraction given for a whole number are refused by name.
+- **`state_filter` refuses a pattern that could stall the web server**: nested repeats, group references and anything over 100 characters.
+- **`send_notification` and `send_email` say "handed to Pushover" and "handed to Email+"**, which is all Claude Bridge can know, and refuse when that plugin is not running. A priority outside -2 to 1 is refused.
+- **Running scripts.** What a run prints is captured for that run alone, so another thread's output cannot land in the reply. `run_script` puts back the search path, the working folder and the socket timeout when it ends, and its description now says that modules a script imports stay loaded between runs. Only the key that started a background run can collect its result.
+- **Script files.** Content that is not text is refused before any backup is made, a failed write leaves nothing behind, a script's backups stay together whatever spelling the caller used, and an archived script never replaces an earlier archive. `log_message` refuses a level it does not know.
+- **Smaller things**: the read cache holds at most 500 answers, the menu-item tools clear it, a folder whose name is all digits can be chosen by name, `zwave start_optimize` refuses a device id of false, and a `change_log` search with `since` reads only as far back as it needs.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.3 (2026-12-07)
 Access keys, the change log and the request handling, from the same review as 3.12.2.
 

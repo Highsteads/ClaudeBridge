@@ -76,7 +76,7 @@ def test_a_listed_key_with_no_scopes_gets_none(tmp_path, caplog):
     assert mgr.scopes_for_token(PHONE_KEY) == set()
     text = " ".join(r.getMessage() for r in caplog.records)
     assert "('phone') has no 'scopes' list" in text
-    assert "['scope']" in text                              # the stray field is named
+    assert "has 1 field that means nothing here" in text      # counted, never named
 
 
 def test_a_listed_key_with_no_scopes_does_not_take_an_explicit_default(tmp_path):
@@ -201,3 +201,39 @@ def test_the_reload_menu_says_what_access_now_applies(tmp_path, start_with_file,
     ((level, line),) = plugin.logger.lines
     assert level == expect_level and expect_text in line
     assert "using defaults" not in line
+
+
+# B4: a mis-nested file can make an access key a stray field of the entry
+# before it, a key can be pasted into a scopes list, or a string scopes value
+# can be a key. None of them may reach the event log, which a read key can
+# query. The warnings give counts and the entry, never the text.
+@pytest.mark.parametrize("data", [
+    {"tokens": {ADMIN_KEY: {"name": "a", "scopes": ["read"],
+                            PHONE_KEY: {"name": "phone", "scopes": ["read"]}}}},
+    {"tokens": {ADMIN_KEY: {"name": "a", "scopes": ["read", PHONE_KEY]}}},
+    {"tokens": {ADMIN_KEY: {"name": "a", "scopes": PHONE_KEY}}},
+    {"default_scopes": [PHONE_KEY], "tokens": {}},
+    {"default_scopes": PHONE_KEY, "tokens": {}},
+])
+def test_a_key_misplaced_in_the_file_never_reaches_the_log(tmp_path, caplog, data):
+    path = tmp_path / "scopes.json"
+    _write(path, data)
+    with caplog.at_level(logging.DEBUG):
+        mgr = ScopeManager(str(path), logger=_logger("t-misplaced"))
+        mgr.reload()
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "scopes.json" in text, "the case must log a warning"
+    for key in (ADMIN_KEY, PHONE_KEY):
+        for i in range(len(key) - 5):
+            assert key[i:i + 6] not in text, "a fragment of a key reached the log"
+
+
+def test_the_warnings_still_say_what_is_wrong_and_where(tmp_path, caplog):
+    path = tmp_path / "scopes.json"
+    _write(path, {"tokens": {ADMIN_KEY: {"name": "desk", "scopes": ["read", "Admin", "wirte"],
+                                         "scope": ["x"]}}})
+    with caplog.at_level(logging.WARNING):
+        ScopeManager(str(path), logger=_logger("t-where"))
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "entry 1 ('desk') names 2 scopes this server does not know" in text
+    assert "entry 1 ('desk') has 1 field that means nothing here" in text

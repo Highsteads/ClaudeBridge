@@ -368,6 +368,13 @@ class ChangeLog:
                     skipped += 1
                     continue
                 if since_dt is not None and _entry_time(entry) < since_dt:
+                    # Entries are written in time order and read newest first,
+                    # so once one with a real time is older than `since`, so is
+                    # everything after it. Stopping here, not reading on to the
+                    # line cap, keeps a `since` search from reporting
+                    # scan_limit_reached when no older match can exist.
+                    if _has_time(entry):
+                        return {"entries": found, "more": False, "unreadable_lines": skipped}
                     continue
                 if want_tool and str(entry.get("tool", "")).lower() != want_tool:
                     continue
@@ -388,25 +395,55 @@ def _trim(d: Dict[str, Any], most: int = 200) -> None:
             d.pop(old, None)
 
 
+READ_BLOCK = 64 * 1024
+
+
 def _read_lines_newest_first(path: str) -> Iterable[Optional[Dict[str, Any]]]:
-    """Each entry of one file, newest first, parsed only as it is reached, so
-    a search that stops early does not pay to parse the rest. None for a
-    line that is not a JSON object."""
+    """Each entry of one file, newest first, read from the end of the file in
+    blocks and parsed only as it is reached, so a search that stops early (at
+    `limit`, at `since` or at the line cap) reads only what it used, however
+    large the month's file. None for a line that is not a JSON object."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.readlines()
+        fh = open(path, "rb")
     except OSError:
         return
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
+    with fh:
         try:
-            obj = json.loads(line)
-        except ValueError:
-            yield None
-            continue
-        yield obj if isinstance(obj, dict) else None
+            pos = fh.seek(0, os.SEEK_END)
+        except OSError:
+            return
+        tail = b""
+        while pos > 0:
+            step = min(READ_BLOCK, pos)
+            pos -= step
+            try:
+                fh.seek(pos)
+                block = fh.read(step)
+            except OSError:
+                return
+            parts = (block + tail).split(b"\n")
+            tail = parts[0]                 # may be the end of an earlier line
+            for raw in reversed(parts[1:]):
+                parsed = _parse_line(raw)
+                if parsed is not _BLANK:
+                    yield parsed
+        parsed = _parse_line(tail)
+        if parsed is not _BLANK:
+            yield parsed
+
+
+_BLANK = object()
+
+
+def _parse_line(raw: bytes):
+    line = raw.strip()
+    if not line:
+        return _BLANK
+    try:
+        obj = json.loads(line.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def _is_admin_entry(entry: Dict[str, Any]) -> bool:
@@ -460,6 +497,14 @@ def _parse_since(since: Optional[str]) -> Optional[datetime]:
     except ValueError:
         raise ValueError(f"since must be a date like 2026-09-25 or 2026-09-25T14:30, got {since!r}")
     return dt.astimezone() if dt.tzinfo is None else dt
+
+
+def _has_time(entry: Dict[str, Any]) -> bool:
+    try:
+        datetime.fromisoformat(str(entry.get("time")))
+        return True
+    except ValueError:
+        return False
 
 
 def _entry_time(entry: Dict[str, Any]) -> datetime:

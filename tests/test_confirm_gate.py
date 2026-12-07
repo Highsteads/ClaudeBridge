@@ -75,8 +75,12 @@ GROUPS = _named([
     (100000221, "Deep 1"), (100000222, "Deep 2"), (100000223, "Deep 3"),
     (100000224, "Deep 4"), (100000225, "Deep 5"), (100000226, "Deep 6"),
     (100000227, "Deep 7"),
+    (100000231, "House Off"), (100000232, "Lights Up"), (100000233, "Odd Step"),
+    (100000234, "Script Class"), (100000235, "Linked Script"), (100000236, "Guarded"),
+    (100000237, "Nested Guard"), (100000238, "Lights Down"),
 ])
-TRIGGERS = _named([(100000301, "Arrive Home"), (100000302, "Porch Light")])
+TRIGGERS = _named([(100000301, "Arrive Home"), (100000302, "Porch Light"),
+                   (100000305, "Guarded Porch")])
 SCHEDULES = _named([(100000401, "Morning Garage"), (100000402, "Morning Lamp")])
 
 
@@ -101,6 +105,21 @@ STRUCTURES = {
     ("trigger", 100000304): {"ActionGroup": _steps({"Class": 1, "DeviceID": 100000104})},
     ("schedule", 100000401): {"ActionGroup": _steps({"Class": 1, "DeviceID": 100000102})},
     ("schedule", 100000402): {"ActionGroup": _steps({"Class": 1, "DeviceID": 100000104})},
+    # House-wide device steps (DeviceAction 0 all off, 1 all lights on, 2 all
+    # lights off) name no device; 99 is a code Claude Bridge does not know.
+    ("action_group", 100000231): _steps({"Class": 1, "DeviceAction": 0}),
+    ("action_group", 100000232): _steps({"Class": 1, "DeviceAction": 1}),
+    ("action_group", 100000233): _steps({"Class": 1, "DeviceAction": 99}),
+    ("action_group", 100000234): _steps({"Class": 101, "ScriptType": 0}),
+    ("action_group", 100000235): _steps({"ScriptLink2": "YmFzZTY0IGJvb2ttYXJr"}),
+    ("action_group", 100000236): {**_steps({"Class": 1, "DeviceID": 100000104}),
+                                  "Condition": {"Type": 4, "ScriptSource": "return True"}},
+    ("action_group", 100000237): {**_steps({"Class": 1, "DeviceID": 100000104}),
+                                  "Condition": {"Type": 100, "ConditionList": {
+                                      "Conditions": [{"Type": 4, "ScriptSource": "return 1"}]}}},
+    ("action_group", 100000238): _steps({"Class": 1, "DeviceAction": 2}),
+    ("trigger", 100000305): {"Condition": {"Type": 4, "ScriptSource": "return True"},
+                             "ActionGroup": _steps({"Class": 1, "DeviceID": 100000104})},
 }
 # Deep 1 runs Deep 2 ... runs Deep 7, which unlocks: past the depth limit.
 for _n in range(1, 7):
@@ -376,12 +395,52 @@ def test_reading_a_gated_device_is_not_held(tmp_path):
     assert len(h.calls) == 3
 
 
-def test_an_error_while_finding_the_device_holds_the_call(tmp_path):
+def test_an_error_while_finding_the_device_refuses_the_call_and_issues_no_token(tmp_path):
+    # Held, the token would carry the name, and the confirm would resolve it
+    # afresh and run on an object the reply never named.
     h = _handler(tmp_path)
     h.search_handler = FakeSearch(fail=True)
-    resp = _call(h, "lock_control", {"device": "front door", "action": "unlock"})
-    assert _held(resp) and "could not work out" in _payload(resp)["reason"]
+    for tool, args in (("lock_control", {"device": "front door", "action": "unlock"}),
+                       ("device_control", {"device": "front door", "action": "off"})):
+        resp = _call(h, tool, args)
+        body = _payload(resp)
+        assert resp["result"]["isError"] is True and "token" not in body
+        assert "could not look the device up" in body["error"]
+        assert h.change_log.entries[-1]["outcome"] == "failed"
+    h.search_handler = FakeSearch()
+    assert _held(_call(h, "device_control", {"device": "front door", "action": "off"}))
     assert h.calls == []
+
+
+def test_a_write_key_is_told_the_lookup_failed_not_that_it_needs_admin(tmp_path):
+    h = _handler(tmp_path, scopes=_KEYS)
+    h.search_handler = FakeSearch(fail=True)
+    resp = _call(h, "device_control", {"device": "hall lamp", "action": "on"}, key="tablet")
+    body = _payload(resp)
+    assert "error" not in resp and "could not look the device up" in body["error"]
+    assert "admin" not in body["error"] and h.calls == []
+
+
+class _UnreadableSettings(DimmerDevice):
+    @property
+    def globalProps(self):
+        raise RuntimeError("settings unavailable")
+
+
+def test_a_device_whose_settings_cannot_be_read_is_not_called_a_lock(tmp_path, fake_indigo):
+    odd = _UnreadableSettings(id=100000108, name="Odd Lamp", subType="", ownerProps={},
+                              pluginProps={}, pluginId="", enabled=True)
+    fake_indigo.devices[odd.id] = odd
+    h = _handler(tmp_path, scopes=_KEYS)
+    resp = _call(h, "device_control", {"device": 100000108, "action": "on"}, key="tablet")
+    msg = resp["error"]["message"]
+    assert resp["error"]["code"] == -32099 and "could not read this device's settings" in msg
+    assert "switching a lock" not in msg and h.calls == []
+
+
+def test_an_unresolved_target_still_needs_admin_for_device_control():
+    assert confirm_gate.device_control_scope("device_control", {"action": "on"}, None) == "admin"
+    assert confirm_gate.device_control_scope("device_control", {"action": "ping"}, None) is None
 
 
 # ── device_control on a lock needs admin, as lock_control does ───────────────
@@ -926,3 +985,141 @@ def test_saved_text_list_is_moved_to_list_form_once():
     assert p.confirm_devices == "100000301, 100000302, 100000303"
     p._migrate_confirm_devices()                       # already a list: left alone
     assert list(p.pluginPrefs["confirm_devices"]) == ["100000301", "100000302", "100000303"]
+
+
+# ── House-wide steps, script steps and condition scripts ─────────────────────
+
+@pytest.mark.parametrize("gid,words", [
+    (100000231, "'all off' step would switch Front Door Lock"),
+    (100000233, "does not recognise"),
+    (100000234, "runs a script"),
+    (100000235, "runs a script"),
+    (100000236, "condition is a script"),
+    (100000237, "condition is a script"),
+])
+def test_house_wide_script_and_condition_steps_are_held(tmp_path, gid, words):
+    h = _handler(tmp_path)
+    resp = _call(h, "action_execute_group", {"action_group_id": gid})
+    assert _held(resp) and words in _payload(resp)["reason"], resp
+    assert h.calls == []
+
+
+def test_all_lights_steps_run_when_no_gated_dimmer_answers_them(tmp_path):
+    h = _handler(tmp_path)
+    assert not _held(_call(h, "action_execute_group", {"action_group_id": 100000232}))
+    assert not _held(_call(h, "action_execute_group", {"action_group_id": 100000238}))
+    runtime_config.configure(confirm_devices="100000107")
+    body = _payload(_call(h, "action_execute_group", {"action_group_id": 100000238}))
+    assert "'all lights off' step would switch Landing Lamp" in body["reason"]
+    assert "all lights off (every native device)" in body["acts_on"]
+
+
+@pytest.mark.parametrize("tool,arg,oid", [
+    ("fire_trigger", "trigger_id", 100000305),
+])
+def test_a_trigger_with_a_condition_script_is_held(tmp_path, tool, arg, oid):
+    h = _handler(tmp_path)
+    body = _payload(_call(h, tool, {arg: oid}))
+    assert body["confirmationRequired"] is True and "a condition script" in body["acts_on"]
+
+
+def test_a_broadcast_step_in_a_claude_event_trigger_is_held(tmp_path):
+    STRUCTURES[("trigger", 100000306)] = {"ActionGroup": _steps({"Class": 1,
+                                                                 "DeviceAction": 0})}
+    try:
+        h = _handler(tmp_path)
+        h.plugin.event_triggers = _claude_triggers((100000306, "Claude All Off"))
+        assert _held(_call(h, "fire_indigo_event", {"name": "bedtime"}))
+    finally:
+        del STRUCTURES[("trigger", 100000306)]
+
+
+# ── The database file: a torn read or a vanished file holds that same call ───
+
+def test_the_read_that_finds_a_torn_file_holds_its_own_call(tmp_path):
+    h = _handler(tmp_path)
+    failing = [False]
+
+    def read(kind, eid):
+        failing[0] = True                 # this read discovered the torn file
+        return _read(kind, eid)
+    h.indidb_store = SimpleNamespace(get_structure=read,
+                                     current_file_failing=lambda: failing[0])
+    resp = _call(h, "action_execute_group", {"action_group_id": 100000202})
+    assert _held(resp) and "not reading cleanly" in _payload(resp)["reason"]
+
+
+def test_a_failing_database_file_holds_claude_event_triggers(tmp_path):
+    h = _handler(tmp_path)
+    h.plugin.event_triggers = _claude_triggers((100000304, "Claude Lamp"))
+    h.indidb_store.current_file_failing = lambda: True
+    body = _payload(_call(h, "fire_indigo_event", {"name": "lamp"}))
+    assert body["confirmationRequired"] is True
+    assert "not reading cleanly" in body["triggers"][0] and h.calls == []
+
+
+def test_the_store_reports_a_file_that_has_gone_missing(tmp_path):
+    from mcp_server.adapters.indidb import IndiDbStructureStore
+    db = tmp_path / "Indigo.indiDb"
+    db.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<Database type="dict">'
+                  '<AppVers type="string">2025.2.0</AppVers></Database>', encoding="utf-8")
+    store = IndiDbStructureStore(db_path_supplier=lambda: str(db), logger=_LOG,
+                                 stat_throttle_seconds=0)
+    store.get_structure("action_group", 1)
+    assert store.current_file_failing() is False
+    db.unlink()
+    store.get_structure("action_group", 1)
+    assert store.current_file_failing() is True
+
+
+# ── Gaps the mutation run found ──────────────────────────────────────────────
+
+def test_whole_float_ids_in_settings_reach_the_lock(tmp_path):
+    h = _handler(tmp_path)
+    for props in ({"target": 100000101.0}, {"deviceList": [100000104, 100000101.0]},
+                  {"nested": {"ids": [100000101.0]}}):
+        resp = _call(h, "execute_device_action", {
+            "plugin_id": "com.example.actions", "action_type_id": "apply", "props": props})
+        assert _held(resp) and _payload(resp)["object_id"] == 100000101, props
+    assert h.calls == []
+
+
+def test_a_confirmed_call_is_scope_checked_again_as_itself(tmp_path):
+    # lock_control needs admin. A write key holding a token for it (it could
+    # never get one through the front door) must still be refused.
+    h = _handler(tmp_path, scopes=_KEYS)
+    tok = h._confirm_store().issue("tablet", "lock_control",
+                                   {"device": 100000104, "action": "unlock"})
+    resp = _call(h, "confirm", {"token": tok}, key="tablet")
+    assert resp["error"]["code"] == -32099 and h.calls == []
+
+
+def test_lock_control_is_held_whatever_the_device(tmp_path):
+    h = _handler(tmp_path)
+    body = _payload(_call(h, "lock_control", {"device": 100000104, "action": "lock"}))
+    assert body["confirmationRequired"] is True and body["reason"] == "locking or unlocking"
+    assert h.calls == []
+
+
+@pytest.mark.parametrize("platform,attrs,expected", [
+    ("linux", {"CLOCK_BOOTTIME": 7, "CLOCK_MONOTONIC": 1}, 7),
+    ("darwin", {"CLOCK_MONOTONIC": 6}, 6),
+])
+def test_the_token_clock_is_one_that_counts_through_sleep(monkeypatch, platform, attrs,
+                                                         expected):
+    used = []
+    fake_time = SimpleNamespace(monotonic=lambda: -1.0,
+                                clock_gettime=lambda cid: used.append(cid) or 42.0, **attrs)
+    monkeypatch.setattr(confirm_gate, "time", fake_time)
+    monkeypatch.setattr(confirm_gate.sys, "platform", platform)
+    store = confirm_gate.PendingStore()
+    assert store._clock() == 42.0 and used == [expected]
+
+
+# ── Replies: the name note and the time taken ───────────────────────────────
+
+def test_a_device_named_by_name_reports_its_match_and_time_taken(tmp_path):
+    h = _handler(tmp_path)
+    body = _payload(_call(h, "device_control", {"device": "hall lamp", "action": "on"}))
+    assert body["matched_device"] == "Hall Lamp"
+    assert isinstance(body["elapsed_ms"], int) and body["elapsed_ms"] >= 0

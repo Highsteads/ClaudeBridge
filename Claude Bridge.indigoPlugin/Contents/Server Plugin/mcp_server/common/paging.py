@@ -57,7 +57,9 @@ def _whole(value: Any, name: str) -> int:
         f = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{name} must be a whole number, got {value!r}")
-    if f != f or f != int(f):
+    # f != f is NaN; an infinity has no int() (it raised OverflowError, which
+    # reached the caller as a raw Python error).
+    if f != f or f in (float("inf"), float("-inf")) or f != int(f):
         raise ValueError(f"{name} must be a whole number, got {value!r}")
     return int(f)
 

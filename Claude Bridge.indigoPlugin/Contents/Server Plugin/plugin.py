@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     3.12.3
+# Version:     3.12.4
 
 try:
     import indigo
@@ -724,7 +724,8 @@ class Plugin(indigo.PluginBase):
     def _side_endpoint_refusal(self, action, html: bool):
         """The checks /health and /explorer share with /mcp: a web page from
         another site is refused (the MCP endpoint's Origin guard), and for
-        the explorer, a key scopes.json gives no scopes is shown nothing.
+        the explorer, a Bearer key scopes.json gives no scopes is shown
+        nothing. A request with no Bearer (a browser) is served.
         Returns an IWS reply to send, or None to carry on."""
         headers = {str(k).lower(): v for k, v in dict(action.props.get("headers", {}) or {}).items()}
         origin = headers.get("origin")
@@ -738,8 +739,12 @@ class Plugin(indigo.PluginBase):
             return {"status": 403, "headers": {"Content-Type": "application/json; charset=utf-8"},
                     "content": json.dumps({"status": "forbidden", "error": message})}
         if html:
+            # A browser never sends a Bearer on a page load: IWS admitted it
+            # by user and password or the local secret, and it is served as
+            # before 3.12.3. Only a Bearer that scopes.json gives no scopes is
+            # refused here.
             bearer = self.mcp_handler._extract_bearer(headers)
-            if not self.mcp_handler.scope_manager.has_any_scope(bearer):
+            if bearer and not self.mcp_handler.scope_manager.has_any_scope(bearer):
                 from mcp_server.mcp_handler import NO_SCOPES_MESSAGE
                 return {"status": 403, "headers": {"Content-Type": "text/html; charset=utf-8"},
                         "content": f"<h1>Forbidden</h1><p>{_html.escape(NO_SCOPES_MESSAGE)}</p>"}
@@ -844,7 +849,7 @@ class Plugin(indigo.PluginBase):
         — its description, arguments, and required fields. Useful for users,
         plugin testers, and debugging during development.
 
-        Auth: IWS bearer auth, then the MCP endpoint's Origin guard, and a key
+        Auth: IWS auth, then the MCP endpoint's Origin guard, and a Bearer key
         that scopes.json gives no scopes at all is refused, as it is for
         tools/list. Any key with a scope sees the whole page: it is read-only
         tool documentation, with no token strings or live data.

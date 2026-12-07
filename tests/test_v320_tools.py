@@ -82,6 +82,16 @@ def test_unknown_folder_is_an_error_naming_the_real_ones(lists):
     assert out["success"] is False and "Dahua Cameras" in out["error"]
 
 
+def test_a_folder_named_with_digits_is_found_by_name():
+    # Finding 72: digits that matched no folder id were never tried as a name.
+    folders = FOLDERS + [{"id": 30, "name": "2024"}]
+    lists = ListHandlers(_Provider(DEVICES, folders), logger=LOG)
+    assert lists.resolve_device_folder("2024") == (30, None)
+    assert lists.resolve_device_folder("20") == (20, None)        # an id still wins
+    fid, err = lists.resolve_device_folder("1999")
+    assert fid is None and "2024" in err
+
+
 def test_misspelt_field_is_reported_not_silently_absent(lists):
     out = devtools.list_devices(_ctx(lists), fields=["brightnesslevel"])
     assert out["fields_not_found"] == ["brightnesslevel"]

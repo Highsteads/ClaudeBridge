@@ -5,17 +5,35 @@
 #              shortened, so a cut-off result is never read as the whole one.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        23-09-2026
-# Version:     1.0
+# Version:     1.1 (07-12-2026: a failed run's output is redacted before it is cut)
 
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Optional
+
+# Set by the MCP handler: replaces every known secret value in a text. A
+# failed run's output is redacted whole BEFORE it is cut, because a secret
+# that straddles the cut would lose its end and no longer match the value the
+# dispatcher's redaction looks for.
+_failure_redactor: Optional[Callable[[str], str]] = None
+
+
+def set_failure_redactor(redactor: Optional[Callable[[str], str]]) -> None:
+    global _failure_redactor
+    _failure_redactor = redactor
 
 
 def clip_into(result: Dict[str, Any], key: str, text: str, limit: int,
-              keep: str = "head") -> None:
+              keep: str = "head", failed: bool = False) -> None:
     """Put `text` into result[key], cut to `limit` characters. When cut, add
     result[key + "_truncated"] with the full length. keep="tail" keeps the
-    end instead (a traceback's last line is the exception itself)."""
+    end instead (a traceback's last line is the exception itself). failed=True
+    (a failed run, whose output the dispatcher redacts) redacts the whole text
+    first; if that fails, the text is withheld rather than cut unredacted."""
     text = text or ""
+    if failed and _failure_redactor is not None and text:
+        try:
+            text = _failure_redactor(text)
+        except Exception:                       # noqa: BLE001
+            text = "[withheld: could not check it for credentials; see the event log]"
     if len(text) <= limit:
         result[key] = text
         return

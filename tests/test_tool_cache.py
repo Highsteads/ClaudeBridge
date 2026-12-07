@@ -141,3 +141,34 @@ def test_action_group_enable_disable_removed_from_invalidation_map():
     from mcp_server.common import tool_cache as tc
     assert "enable_action_group" not in tc._INVALIDATION_MAP
     assert "disable_action_group" not in tc._INVALIDATION_MAP
+
+
+# ── a menu item drops every cached read (finding 71) ─────────────────────────
+
+def test_a_menu_item_drops_every_cached_read():
+    from mcp_server.common.tool_cache import ToolCache
+    for menu_tool in ("execute_plugin_menu_item", "execute_client_menu_item"):
+        cache = ToolCache(default_ttl=60, logger=_LOG)
+        cache.get_or_compute("list_plugins", {}, lambda: '{"plugins": []}')
+        assert cache.invalidate_for_tool(menu_tool) == 1
+        _, hit = cache.get_or_compute("list_plugins", {}, lambda: '{"plugins": []}')
+        assert hit is False
+
+
+# ── the store has an entry limit (finding 75) ────────────────────────────────
+
+def test_the_cache_keeps_at_most_its_entry_limit_and_drops_the_oldest(monkeypatch):
+    from mcp_server.common.tool_cache import ToolCache
+    monkeypatch.setattr(ToolCache, "MAX_ENTRIES", 5)
+    cache = ToolCache(default_ttl=60, logger=_LOG)
+    for i in range(8):
+        cache.get_or_compute("search_entities", {"query": f"q{i}"}, lambda: '{"r": 1}')
+    assert len(cache._store) == 5
+    _, hit_old = cache.get_or_compute("search_entities", {"query": "q0"}, lambda: '{"r": 1}')
+    _, hit_new = cache.get_or_compute("search_entities", {"query": "q7"}, lambda: '{"r": 1}')
+    assert hit_old is False and hit_new is True
+
+
+def test_the_default_entry_limit_is_five_hundred():
+    from mcp_server.common.tool_cache import ToolCache
+    assert ToolCache.MAX_ENTRIES == 500

@@ -6,15 +6,27 @@
 #              run at a time, and a long run no longer holds the request thread.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        23-09-2026 (3.0 rewrite; the lock itself dates from 25-07-2026)
-# Version:     2.0
+# Version:     2.1 (07-12-2026: per-thread capture; a job belongs to its key)
 
 """
 Why these two tools are serialised
 ----------------------------------
-Both capture output by swapping sys.stdout / sys.stderr for a StringIO. That
-swap is global to the whole plugin process, so two overlapping runs would
-interleave, and one run's restore would point stdout at the other's dead
-buffer. So exactly one run may hold the capture at a time — the "slot" below.
+Both capture their output. Until 07-12-2026 they did it by swapping the
+process-wide sys.stdout / sys.stderr for a StringIO, which also caught what
+every other thread of the plugin host printed while a job ran. Now
+sys.stdout and sys.stderr are, once installed, a stream that sends a write
+from a job's own worker thread to that job's buffer and every other write to
+the stream it replaced (captured_output below). Output printed by a thread
+the job's code starts itself is not captured: it goes where the host's output
+goes. One run at a time is still the rule (the "slot" below), so the jobs and
+their buffers stay simple.
+
+Whose job it is
+---------------
+A job belongs to the access key that started it (set_caller, called by the
+dispatcher). Only that key can collect it; another key that is refused while
+it runs is told to wait, not to collect it, so it cannot take the first
+key's result.
 
 Why they run as jobs (3.0)
 --------------------------
@@ -40,19 +52,26 @@ The rules
   a lock, so the old failure — every later call blocking its whole budget on a
   lock an abandoned worker would never release — cannot happen.
 * A finished result is kept RESULT_TTL_SECONDS (10 minutes) for collection and
-  then dropped. It does not hold the slot: the capture was restored when the
-  worker finished, so a new run is safe as soon as the old one ends.
+  then dropped. It does not hold the slot: the worker's capture ended when it
+  finished, so a new run is safe as soon as the old one ends.
 * A worker still running after HARD_CEILING_SECONDS (30 minutes) is reported as
   wedged. Python cannot kill a thread, so it keeps the slot (its buffer is still
   live) and the advice is a plugin reload from the Indigo Plugins menu.
-* The worker restores each stream only if it is still the one it installed
-  (see the handlers), so a late finisher cannot clobber a healthy stdout.
+* Nothing is restored when a worker finishes: sys.stdout and sys.stderr stay
+  the routing streams, so a late finisher cannot clobber a healthy stdout. If
+  something else replaces sys.stdout while a run is going, what the run prints
+  after that goes to the replacement, not to the run's buffer.
 """
 
+import contextlib
+import contextvars
+import hashlib
+import io
 import secrets
+import sys
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 # The request thread is Indigo's web server thread too, so every second spent
 # waiting here is a second every dashboard stands still (measured live 24-09-2026:
@@ -68,6 +87,83 @@ RELOAD_ADVICE = ("Python cannot kill a running thread, so clearing this needs a 
 
 _now = time.monotonic   # indirection so tests can move the clock
 
+# The key making the current tool call, as a hash (never the key itself). The
+# dispatcher sets it around each call; None for a call made in-process.
+_CALLER: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("cb_caller",
+                                                                         default=None)
+
+
+def set_caller(bearer: Optional[str]) -> "contextvars.Token":
+    """Note which key is calling; returns the token to pass to reset_caller."""
+    owner = hashlib.sha256((bearer or "").encode("utf-8")).hexdigest()
+    return _CALLER.set(owner)
+
+
+def reset_caller(token: "contextvars.Token") -> None:
+    _CALLER.reset(token)
+
+
+# ── Per-thread output capture ───────────────────────────────────────────────
+
+_ROUTES = threading.local()
+_INSTALL_LOCK = threading.Lock()
+
+
+class _ThreadRoutedStream:
+    """Stands in for sys.stdout or sys.stderr. A write from a thread that is
+    running a job goes to that job's buffer; any other write goes to the
+    stream this one replaced, as if it were not here."""
+
+    def __init__(self, fallback: Any, which: str):
+        self._cb_fallback = fallback
+        self._cb_which = which
+
+    def _cb_target(self) -> Any:
+        buf = getattr(_ROUTES, self._cb_which, None)
+        return buf if buf is not None else self._cb_fallback
+
+    def write(self, text: str) -> int:
+        target = self._cb_target()
+        if target is None:                  # a host with no stdout at all
+            return len(text)
+        return target.write(text)
+
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        target = self._cb_target()
+        if target is not None and hasattr(target, "flush"):
+            target.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cb_fallback, name)
+
+
+def _install_routing() -> None:
+    """Put the routing streams in place, once (again if something replaced
+    them since)."""
+    with _INSTALL_LOCK:
+        if not isinstance(sys.stdout, _ThreadRoutedStream):
+            sys.stdout = _ThreadRoutedStream(sys.stdout, "out")
+        if not isinstance(sys.stderr, _ThreadRoutedStream):
+            sys.stderr = _ThreadRoutedStream(sys.stderr, "err")
+
+
+@contextlib.contextmanager
+def captured_output() -> Iterator[Tuple[io.StringIO, io.StringIO]]:
+    """(stdout buffer, stderr buffer) for what THIS thread prints inside the
+    block. Nothing else in the process is affected, and nothing is put back
+    afterwards that another thread could be relying on."""
+    out, err = io.StringIO(), io.StringIO()
+    _install_routing()
+    _ROUTES.out, _ROUTES.err = out, err
+    try:
+        yield out, err
+    finally:
+        _ROUTES.out = _ROUTES.err = None
+
 
 class Job:
     """One background run of execute_indigo_python or run_script."""
@@ -82,6 +178,14 @@ class Job:
         self.done = threading.Event()
         self.result: Optional[Dict[str, Any]] = None
         self.finished_at: Optional[float] = None
+        # The key that started it (a hash), or None for an in-process call.
+        self.owner: Optional[str] = _CALLER.get()
+
+    def owned_by_caller(self) -> bool:
+        """True when the key calling now started this job (or either side is
+        an in-process call, which has no key)."""
+        caller = _CALLER.get()
+        return self.owner is None or caller is None or caller == self.owner
 
     def elapsed(self) -> float:
         end = self.finished_at if self.finished_at is not None else _now()
@@ -148,12 +252,18 @@ def _busy_locked(tool: str) -> Dict[str, Any]:
             f"({job.describe()}) started at {job.started_local} and is still running after "
             f"{int(elapsed)}s, so it is treated as wedged and keeps the output capture. "
             + RELOAD_ADVICE)
-    else:
+    elif job.owned_by_caller():
         reply["error"] = (
             f"{tool} did NOT run — your code was not executed. Job {job.job_id} "
             f"({job.describe()}) has been running for {int(elapsed)}s and holds the output "
             f"capture, which only one run can use at a time. Collect it with "
             f"{job.tool}(job_id='{job.job_id}'), then try again.")
+    else:
+        reply["error"] = (
+            f"{tool} did NOT run — your code was not executed. Another access key's "
+            f"{job.tool} run has been going for {int(elapsed)}s and holds the output "
+            f"capture, which only one run can use at a time. Wait for it to finish, then "
+            f"try again. Only the key that started it can collect its result.")
     return reply
 
 
@@ -257,6 +367,10 @@ def collect(tool: str, job_id: str, wait_seconds: Any = DEFAULT_WAIT_SECONDS) ->
                 "error": (f"No job '{job_id}' — it is unknown, was already collected, or its "
                           f"result expired (results are kept for "
                           f"{RESULT_TTL_SECONDS // 60} minutes after the run finishes).")}
+    if not job.owned_by_caller():
+        return {"success": False,
+                "error": (f"Job '{job_id}' was started by another access key, and only that "
+                          f"key can collect its result.")}
     if job.tool != tool:
         return {"success": False,
                 "error": (f"Job '{job_id}' was started by {job.tool}; collect it with "

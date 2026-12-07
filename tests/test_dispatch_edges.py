@@ -14,6 +14,7 @@
 
 import json
 import logging
+import time
 
 import pytest
 
@@ -164,6 +165,60 @@ def test_a_device_id_that_is_not_a_number_is_invalid_params(tmp_path, caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
+def test_a_fault_inside_a_resource_reader_is_not_called_invalid_params(tmp_path):
+    # B6: only an id that is not a number is "Invalid params"; any other
+    # ValueError is a fault, and its text stays in the event log.
+    h = _resource_handler(tmp_path)
+
+    def boom(device_id):
+        raise ValueError("/private/path/indigo.db line 4")
+    h.data_provider.get_device = boom
+    body = _read(h, "indigo://devices/123456789")
+    assert body["error"]["code"] == -32603
+    assert "/private/path" not in json.dumps(body)
+
+
+class _Structures:
+    def __init__(self, records, failing=False, raises=None):
+        self.records, self.failing, self.raises = records, failing, raises
+
+    def get_all_structures(self, kind):
+        if self.raises:
+            raise self.raises
+        return self.records
+
+    def current_file_failing(self):
+        return self.failing
+
+    def freshness(self):
+        return {}
+
+
+def _automation_handler(tmp_path, store):
+    from mcp_server.tools.automation_detail.automation_detail_handler import (
+        AutomationDetailHandler)
+    h = _resource_handler(tmp_path)
+    h.automation_detail_handler = AutomationDetailHandler(
+        data_provider=h.data_provider, structure_store=store, logger=h.logger)
+    return h
+
+
+def test_a_trigger_missing_from_a_readable_database_is_not_found(tmp_path):
+    h = _automation_handler(tmp_path, _Structures({}))
+    assert _read(h, "indigo://triggers/123456789")["error"]["code"] == -32002
+
+
+@pytest.mark.parametrize("store", [
+    _Structures({}, failing=True),
+    _Structures({}, raises=OSError("/private/path/Indigo Prefs.indiDb unreadable")),
+])
+def test_a_database_that_cannot_be_read_is_not_called_not_found(tmp_path, store):
+    h = _automation_handler(tmp_path, store)
+    body = _read(h, "indigo://triggers/123456789")
+    assert body["error"]["code"] == -32603
+    assert "/private/path" not in json.dumps(body)
+
+
 def test_a_device_that_exists_is_read(tmp_path):
     body = _read(_resource_handler(tmp_path), "indigo://devices/123456789")
     assert json.loads(body["result"]["contents"][0]["text"])["name"] == "Hall Lamp"
@@ -192,6 +247,23 @@ def test_a_made_up_session_id_does_not_get_a_bucket_of_its_own(tmp_path):
                            {"mcp-session-id": f"made-up-{i}"} if not h._sessions else {}))
         codes.append(body.get("error", {}).get("code"))
     assert codes[:3] == [None, None, None] and codes[3:] == [-32099, -32099]
+
+
+def test_a_new_session_does_not_reset_a_keyless_callers_limit(tmp_path):
+    # initialize is free, so a caller with no key that took a fresh session
+    # for each call used to get a fresh bucket each time.
+    h = _handler(tmp_path, scopes=None, per_minute=3,
+                 tools={"list_devices": _tool(lambda **kw: "[]")})
+    codes = []
+    for i in range(6):
+        sid = _post(h, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": MCPHandler.PROTOCOL_VERSION}},
+                    {})["headers"]["Mcp-Session-Id"]
+        body = _body(_post(h, {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                               "params": {"name": "list_devices", "arguments": {}}},
+                           {"mcp-session-id": sid}))
+        codes.append(body.get("error", {}).get("code"))
+    assert codes[:3] == [None, None, None] and codes[3:] == [-32099] * 3
 
 
 @pytest.mark.parametrize("method, params", [
@@ -264,3 +336,37 @@ def test_a_key_with_scopes_still_lists_the_tools(tmp_path):
     assert [t["name"] for t in body["result"]["tools"]] == ["list_devices"]
     body = _body(_post(h, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, _auth(EMPTY)))
     assert body["error"]["message"] == NO_SCOPES_MESSAGE
+
+
+# B2: one key is shared by every client window, so the per-key cap is high,
+# and past it the least recently used goes: a session used in the last hour
+# outlives one idle for longer, whatever order they were made in.
+def test_a_key_may_hold_two_hundred_sessions(tmp_path):
+    h = _handler(tmp_path, scopes=None)
+    assert MCPHandler.SESSION_MAX_PER_KEY == 200
+    owners = []
+    for _ in range(201):
+        resp = _post(h, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": MCPHandler.PROTOCOL_VERSION}}, _auth(READ))
+        owners.append(resp["headers"]["Mcp-Session-Id"])
+    assert owners[1] in h._sessions and owners[0] not in h._sessions
+    assert len(h._sessions) == 200
+
+
+def test_past_the_cap_a_session_used_in_the_last_hour_outlives_an_idle_one(tmp_path):
+    h = _handler(tmp_path, scopes=None)
+    h._session_max_per_key = 3
+
+    def init():
+        resp = _post(h, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": MCPHandler.PROTOCOL_VERSION}}, _auth(READ))
+        return resp["headers"]["Mcp-Session-Id"]
+
+    first, second, third = init(), init(), init()
+    now = time.time()
+    h._sessions[first]["last_seen"] = now - 60          # oldest made, used a minute ago
+    h._sessions[second]["last_seen"] = now - 2 * 3600   # idle two hours
+    h._sessions[third]["last_seen"] = now - 120
+    newest = init()
+    assert second not in h._sessions
+    assert {first, third, newest} <= set(h._sessions)
