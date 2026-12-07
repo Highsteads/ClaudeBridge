@@ -95,10 +95,27 @@ _TOO_SLOW_GROUPED = ("the regex pattern has a repeat whose length can vary (*, +
 _TOO_SLOW_ROW = ("the regex pattern has too many repeats whose length can vary (*, +, ? "
                  "or {m,n}) one after another, which can take seconds to run; use fewer, "
                  "or anchor them with a fixed character after each, as in [a-z]+ ")
+_TOO_SLOW_BRANCHES = ("the regex pattern has too many alternatives one after another, such as "
+                      "(a|b|c)(a|b|c), and each | multiplies the ways the text can be taken, "
+                      "which can take seconds to run; use fewer, or write a choice of single "
+                      "characters as a class, such as [abc]")
+_SLOW_ALTERNATIVES = (f"a choice of single characters, such as (a|b|c), may list at most "
+                      f"{REGEX_MAX_SLOW_MEMBERS} characters beyond U+FFFF (emoji and the like), "
+                      "because each one is tested in turn for every character searched")
+
+_SLOW_EITHER = (f"a class, or a choice of single characters such as (a|b|c), may list at most "
+                f"{REGEX_MAX_SLOW_MEMBERS} characters or ranges beyond U+FFFF (emoji and the "
+                "like), because each one is tested in turn for every character searched")
 
 
 class _Refused(Exception):
     """Raised inside the walk with the reason a pattern is refused."""
+
+
+class _TooManySlowMembers(_Refused):
+    """A class with too many members above U+FFFF. Python's parser also folds
+    single-character alternatives, (a|b|c), into a class, so the reply is
+    worded for what the pattern shows (_regex_problem)."""
 
 
 def _single_char_matcher(item, state):
@@ -201,8 +218,10 @@ def _char_cost(item, icase) -> int:
     one plain test. The engine keeps a class's members up to U+FFFF in a
     table, one look-up however many there are, and \\d \\s \\w cost about
     the same (measured). A member above U+FFFF cannot go in the table, so the
-    engine tries each such character or range in turn, and twice under (?i)
-    (as the character's lower case, then its upper case). So a class may list
+    engine tries each such character or range in turn. Under (?i) each is
+    charged twice: the engine lowers the character searched once, and a
+    member costs one compare (a range a compare and an upper-case look-up),
+    so twice is a safe over-estimate. So a class may list
     at most REGEX_MAX_SLOW_MEMBERS of them, and each is charged."""
     if str(item[0]) != "IN":
         return 1
@@ -214,7 +233,7 @@ def _char_cost(item, icase) -> int:
         elif name == "RANGE" and member[1] > 0xFFFF:
             slow += 1
     if slow > REGEX_MAX_SLOW_MEMBERS:
-        raise _Refused(f"a class may list at most {REGEX_MAX_SLOW_MEMBERS} characters or "
+        raise _TooManySlowMembers(f"a class may list at most {REGEX_MAX_SLOW_MEMBERS} characters or "
                        "ranges beyond U+FFFF (emoji and the like), because each one is "
                        "tested in turn for every character searched")
     return 1 + slow * (2 if icase else 1)
@@ -266,6 +285,8 @@ def _cost(items, state, scoped, seen, icase=None):
                 a_ways, a_work = _cost(alt, state, scoped, seen, icase)
                 i_ways, i_work = _cap(i_ways + a_ways), _cap(i_work + a_work)
             i_work = max(i_work, 1)
+            if i_ways > 1:
+                seen.add("branched")
         else:                           # MAX_REPEAT or MIN_REPEAT
             low, high, body = arg
             open_ended = high is _re_parser.MAXREPEAT
@@ -294,13 +315,15 @@ def _cost(items, state, scoped, seen, icase=None):
                 inner: set = set()
                 b_ways, b_work = _cost(body, state, scoped, inner, icase)
                 seen |= inner
-                if "varying" in inner:
-                    seen.add("grouped")
                 if b_ways > 1 and top > 1:
                     seen.add("nested")
                 entries = _geometric(b_ways, 0, top - 1)
                 i_work = _cap(entries * max(b_work, 1) + 1)
                 i_ways = _geometric(b_ways, low, top)
+                # Blamed only when the group itself can leave in more than
+                # one way: (\d+\.){3} leaves in one and costs nothing extra.
+                if "varying" in inner and i_ways > 1:
+                    seen.add("grouped")
             if top - low >= 1:
                 seen.add("varying")
         work = _cap(work + ways * i_work)
@@ -345,12 +368,23 @@ def _regex_problem(pattern: Any) -> Optional[str]:
     seen: set = set()
     try:
         _ways, work = _cost(tree, tree.state, False, seen)
+    except _TooManySlowMembers as why:
+        # The parser folds (a|b|c) into a class and leaves no trace of which
+        # was written, so the reply goes by the text: a class, a choice, or,
+        # when the pattern holds both a [ and a |, a reply that names both.
+        if "|" not in pattern:
+            return str(why)
+        return _SLOW_EITHER if "[" in pattern else _SLOW_ALTERNATIVES
     except _Refused as why:
         return str(why)
     if work > REGEX_MAX_WORK:
         if "grouped" in seen:
             return _TOO_SLOW_GROUPED
-        return _TOO_SLOW_NESTED if "nested" in seen else _TOO_SLOW_ROW
+        if "nested" in seen:
+            return _TOO_SLOW_NESTED
+        if "branched" in seen and "varying" not in seen:
+            return _TOO_SLOW_BRANCHES
+        return _TOO_SLOW_ROW
     # Compiled only once the pattern is known to be cheap, so a huge count
     # or a slow shape never reaches the compiler.
     try:

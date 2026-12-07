@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.12.9
+**Version:** 3.12.10
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,14 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.10 (2026-12-07)
+Wording only, from the audit of 3.12.9, and a mend to the tests. No filter is allowed or refused differently: 62,107 patterns were checked against 3.12.9 and every one got the same answer.
+
+- **A refused filter names its real cause.** A pattern such as `^(\d+\.){3}\d+ .*kitchen.*light` was told its group was at fault when the row of `.*` after it was. A row of alternatives such as `(a|a|a)(a|a|a)...` was told it had too many repeats, and nine emoji written as `(a|b|c...)` were told about a class. Each now gets a message of its own.
+- **The tests pass on GitHub again.** The run for 3.12.9 failed 14 tests there and none here, because GitHub had a newer pytest that undoes a patch on the stand-in `indigo` by deleting it. The stand-in now survives that, and a guard test does the same delete by hand. The plugin itself was not at fault.
+
+Still 75 tools: 34 read, 20 write, 21 admin.
+
 ### 3.12.9 (2026-12-07)
 One mend to the pattern check, from the audit of 3.12.8. This is the release that carries 3.12.4 to 3.12.8, none of which went out by itself.
 
@@ -71,18 +79,6 @@ The pattern check on `state_filter` rebuilt, with the mends the audit of 3.12.7 
 - **A webhook URL pasted with a space or newline on the end is trimmed**, where 3.12.7 refused it. A masked URL in the log keeps its host name readable.
 
 Still 75 tools: 34 read, 20 write, 21 admin.
-
-### 3.12.7 (2026-12-07)
-The mends the audit of 3.12.6 asked for. It was not released by itself and went out with 3.12.9.
-
-- **The pattern check on `state_filter` is tighter again.** 3.12.6 could still be beaten by a pattern under `(?i)` or inside a flag group such as `(?i:…)`, or one followed by a letter beyond Latin-1, and such a pattern could take seconds on one value. A repeat is now counted in full unless the check can prove that nothing matches both it and what follows. The cost is that a few harmless patterns are refused under `(?i)`, an IP address pattern among them. Everyday filters such as `(?i)motion`, `.*door.*` and `Bed(room)? \d` work as before.
-- **The proxy no longer resends a tool call that changes something.** After a dropped connection it used to send the call again, which could send a device command twice. A call now goes out once, on a fresh connection, and if the connection drops afterwards the reply says the call may or may not have run. A read-only tool may still be asked again.
-- **A dotfile that is a link stays a link.** Client set-up in 3.12.6 would have replaced a linked `~/.mcp.json` or `~/.claude/settings.json` with a plain file. It now follows the link and writes the real file.
-- **A webhook URL can no longer reach the log through an error.** A URL with a space or control character is refused when the webhook is created, and every delivery error has the URL masked before it is logged or stored.
-- **A webhook saved with a long dwell keeps working.** 3.12.6 would have skipped a stored webhook whose dwell was over the new seven-day limit. The limit now applies to new webhooks only, and `webhook_list` marks the old one.
-- **The tests cannot read a live install by accident.** One test still read the house's database without the switch. A test that opens a file under the Indigo folder without `CLAUDEBRIDGE_LIVE_TESTS=1` now fails, as long as it does so in the test process itself.
-
-Still 75 tools, 34 of them read-only.
 
 ## Authors & licence
 

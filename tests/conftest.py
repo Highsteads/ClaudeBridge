@@ -16,6 +16,7 @@ import os
 import sys
 import types
 from unittest.mock import MagicMock
+from unittest.mock import _deleted as _MOCK_DELETED
 
 import pytest
 
@@ -36,6 +37,46 @@ PACKAGES      = os.path.join(os.path.dirname(SERVER_PLUGIN), "Packages")
 for _p in (PACKAGES, SERVER_PLUGIN):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
+
+
+class StubMock(MagicMock):
+    """The mock every part of the stub ``indigo`` is made of.
+
+    pytest 9.2's ``monkeypatch`` undoes a ``setattr`` by deleting the name
+    when it was not in the object's ``__dict__`` before the patch. A child a
+    MagicMock hands out through ``__getattr__`` is not in ``__dict__``, and on
+    a plain MagicMock a delete marks the name gone for good, so every later
+    test that reads ``indigo.server.getPlugin`` gets AttributeError. The run
+    on GitHub failed for 3.12.9 this way (14 tests) while pytest 9.0 here
+    passed. On this class a delete puts back the child that was there before
+    the patch, or forgets the name, so the next read works either way.
+    Children are made of the same class, so it holds at any depth.
+    So ``del`` on a stub part never makes a name vanish: a test that needs
+    ``indigo`` to lack something deletes it from ``sys.modules["indigo"]``
+    itself, or swaps in an object of its own. Magic methods patched straight
+    onto a stub part are not covered.
+    Guard: tests/test_harness_patch_restore.py.
+    """
+
+    def __setattr__(self, name, value):
+        # A mock given as the patch is adopted as the child and replaces the
+        # one that was there, so the earlier child is noted here, before the
+        # patch lands. Without this an undo by delete would put the patch
+        # itself back, and it would leak into every later test (audit I).
+        children = self.__dict__.get("_mock_children")
+        if children is not None and name not in self.__dict__:
+            earlier = children.get(name)
+            if earlier is not None and earlier is not _MOCK_DELETED:
+                self.__dict__.setdefault("_stub_before_patch", {})[name] = earlier
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        earlier = self.__dict__.get("_stub_before_patch", {}).pop(name, None)
+        super().__delattr__(name)
+        if earlier is not None:
+            self._mock_children[name] = earlier
+        else:
+            self._mock_children.pop(name, None)
 
 
 def _install_indigo_stub() -> None:
@@ -76,7 +117,7 @@ def _install_indigo_stub() -> None:
                  # reason.
                  "kHvacMode", "kFanMode", "thermostat", "dimmer", "device",
                  "actionGroups", "triggers", "schedules"):
-        setattr(ind, attr, MagicMock())
+        setattr(ind, attr, StubMock())
     sys.modules["indigo"] = ind
 
 

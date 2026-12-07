@@ -13,10 +13,12 @@
 #              The grammar includes classes of characters above U+FFFF, which
 #              the engine tests one by one, and each pattern is also timed on
 #              runs of the last thing each of its classes lists (audit G1).
+#              Each branch of the charge, and which refusal is worded how, has a
+#              test that fails when that branch is broken (audit H).
 #              Set CLAUDEBRIDGE_REGEX_SOAK=1 for a run five times bigger.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     2.1
+# Version:     2.2
 
 import os
 import random
@@ -414,6 +416,84 @@ def test_a_repeat_inside_an_optional_group_is_named_with_a_way_round(pattern):
 @pytest.mark.parametrize("pattern", [r"^-?[\d.]+$", r"^[\d,]+$", r"^[A-Za-z ]+$"])
 def test_the_ways_round_the_refusal_suggests_are_allowed(pattern):
     assert regex_problem(pattern) is None
+
+
+@pytest.mark.parametrize("pattern", [r"^(\d+\.){3}\d+ .*kitchen.*light",
+                                     r"(\d{1,2}:){2}\d{2}.*on.*off",
+                                     r"(\d{1,3}\.){3}\d{1,3}.*x.*y"])
+def test_a_group_that_leaves_one_way_is_not_blamed_for_a_row_of_repeats(pattern):
+    # The group is an accepted filter by itself; the two .* are the cost (H1).
+    why = regex_problem(pattern)
+    assert why and "one after another" in why
+    assert "inside a group" not in why
+
+
+@pytest.mark.parametrize("pattern", ["(a|a|a)" * 11 + "!", "(|||)" * 19 + "!",
+                                     "(.|.|.)" * 9 + "!"])
+def test_a_row_of_alternatives_is_refused_for_its_alternatives(pattern):
+    why = regex_problem(pattern)
+    assert why and "alternatives one after another" in why and "|" in why
+    assert "repeats whose length can vary" not in why
+
+
+def test_nine_astral_alternatives_are_not_called_a_class():
+    # The parser folds single-character alternatives into a class; the reply
+    # names what was written.
+    nine = _cased_astral(9)
+    why = regex_problem("(?:" + "|".join(nine) + ")x")
+    assert why and "at most 8" in why and "a class" not in why and "|" in why
+    assert "a class may list" in regex_problem("[" + nine + "]x")
+
+
+def test_a_row_of_two_way_alternatives_is_refused_for_its_alternatives():
+    # Two ways is already more than one (audit I, M8).
+    why = regex_problem("(ab|cd)" * 14 + "!")
+    assert why and "alternatives one after another" in why
+
+
+def test_alternatives_beside_a_row_of_varying_repeats_blame_the_repeats():
+    # One choice of two is not the cost here; the four .* are (audit I, M6).
+    why = regex_problem("(ab|cd)" + ".*" * 4 + "!")
+    assert why and "repeats whose length can vary" in why
+    assert "alternatives one after another" not in why
+
+
+@pytest.mark.parametrize("prefix", ["\\[", "[a]"])
+def test_a_bracket_beside_nine_astral_alternatives_names_both_forms(prefix):
+    # The parser leaves no trace of which was written, so with a [ and a | in
+    # the text the reply names both rather than guess (audit I, defect 2).
+    why = regex_problem(prefix + "(?:" + "|".join(_cased_astral(9)) + ")x")
+    assert why and "a class, or a choice of single characters" in why and "at most 8" in why
+
+
+# ── Branches of the charge each pinned by a test (audit H, H2) ──────────────
+
+def test_a_range_straddling_u_ffff_is_charged_as_beyond_it():
+    ranges = "".join(chr(0xFF00 + i) + "-" + chr(0x10010 + i) for i in range(9))
+    assert "at most 8" in regex_problem("[" + ranges + "]x")
+    item = list(sf._re_parser.parse("[" + ranges[:-3] + "]"))[0]
+    assert sf._char_cost(item, False) == 9
+
+
+def test_a_delimited_scan_is_charged_per_character_test():
+    # [8 astral]{0,200}! is proved delimited; each of its 201 tests costs 9.
+    cls = "[" + ASTRAL_8 + "]{0,200}!"
+    assert regex_problem(".{0,4}" + cls) is None
+    assert regex_problem(".{0,5}" + cls) is not None
+
+
+def test_a_scoped_case_flag_reaches_an_alternation_and_a_repeated_body():
+    cls = "[" + ASTRAL_8 + "]{5}"
+    for shape in (".{0,99}(?:x|%s)$", ".{0,99}(?:%sx){1}$"):
+        plain = shape % cls
+        assert regex_problem(plain) is None, plain
+        assert regex_problem("(?i:" + plain + ")") is not None, plain
+        assert regex_problem("(?i)" + plain) is not None, plain
+
+
+def test_what_a_repeated_group_finds_inside_it_reaches_the_refusal():
+    why = regex_problem("(?:x(?:a|ab){16}b){1}!")
+    assert why == sf._TOO_SLOW_NESTED
 
 
 def test_only_the_first_200_characters_of_a_long_value_are_searched():
