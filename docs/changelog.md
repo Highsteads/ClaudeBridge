@@ -10,11 +10,23 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.7 (2026-12-07)
+The mends the audit of 3.12.6 asked for. This is the release that carries 3.12.4, 3.12.5 and 3.12.6, none of which went out by itself.
+
+- **The pattern check on `state_filter` is now sound.** 3.12.6 could still be beaten by a pattern under `(?i)` or inside a flag group such as `(?i:…)`, or one followed by a letter beyond Latin-1, and such a pattern could take seconds on one value. A repeat is now counted in full unless the check can prove that nothing matches both it and what follows. The cost is that a few harmless patterns are refused under `(?i)`, an IP address pattern among them. Everyday filters such as `(?i)motion`, `.*door.*` and `Bed(room)? \d` work as before.
+- **The proxy never sends a tool call twice.** After a dropped connection it used to send the call again, which could send a device command twice. A call now goes out once, on a fresh connection, and if the connection drops afterwards the reply says the call may or may not have run. A read-only tool may still be asked again.
+- **A dotfile that is a link stays a link.** Client set-up in 3.12.6 would have replaced a linked `~/.mcp.json` or `~/.claude/settings.json` with a plain file. It now follows the link and writes the real file.
+- **A webhook URL can no longer reach the log through an error.** A URL with a space or control character is refused when the webhook is created, and every delivery error has the URL masked before it is logged or stored.
+- **A webhook saved with a long dwell keeps working.** 3.12.6 would have skipped a stored webhook whose dwell was over the new seven-day limit. The limit now applies to new webhooks only, and `webhook_list` marks the old one.
+- **The tests cannot read a live install by accident.** One test still read the house's database without the switch. Any test that opens a file under the Indigo folder without `CLAUDEBRIDGE_LIVE_TESTS=1` now fails.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.6 (2026-12-07)
-Last numbered batch from the December review: webhooks, other plugins' tools, the proxy, client set-up and start-up, with the mends the audit of 3.12.5 asked for. 3.12.4 and 3.12.5 went out with this release, not by themselves.
+Last numbered batch from the December review: webhooks, other plugins' tools, the proxy, client set-up and start-up, with the mends the audit of 3.12.5 asked for. It was not released by itself: 3.12.4, 3.12.5 and this one went out with 3.12.7.
 
 - **An error in a thread a script starts comes back in the reply.** 3.12.5 returned what such a thread printed but lost its traceback. A thread pool kept between runs now sends each run's output to that run, and a pool task's output follows the run that handed it over.
-- **The pattern check on `state_filter` now holds.** 3.12.4 refused nested repeats, but a row of repeats could still take seconds on one value. A pattern may not chain repeats of varying length whose possible lengths multiply past 500, so one `.*` in the middle is fine and two are refused: `.*door.*` works, `.*kitchen.*light` does not. A saved webhook that uses a refused pattern is flagged when it loads.
+- **The pattern check on `state_filter` is tighter.** 3.12.4 refused nested repeats, but a row of repeats could still take seconds on one value. A pattern may not chain repeats of varying length whose possible lengths multiply past 500, so one `.*` in the middle is fine and two are refused: `.*door.*` works, `.*kitchen.*light` does not. A saved webhook that uses a refused pattern is flagged when it loads.
 - **Webhooks.** A webhook's URL is shown in full only in the reply that creates it, and by scheme and host everywhere else. What a webhook sends is checked for credentials first. A dwell condition looks at the device again before it sends. Deleting a device or variable switches off the webhooks that watched it. `webhook_create` says in plain words why it refused, and refuses conditions that can never fire.
 - **Deleting a variable says what goes with it**, as deleting a device does since 3.12.5: the refusal names the triggers watching it and the reply lists what went.
 - **Another plugin's tool that runs past its time limit** replies `status: "running"` with a `call_id`, and the change log records the late outcome, where the call used to be reported as failed while it carried on.
@@ -22,14 +34,14 @@ Last numbered batch from the December review: webhooks, other plugins' tools, th
 - **On and off wait half a second for the device to confirm**, as before 3.12.5, not a full second. A plugin action that hangs no longer queues every later action to that plugin: after two seconds a later call is told the plugin is still busy.
 - **Client set-up.** The Claude Code settings entry is added once, and if you remove it the plugin does not put it back. The dotfiles are replaced in one step and keep their permissions. A start that cannot read a key keeps the key the deployed proxy already has. An https entry keeps the certificate's host name, and an IPv6 address gets its brackets.
 - **The proxy** waits through a 404 or 502 while the plugin restarts, so a plugin that really is disabled takes up to 45 seconds to be reported. It answers malformed input with a proper JSON-RPC error and reads the key again once after a 401. A 5xx reply to a call that changes something says the call may still have run.
-- **Start-up and settings.** A healthy start logs one line saying how many tools are served and where. A Configure save with warnings says how many, where it used to say "successfully", and names any device dropped from the confirm list. The clean-up of retired settings removes only the 18 keys it knows and logs their names.
+- **Start-up and settings.** A healthy start ends with a line saying how many tools are served and where. A Configure save with warnings says how many, where it used to say "successfully", and names any device dropped from the confirm list. The clean-up of retired settings removes only the 18 keys it knows and logs their names.
 - **`home_status` says "unit unknown"** for a power figure whose unit it cannot tell, where it guessed watts. `energy_history` leaves out today's figures when it cannot date them and says why.
 - **The live tests are opt-in.** The suite no longer calls a running Claude Bridge unless `CLAUDEBRIDGE_LIVE_TESTS=1` is set.
 
 Still 75 tools, 34 of them read-only.
 
 ### 3.12.5 (2026-12-07)
-Fourth batch from the December review, with the mends the audit of 3.12.4 asked for. It was not released by itself: 3.12.4 and this one went out with 3.12.6.
+Fourth batch from the December review, with the mends the audit of 3.12.4 asked for. It was not released by itself and went out with 3.12.7.
 
 - **What a script prints from a thread it starts reaches the reply again.** 3.12.4 captured only the run's own thread and lost the rest. A thread started by the run now inherits its capture, and another plugin thread's output still stays out.
 - **Masking reaches Indigo's own containers.** A password nested inside a device's settings was skipped, because Indigo's dictionaries and lists are not Python's. A login inside a URL (`user:pass@`), a cookie, a one-time code and a value held as bytes are masked too.
@@ -47,7 +59,7 @@ Fourth batch from the December review, with the mends the audit of 3.12.4 asked 
 Still 75 tools, 34 of them read-only.
 
 ### 3.12.4 (2026-12-07)
-Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up. It was not released by itself and went out with 3.12.6.
+Third batch from the December review, with what the audits of 3.12.2 and 3.12.3 turned up. It was not released by itself and went out with 3.12.7.
 
 - **The tool explorer opens in a browser again.** 3.12.3 refused it on any install with a `scopes.json`, because a browser sends no key. It now refuses only a key that has no scopes.
 - **A key may hold 200 sessions**, up from the 32 of 3.12.3, which was too few for a house that runs many assistants on one key. Past 200 the one unused for longest goes. Callers with no key share one rate-limit count, so opening a new session no longer brings a fresh allowance.

@@ -209,10 +209,13 @@ back-reference. It also refuses a pattern with too many repeats of varying lengt
 or `{m,n}`) one after another: it multiplies together how many lengths each one can take, and
 refuses the pattern when that comes to more than 500. A repeat at the very end of the pattern does
 not count, and a repeat of one kind of character followed by a character it cannot match (`[a-z]+ `
-or `colou?r`) counts as two. In practice one `.*` in the middle of a pattern is fine and two are
-refused, so `.*door.*` works and `.*kitchen.*light` does not. A test generates thousands of
-patterns just inside this rule and times each against awkward 200-character values; none takes
-50 milliseconds.
+or `colou?r`) counts as two. That discount is given only when the check can prove the two never
+match the same character, letters beyond the Latin alphabet included: under `(?i)`, inside a group
+that sets a flag such as `(?i:...)` or `(?s:...)`, or with a class too wide to check, the repeat
+counts in full. In practice one `.*` in the middle of a pattern is fine and two are refused, so
+`.*door.*` works and `.*kitchen.*light` does not. A test generates thousands of patterns just
+inside this rule, with and without flags, and times each against awkward 200-character values,
+ordinary English and text in other alphabets among them. None takes 50 milliseconds.
 
 When `execute_indigo_python` or `run_script` fails, the reply keeps its traceback, output and
 error text, so Claude can see what went wrong without going to the event log. Any credential
@@ -371,4 +374,4 @@ state no longer matches or the device is gone. Those waits live in memory: a plu
 **Reload** drops any that were running, and they start again at the next change. Deleting a
 device or variable switches off every webhook that watched it, with a warning naming each one.
 A webhook the dispatcher switches off after repeated failed sends is logged when it happens, and
-**Plugins → Claude Bridge → Re-enable webhooks** turns it back on.
+**Plugins → Claude Bridge → Re-enable Quarantined Event Webhooks** turns it back on.

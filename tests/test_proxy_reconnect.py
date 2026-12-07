@@ -98,10 +98,12 @@ def _run(capsys, msg):
     return json.loads(out) if out else None
 
 
-def test_remote_disconnected_on_reused_is_retried_once(capsys):
-    # Stale keep-alive surfaces at getresponse() as RemoteDisconnected (zero bytes
-    # back -> not processed). v1.4 must retry on a fresh conn for a tools/call AND
-    # the tool must execute exactly once.
+def test_a_read_only_tool_is_retried_once_after_a_reused_connection_drops(capsys):
+    # Stale keep-alive surfaces at getresponse() as RemoteDisconnected. A tool
+    # the last tools/list marked readOnlyHint may be sent again on a fresh
+    # connection (v1.12); a second send of it changes nothing.
+    proxy._read_only_tools.clear()
+    proxy._read_only_tools.add("home_status")
     proxy._connection = FakeConnection("localhost", 8176, 300)
     proxy._last_exchange = time.monotonic()           # not idle, so no proactive drop
     proxy.session_id = "S"
@@ -109,8 +111,27 @@ def test_remote_disconnected_on_reused_is_retried_once(capsys):
     EXCHANGES.append({"on_getresponse": _result({"ok": True}, 1)})
     r = _run(capsys, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                       "params": {"name": "home_status", "arguments": {}}})
+    proxy._read_only_tools.clear()
     assert r["result"] == {"ok": True}
-    assert PROCESSED == ["tools/call"]                # executed exactly once
+    assert PROCESSED == ["tools/call"]
+
+
+def test_a_tool_not_known_read_only_is_sent_once_on_a_fresh_connection(capsys):
+    # Audit E6: a server can run a call and then drop the connection without
+    # a reply, so a tools/call that is not read-only never goes on a reused
+    # connection and is never sent a second time (v1.12).
+    proxy._read_only_tools.clear()
+    reused = FakeConnection("localhost", 8176, 300)
+    proxy._connection = reused
+    proxy._last_exchange = time.monotonic()           # not idle
+    proxy.session_id = "S"
+    EXCHANGES.append({"on_getresponse": RD("closed")})
+    EXCHANGES.append({"on_getresponse": _result({"ok": True}, 1)})
+    r = _run(capsys, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "device_control", "arguments": {}}})
+    assert reused in CLOSED                           # not used for the call
+    assert len(EXCHANGES) == 1                        # one request went out, not two
+    assert "may or may not have run" in r["error"]["message"]
 
 
 def test_proactive_idle_reconnect_drops_stale_connection(capsys):

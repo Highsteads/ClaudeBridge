@@ -16,6 +16,7 @@ leak through a tool result or the admin web page. Only the on-disk store calls
 """
 
 import secrets
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -32,6 +33,9 @@ QUARANTINE_AFTER = 5
 # Longest dwell a subscription may ask for (7 days). threading.Timer dies on a
 # value past TIMEOUT_MAX, and a dwell of weeks is a mistake anyway.
 MAX_DWELL_SECONDS = 7 * 24 * 3600
+# A webhook stored before that limit keeps the dwell it was made with (audit
+# E5): only a value no timer can hold is refused when the store is read.
+STORED_MAX_DWELL_SECONDS = int(threading.TIMEOUT_MAX)
 
 
 def optional_whole_number(value: Any, name: str, minimum: int = 1,
@@ -131,6 +135,11 @@ class Subscription:
             problem = self.conditions_problem()
             if problem:
                 d["conditions_problem"] = problem
+            if self.duration_seconds is not None and self.duration_seconds > MAX_DWELL_SECONDS:
+                d["dwell_note"] = (f"This webhook was made before the {MAX_DWELL_SECONDS}-second "
+                                   f"(7-day) limit on duration_seconds and keeps its "
+                                   f"{self.duration_seconds} seconds. A new webhook may ask "
+                                   f"for 7 days at most.")
         return d
 
     def conditions_problem(self) -> Optional[str]:
@@ -173,7 +182,7 @@ class Subscription:
             auth_token=d.get("auth_token", ""),
             verify_ssl=bool(d.get("verify_ssl", True)),
             duration_seconds=optional_whole_number(d.get("duration_seconds"), "duration_seconds",
-                                                  maximum=MAX_DWELL_SECONDS),
+                                                  maximum=STORED_MAX_DWELL_SECONDS),
             max_fires=optional_whole_number(d.get("max_fires"), "max_fires"),
             max_body_bytes=int(d.get("max_body_bytes", DEFAULT_MAX_BODY_BYTES)),
             description=d.get("description", ""),

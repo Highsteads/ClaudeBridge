@@ -24,6 +24,7 @@ Original ClaudeBridge implementation, stdlib only (ipaddress, socket, urllib.par
 """
 
 import ipaddress
+import re
 import socket
 from typing import List, Optional, Sequence, Set
 from urllib.parse import urlsplit
@@ -50,6 +51,37 @@ def display_url(url: str) -> str:
         return out
     except Exception:
         return "<unreadable URL>"
+
+
+def scrub_url(text: str, url: str) -> str:
+    """`text` (an error message, say) with every piece of `url` that could
+    carry a credential - the whole URL, its path and its query, as written
+    and as Python would quote them - replaced by display_url's mask. An
+    error raised while sending can quote the URL whatever its cause, and
+    for many receivers the path is the key."""
+    text = str(text)
+    try:
+        p = urlsplit(str(url))
+    except Exception:
+        return text.replace(str(url), "<URL>") if url else text
+    pieces = {str(url), p.path + ("?" + p.query if p.query else ""), p.path, p.query,
+              p.fragment, p.netloc + p.path, p.path.lstrip("/")}
+    # Each path segment and query value on its own too, as an error may quote
+    # only part of the request line. Short ones ("v1", "id") stay readable.
+    for part in re.split(r"[/?&=#]", p.path + "?" + p.query + "#" + p.fragment):
+        if len(part) >= 4:
+            pieces.add(part)
+    forms = set()
+    for piece in pieces:
+        if not piece or piece == "/":
+            continue
+        forms.add(piece)
+        forms.add(repr(piece)[1:-1])                      # as repr() quotes it
+        forms.add(piece.encode("unicode_escape").decode("ascii"))
+    for form in sorted(forms, key=len, reverse=True):
+        if len(form) > 1:
+            text = text.replace(form, "/***" if form != str(url) else display_url(url))
+    return text
 
 
 class EgressDenied(Exception):
@@ -228,6 +260,11 @@ def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddr
         p.port
     except ValueError:
         raise EgressDenied("the URL's port is not a number from 1 to 65535") from None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in str(url)):
+        # http.client refuses these at send time with an error that quotes
+        # the path, which is often the receiver's key (audit E4).
+        raise EgressDenied("the URL holds a space or a control character; "
+                           "percent-encode it")
     try:
         (p.path + p.query).encode("ascii")
     except UnicodeEncodeError:

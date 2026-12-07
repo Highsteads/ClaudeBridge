@@ -83,6 +83,63 @@ def _install_indigo_stub() -> None:
 _install_indigo_stub()
 
 
+# ── The house is out of bounds unless asked for ──────────────────────────────
+# An audit hook notes every open, directory listing, glob and SQLite connect
+# under the Perceptive Automation folder while a test runs. Unless
+# CLAUDEBRIDGE_LIVE_TESTS=1, a test that touched one fails, so no ordinary run
+# can read the house's database, logs, secrets or installed plugins (audit E8).
+# A scratch folder never lies under it, so nothing legitimate is caught.
+
+HOUSE_ROOT = "/Library/Application Support/Perceptive Automation"
+_HOUSE_PREFIX = HOUSE_ROOT.lower() + "/"
+_HOUSE_EVENTS = {"open", "os.listdir", "os.scandir", "glob.glob", "sqlite3.connect",
+                 "os.chdir", "shutil.copyfile", "shutil.copytree"}
+_HOUSE_TOUCHES = []
+_HOUSE_WATCH = {"on": False}
+
+
+def _house_hook(event, args):
+    if not _HOUSE_WATCH["on"] or event not in _HOUSE_EVENTS or not args:
+        return
+    path = args[0]
+    if isinstance(path, int) or path is None:
+        return
+    try:
+        text = os.fsdecode(path)
+    except TypeError:
+        return
+    if event == "sqlite3.connect" and text.startswith("file:"):
+        text = text[5:].split("?", 1)[0]
+        text = "/" + text.lstrip("/") if text.startswith("//") else text
+    full = os.path.abspath(text).lower()
+    if full == _HOUSE_PREFIX[:-1] or full.startswith(_HOUSE_PREFIX):
+        _HOUSE_TOUCHES.append(f"{event} {text}")
+
+
+sys.addaudithook(_house_hook)
+
+
+def live_tests_switched_on() -> bool:
+    return os.environ.get("CLAUDEBRIDGE_LIVE_TESTS") == "1"
+
+
+@pytest.fixture(autouse=True)
+def _house_untouched():
+    if live_tests_switched_on():
+        yield
+        return
+    start = len(_HOUSE_TOUCHES)
+    _HOUSE_WATCH["on"] = True
+    try:
+        yield
+    finally:
+        _HOUSE_WATCH["on"] = False
+    touched = _HOUSE_TOUCHES[start:]
+    if touched:
+        pytest.fail("this test read the house's own files without "
+                    f"CLAUDEBRIDGE_LIVE_TESTS=1: {touched[:3]}", pytrace=False)
+
+
 @pytest.fixture(autouse=True)
 def _scratch_home(tmp_path_factory, monkeypatch):
     """Every test runs with HOME pointed at an empty scratch folder, so no test
@@ -106,7 +163,7 @@ def call_tool(ctx, tool_name, /, **args):
 
 # ── Installed Indigo (for the live tests only) ────────────────────────────────
 
-INDIGO_ROOT = "/Library/Application Support/Perceptive Automation"
+INDIGO_ROOT = HOUSE_ROOT
 
 
 def indigo_install_folders():

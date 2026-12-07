@@ -51,7 +51,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Sequence
 from urllib.parse import urlsplit
 
-from ..security.egress_guard import EgressDenied, display_url, vet_url
+from ..security.egress_guard import EgressDenied, display_url, scrub_url, vet_url
 from ..security.secret_redactor import is_credential_name
 
 # How much of a receiver's response body to read before hanging up. Only the
@@ -378,6 +378,9 @@ class WebhookDispatcher:
         the event, and an ERROR once when the failure run switches the
         subscription off."""
         was_enabled = sub.enabled
+        # Whatever raised, its text must not carry the URL's path or query
+        # into the event log or last_error (audit E4).
+        error = scrub_url(error, sub.webhook_url)
         sub.record_failure(error, http_status=http_status)
         name = sub.description or sub.subscription_id
         self._logger.warning(f"Webhook '{name}' to {display_url(sub.webhook_url)}: "

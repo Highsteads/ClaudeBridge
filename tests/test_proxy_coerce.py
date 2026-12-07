@@ -114,7 +114,7 @@ def test_proxy_sends_tool_arguments_unchanged(monkeypatch):
     assert not hasattr(proxy, "_coerce_args")
     sent = {}
 
-    def _fake_attempt(body, headers, method, is_notification):
+    def _fake_attempt(body, headers, method, is_notification, *rest):
         sent["body"] = json.loads(body)
         return [], []
 

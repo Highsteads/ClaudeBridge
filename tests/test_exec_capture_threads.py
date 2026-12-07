@@ -143,3 +143,39 @@ def test_a_thread_outliving_its_run_prints_to_the_host_not_a_dead_buffer():
         t.join(5)
     assert out.getvalue() == ""
     assert "late line" in host.out.getvalue()
+
+
+class _RouteEndingMidway:
+    """A route whose run ends between the hook's reads of its error buffer:
+    the first read finds the buffer, every later one finds it dropped."""
+
+    def __init__(self, err):
+        self.out, self._err, self.live, self.reads = None, err, True, 0
+
+    @property
+    def err(self):
+        self.reads += 1
+        return self._err if self.reads == 1 else None
+
+
+@pytest.mark.parametrize("buffer", ["dropped", "closed"])
+def test_a_pool_task_keeps_its_own_error_when_its_run_ends_meanwhile(buffer):
+    # Audit E7: the run ending between the check and the write raised
+    # AttributeError, which replaced the task's own error in its future.
+    exec_lock._install_routing()
+    err = io.StringIO()
+    if buffer == "closed":
+        err.close()                     # a write now raises ValueError
+    route = _RouteEndingMidway(err)
+    pool = ThreadPoolExecutor(1)
+    saved = getattr(exec_lock._ROUTES, "route", None)
+    exec_lock._ROUTES.route = route
+    try:
+        future = pool.submit(lambda: 1 / 0)
+    finally:
+        exec_lock._ROUTES.route = saved
+    try:
+        with pytest.raises(ZeroDivisionError):
+            future.result(timeout=5)
+    finally:
+        pool.shutdown()

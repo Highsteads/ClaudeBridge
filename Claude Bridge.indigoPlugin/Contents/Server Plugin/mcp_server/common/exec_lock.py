@@ -251,9 +251,17 @@ def _install_pool_routing() -> None:
             try:
                 return fn(*a, **k)
             except BaseException:
-                if route is not None and route.live and route.err is not None:
-                    route.err.write("A task handed to a thread pool raised:\n")
-                    route.err.write(traceback.format_exc())
+                # The run can end between any two reads here and drop its
+                # buffers, so the buffer is read once and a failed write is
+                # ignored: the task's own exception must always be the one
+                # its future holds (audit E7).
+                err = route.err if route is not None else None
+                if err is not None and route.live:
+                    try:
+                        err.write("A task handed to a thread pool raised:\n"
+                                  + traceback.format_exc())
+                    except Exception:
+                        pass
                 raise
             finally:
                 _ROUTES.route = previous

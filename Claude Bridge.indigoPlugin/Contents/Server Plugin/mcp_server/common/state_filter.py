@@ -3,6 +3,7 @@ State filtering utilities for Indigo entities.
 """
 
 from typing import Dict, List, Any, Optional
+import functools
 import math
 import re
 
@@ -58,24 +59,109 @@ def _single_char_matcher(item, state):
     return _re_compiler.compile(_re_parser.SubPattern(state, [item]))
 
 
-def _delimited(items, index, state) -> bool:
+# Pairs of \d \s \w and their opposites that share no character, with or
+# without the ASCII flag (tests/test_regex_bound.py sweeps every code point
+# to prove it). Any pair not listed is taken to overlap.
+_DISJOINT_CATEGORIES = {frozenset(pair) for pair in (
+    ("CATEGORY_DIGIT", "CATEGORY_SPACE"),
+    ("CATEGORY_WORD", "CATEGORY_SPACE"),
+    ("CATEGORY_DIGIT", "CATEGORY_NOT_DIGIT"),
+    ("CATEGORY_SPACE", "CATEGORY_NOT_SPACE"),
+    ("CATEGORY_WORD", "CATEGORY_NOT_WORD"),
+    ("CATEGORY_DIGIT", "CATEGORY_NOT_WORD"),
+)}
+_MAX_RANGE_CHARS = 4096                 # code points tested one by one, at most
+
+
+def _char_set(item):
+    """(code point ranges, category names) for a literal or a class that
+    lists what it matches, or None for anything wider or less plain (a
+    negated class, [^x], the dot), which is then taken to overlap."""
+    op, arg = str(item[0]), item[1]
+    if op == "LITERAL":
+        return [(arg, arg)], []
+    if op != "IN":
+        return None
+    ranges, categories = [], []
+    for member_op, member in arg:
+        name = str(member_op)
+        if name == "LITERAL":
+            ranges.append((member, member))
+        elif name == "RANGE":
+            ranges.append(tuple(member))
+        elif name == "CATEGORY":
+            categories.append(str(member))
+        else:                           # NEGATE, or anything unexpected
+            return None
+    return ranges, categories
+
+
+def _disjoint(first, second, state) -> bool:
+    """True only when it is PROVED that no character matches both items.
+    Anything the check cannot prove counts as overlapping."""
+    if state.flags & (re.IGNORECASE | re.LOCALE):
+        return False                    # case folding links characters across sets
+    m_first = _single_char_matcher(first, state)
+    m_second = _single_char_matcher(second, state)
+    if m_first is None or m_second is None:
+        return False
+    sets = (_char_set(first), _char_set(second))
+
+    def _size(char_set):
+        return sum(hi - lo + 1 for lo, hi in char_set[0])
+
+    # One side that is only listed characters (no \d or \w) is settled by
+    # trying each of them on the other side, whatever that is ([^a], the dot).
+    for known, other in ((sets[0], m_second), (sets[1], m_first)):
+        if known is not None and not known[1] and _size(known) <= _MAX_RANGE_CHARS:
+            return not any(other.match(chr(c)) for lo, hi in known[0]
+                           for c in range(lo, hi + 1))
+    if sets[0] is None or sets[1] is None:
+        return False
+    # Every code point either item names outright is tried on the other, so
+    # a character above 255 is tested like any other.
+    if _size(sets[0]) + _size(sets[1]) > _MAX_RANGE_CHARS:
+        return False
+    for (ranges, _cats), other in ((sets[0], m_second), (sets[1], m_first)):
+        for lo, hi in ranges:
+            if any(other.match(chr(c)) for c in range(lo, hi + 1)):
+                return False
+    # What is left is category against category.
+    return all(frozenset((a, b)) in _DISJOINT_CATEGORIES
+               for a in sets[0][1] for b in sets[1][1])
+
+
+def _delimited(items, index, state, scoped=False) -> bool:
     """True when the repeat at items[index] repeats one character kind and is
     followed in the same group by one character it can never match, as in
     (\\d+\\.){3}: each round then ends at a fixed place, so a small bounded
-    outer repeat cannot make the search try every way of splitting the text."""
+    outer repeat cannot make the search try every way of splitting the text.
+    The rule must be sound: inside a group that changes flags ((?i:...),
+    (?s:...)) or wherever the two cannot be proved apart, it is False."""
+    if scoped:
+        return False
     _op, (_low, _high, body) = items[index]
     if len(body) != 1 or index + 1 >= len(items):
         return False
-    inner = _single_char_matcher(body[0], state)
-    after = _single_char_matcher(items[index + 1], state)
-    if inner is None or after is None:
-        return False
-    return not any(inner.match(c) and after.match(c) for c in map(chr, range(256)))
+    return _disjoint(body[0], items[index + 1], state)
 
 
 def regex_problem(pattern: Any) -> Optional[str]:
     """Why this `regex` pattern is refused, or None when it may be used.
-    Never raises: a pattern the checks cannot handle is refused in words."""
+    Never raises: a pattern the checks cannot handle is refused in words.
+    The answer for a string is remembered, as a filter is checked once for
+    every entity it is tried on."""
+    if isinstance(pattern, str):
+        return _cached_problem(pattern)
+    return _checked(pattern)
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_problem(pattern: str) -> Optional[str]:
+    return _checked(pattern)
+
+
+def _checked(pattern: Any) -> Optional[str]:
     try:
         return _regex_problem(pattern)
     except Exception:
@@ -104,7 +190,7 @@ def _regex_problem(pattern: Any) -> Optional[str]:
     # inside: False (no repeat around), "bounded" (only small bounded repeats
     # around, such as {3}), or True (an open-ended or large repeat around).
     # Returns (product of span+1, number of counted repeats) for the items.
-    def walk(items, inside, top=False):
+    def walk(items, inside, top=False, scoped=False):
         items = list(items)
         prod, count = 1, 0
         for index, (op, arg) in enumerate(items):
@@ -118,7 +204,7 @@ def _regex_problem(pattern: Any) -> Optional[str]:
                 if many and inside is True:
                     refused.append(nested)
                     break
-                delimited = _delimited(items, index, state)
+                delimited = _delimited(items, index, state, scoped)
                 if many and inside == "bounded" and not delimited:
                     refused.append(nested)
                     break
@@ -130,7 +216,7 @@ def _regex_problem(pattern: Any) -> Optional[str]:
                     child = "bounded"
                 else:
                     child = True
-                b_prod, b_count = walk(body, child)
+                b_prod, b_count = walk(body, child, scoped=scoped)
                 top_high = REGEX_MAX_VALUE if open_ended else min(high, REGEX_MAX_VALUE)
                 rounds = max(top_high, 1)
                 r_prod = min(b_prod ** rounds, 10 ** 12)
@@ -151,7 +237,7 @@ def _regex_problem(pattern: Any) -> Optional[str]:
                     break
                 alt_prod, alt_count = 0, 0
                 for alt in arg[1]:
-                    a_prod, a_count = walk(alt, inside)
+                    a_prod, a_count = walk(alt, inside, scoped=scoped)
                     alt_prod, alt_count = alt_prod + a_prod, max(alt_count, a_count)
                 prod, count = min(prod * alt_prod, 10 ** 12), count + alt_count
             elif name in ("GROUPREF", "GROUPREF_EXISTS"):
@@ -162,7 +248,11 @@ def _regex_problem(pattern: Any) -> Optional[str]:
                 # the others carry them last.
                 body = arg if name == "ATOMIC_GROUP" else arg[-1]
                 last = top and index == len(items) - 1 and name == "SUBPATTERN"
-                g_prod, g_count = walk(body, inside, top=last)
+                # A group that adds or removes flags ((?i:...), (?s:...))
+                # changes what its characters match, so nothing inside it is
+                # treated as delimited.
+                flagged = name == "SUBPATTERN" and bool(arg[1] or arg[2])
+                g_prod, g_count = walk(body, inside, top=last, scoped=scoped or flagged)
                 prod, count = min(prod * g_prod, 10 ** 12), count + g_count
         return prod, count
 

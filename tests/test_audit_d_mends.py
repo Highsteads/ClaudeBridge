@@ -33,14 +33,17 @@ from test_status_honesty import _fake_indigo, _home, _inverter
 
 # ── D5: on/off waits 0.5 s for a device that never reports back ─────────────
 
-def test_an_onoff_that_is_never_confirmed_waits_half_a_second(monkeypatch):
-    p, _ = _provider(monkeypatch, _dev(on=True), follows=False)
+@pytest.mark.parametrize("on,command", [(True, "turn_off_device"), (False, "turn_on_device")])
+def test_an_onoff_that_is_never_confirmed_waits_half_a_second(monkeypatch, on, command):
+    # The upper bound is tight enough that a 1 s wait fails (audit E10,
+    # mutant 50), with room for a busy machine.
+    p, _ = _provider(monkeypatch, _dev(on=on), follows=False)
     p.CONFIRM_TIMEOUT_S = 5.0            # setpoints and locks; on/off must not use it
     started = time.monotonic()
-    reply = p.turn_off_device(52731904)
+    reply = getattr(p, command)(52731904)
     took = time.monotonic() - started
     assert reply["confirmed"] is False
-    assert 0.4 <= took < 1.5
+    assert 0.4 <= took < 0.85
 
 
 # ── D13, mutant 28: a plugin object with no isRunning lets the command go ───

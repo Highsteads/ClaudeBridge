@@ -203,9 +203,11 @@ _REGEX_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. A regex ru
                "(a+)+ (except inside a small bounded one, each round ending in a character "
                "the inner repeat cannot match, as in (\\d+\\.){3}\\d+), no repeated "
                "alternation, no back-reference, and not many repeats of varying length "
-               "(*, +, ?, {m,n}) one after another: about two .* in a row is the limit, "
-               "and a repeat at the very end, or one followed by a character it cannot "
-               f"match (as in [a-z]+ ), does not count. It searches the first {REGEX_MAX_VALUE} "
+               "(*, +, ?, {m,n}) one after another: one .* is allowed and two are refused "
+               "unless the second ends the pattern. A repeat at the very end costs nothing, "
+               "and one followed by a character it can never match (as in [a-z]+ ) costs "
+               "little, except under (?i) or inside a group that sets a flag, such as "
+               f"(?i:...) or (?s:...), where it counts in full. It searches the first {REGEX_MAX_VALUE} "
                "characters of each value. A pattern that breaks these rules is refused.")
 
 

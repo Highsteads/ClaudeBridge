@@ -5,9 +5,12 @@
 #              skipped unless CLAUDEBRIDGE_LIVE_TESTS=1, read no key at import,
 #              the PostgreSQL live test refuses the SQL Logger's own database
 #              and a remote host, and HOME is a scratch folder for every test.
+#              1.1: a test that reads any path under the Perceptive Automation
+#              folder without the switch fails (conftest's audit hook), proved
+#              here by a probe run in a child pytest (audit E8).
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.0
+# Version:     1.1
 
 import importlib
 import os
@@ -85,3 +88,58 @@ def test_postgres_live_test_accepts_a_scratch_database():
     assert target_problem({"CB_TEST_PG_PORT": "55432",
                            "CB_TEST_PG_DATABASE": "cb_scratch"}) is None
     assert target_problem({}) is not None
+
+
+# ── The house guard (audit E8) ──────────────────────────────────────────────
+
+_PROBE = "CB_HOUSE_GUARD_PROBE"
+# A name that does not exist: the probe asks for it, so the guard sees the
+# attempt, but nothing of the house is read.
+_MISSING = "cb-house-guard-probe-does-not-exist"
+
+
+@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite"])
+def test_house_guard_probe(how):
+    """Run only inside the child pytest below, where it must FAIL."""
+    if os.environ.get(_PROBE) != how:
+        pytest.skip("run by test_a_test_that_reads_the_house_fails")
+    from conftest import HOUSE_ROOT
+    target = os.path.join(HOUSE_ROOT, _MISSING)
+    try:
+        if how == "open":
+            open(target, "rb").close()
+        elif how == "listdir":
+            os.listdir(target)
+        elif how == "glob":
+            import glob
+            glob.glob(os.path.join(target, "*.indiDb"))
+        else:
+            import sqlite3
+            sqlite3.connect(f"file:{target}?mode=ro", uri=True).close()
+    except Exception:
+        pass
+
+
+@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite"])
+def test_a_test_that_reads_the_house_fails(how):
+    env = _env_without_switch()
+    env[_PROBE] = how
+    out = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         os.path.join("tests", "test_live_tests_are_opt_in.py") + f"::test_house_guard_probe[{how}]"],
+        cwd=REPO_ROOT, env=env, capture_output=True,
+        encoding="utf-8", errors="replace", timeout=120)
+    assert out.returncode != 0, out.stdout + out.stderr
+    assert "without CLAUDEBRIDGE_LIVE_TESTS=1" in out.stdout, out.stdout
+    assert _MISSING in out.stdout
+
+
+def test_the_live_database_test_is_gated(monkeypatch):
+    monkeypatch.delenv(_SWITCH, raising=False)
+    out = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+         os.path.join("tests", "test_indidb_adapter.py") + "::test_live_database_smoke"],
+        cwd=REPO_ROOT, env=_env_without_switch(), capture_output=True,
+        encoding="utf-8", errors="replace", timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "1 skipped" in out.stdout and f"{_SWITCH}=1" in out.stdout

@@ -40,7 +40,8 @@
 #   working key instead of writing the placeholder over it; an unchanged proxy
 #   is not rewritten, so "configured" is logged only when something changed;
 #   ~/.mcp.json and ~/.claude/settings.json are replaced in one step keeping
-#   their mode; the settings.json entry is added once, and a user who takes it
+#   their mode (a symbolic link is followed and the file it points at is
+#   replaced, so the link stays); the settings.json entry is added once, and a user who takes it
 #   out is not overruled; an https HTTP entry keeps the certificate's host,
 #   and an IPv6 host gets its brackets.
 
@@ -393,8 +394,10 @@ def user_scope_command(entry: dict) -> str:
 def write_keeping_mode(path: Path, text: str) -> None:
     """Replace a file the user owns in one step (a temp file beside it, then
     os.replace), keeping its mode, so a crash mid-write never leaves it cut
-    short. A new file is made owner-only."""
-    path = Path(path)
+    short. A new file is made owner-only. A symbolic link (a dotfile kept in
+    a repository or a synced folder) is followed to the file it points at,
+    through any number of links, and that file is replaced: the link stays."""
+    path = Path(os.path.realpath(path))
     try:
         mode = os.stat(path).st_mode & 0o777
     except FileNotFoundError:

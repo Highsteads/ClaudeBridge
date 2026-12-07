@@ -2,9 +2,18 @@
 # -*- coding: utf-8 -*-
 # Filename:    indigo_mcp_proxy.py
 # Description: stdio-to-HTTP proxy for Indigo MCP Server plugin (no OAuth)
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.11)
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.12)
 # Date:        07-12-2026
-# Version:     1.11
+# Version:     1.12
+#
+# v1.12 (07-12-2026, audit E): a tools/call is sent once only. It always goes
+#   on a fresh connection, never a reused idle one, and if that connection
+#   drops after the call went out the client is told it may or may not have
+#   run; it is never sent again. The one exception is a tool the last
+#   tools/list this proxy passed on marked readOnlyHint, which may be sent a
+#   second time like tools/list itself. Other methods keep the single resend
+#   after a dropped reused connection. The key re-read after a 401 parses the
+#   BEARER_TOKEN line as Python does, escapes included.
 #
 # v1.11 (07-12-2026, deep review batch E): a tools/call whose retry fails after
 #   it was sent says it may have run; an initialize or server/discover also
@@ -81,7 +90,9 @@
 #      drop it and open a fresh connection BEFORE writing. This removes the
 #      dominant "first call after a long idle gap" race with zero risk of
 #      double-executing a side-effecting call.
-#   2. RemoteDisconnected retry: a stale keep-alive often surfaces at
+#   2. RemoteDisconnected retry (no longer for a tools/call that is not
+#      read-only, from v1.12: a server could run the call and then drop the
+#      connection without a reply): a stale keep-alive often surfaces at
 #      getresponse() (the write buffered, then the server returned zero bytes)
 #      as http.client.RemoteDisconnected. Zero bytes back means the server never
 #      processed the request, so it is safe to retry on a fresh connection even
@@ -99,6 +110,7 @@
 # intermittent "Connection error (not retried) [Errno 32] Broken pipe / [Errno 54]
 # reset" seen on the first MCP call after a long idle gap or a plugin reload.
 
+import ast
 import base64
 import errno
 import ipaddress
@@ -165,6 +177,7 @@ session_id     = None    # current Mcp-Session-Id (captured from responses)
 _connection    = None    # reused persistent HTTP connection
 _last_exchange = None    # time.monotonic() of the last completed exchange
 _last_init     = None    # cached initialize request, replayed to re-handshake
+_read_only_tools = set() # tools the last tools/list marked readOnlyHint (v1.12)
 
 
 class _HttpError(Exception):
@@ -263,6 +276,51 @@ _IDEMPOTENT_METHODS = {
     "initialize", "server/discover", "ping", "tools/list",
     "resources/list", "resources/read", "prompts/list", "prompts/get",
 }
+
+
+def _repeatable(method, data, is_notification: bool) -> bool:
+    """True when sending this message a second time can do no harm: a
+    notification, an idempotent method, or a tools/call of a tool the last
+    tools/list marked read-only. Anything else is sent once only (v1.12)."""
+    if is_notification or method in _IDEMPOTENT_METHODS:
+        return True
+    if method == "tools/call" and isinstance(data, dict):
+        params = data.get("params")
+        name = params.get("name") if isinstance(params, dict) else None
+        return isinstance(name, str) and name in _read_only_tools
+    return False
+
+
+def _note_tool_list(data, messages) -> None:
+    """Remember which tools a tools/list reply marked read-only. A first page
+    (no cursor) starts the list afresh; a later page adds to it."""
+    params = data.get("params") if isinstance(data, dict) else None
+    if not (isinstance(params, dict) and params.get("cursor")):
+        _read_only_tools.clear()
+    for message in messages or []:
+        result = message.get("result") if isinstance(message, dict) else None
+        tools = result.get("tools") if isinstance(result, dict) else None
+        for tool in tools if isinstance(tools, list) else []:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                continue
+            notes = tool.get("annotations")
+            if isinstance(notes, dict) and notes.get("readOnlyHint") is True:
+                _read_only_tools.add(tool["name"])
+            else:
+                _read_only_tools.discard(tool["name"])
+
+
+def _may_have_run(method, exc, retry: bool = False) -> "_SendFailed":
+    """The error for a request that may have run and is not sent again."""
+    where = "on the retry, after" if retry else "after"
+    if method == "tools/call":
+        return _SendFailed(
+            f"Connection error {where} the request was sent (not retried: the call may or "
+            f"may not have run, as it may have already executed; check before repeating "
+            f"it): {exc}")
+    return _SendFailed(
+        f"Connection error {where} the request was sent (not retried — "
+        f"'{method}' may have already executed): {exc}")
 
 
 def _modern_version(data):
@@ -417,14 +475,24 @@ def _error_text(messages) -> str:
     return json.dumps(messages[0])[:400] if messages else ""
 
 
-def _attempt(body: bytes, headers: dict, method, is_notification: bool):
+def _attempt(body: bytes, headers: dict, method, is_notification: bool,
+             repeatable=None):
     """
     Send one JSON-RPC request and read the response, transparently recovering
     from a stale keep-alive drop. Returns (messages, emit_lines). Raises
     _SendFailed for a deliberately-not-retried failure, or the underlying
-    exception if even the safe retry fails.
+    exception if even the safe retry fails. `repeatable` (from _repeatable)
+    says whether the request may be sent twice; a tools/call that may not is
+    sent on a fresh connection and never again once it has gone (v1.12).
     """
     global _connection, _last_exchange
+    if repeatable is None:
+        repeatable = is_notification or method in _IDEMPOTENT_METHODS
+    once_only = method == "tools/call" and not repeatable
+    if once_only:
+        # Never on a reused idle connection: a drop there could not be told
+        # apart from a server that ran the call and then closed (v1.12).
+        _drop_connection()
 
     # Proactive: a keep-alive idle longer than IDLE_RECONNECT_SECONDS has very
     # likely been closed by IWS. Reconnect fresh BEFORE writing so the common
@@ -436,7 +504,6 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
 
     reused = _connection is not None
     sent = False
-    repeatable = is_notification or method in _IDEMPOTENT_METHODS
     try:
         conn = _get_connection()
         conn.request("POST", INDIGO_MCP_PATH, body=body, headers=headers)
@@ -455,13 +522,11 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
         safe_to_retry = (
             (not sent)
             or repeatable
-            or (reused and isinstance(e, http.client.RemoteDisconnected))
+            or (reused and not once_only
+                and isinstance(e, http.client.RemoteDisconnected))
         )
         if not safe_to_retry:
-            raise _SendFailed(
-                f"Connection error after the request was sent (not retried — "
-                f"'{method}' may have already executed): {e}"
-            ) from e
+            raise _may_have_run(method, e) from e
     except _HttpError:
         raise
     except Exception as e:
@@ -469,6 +534,8 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
         # may be part-way through a reply, so it is not used again.
         _drop_connection()
         if sent and not repeatable:
+            if once_only:
+                raise _may_have_run(method, e) from e
             raise _SendFailed(
                 f"Error reading the reply (not retried — '{method}' may have already "
                 f"executed): {e}") from e
@@ -489,9 +556,7 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool):
     except Exception as e:
         _drop_connection()
         if sent and not repeatable:
-            raise _SendFailed(
-                f"Connection error on the retry, after the request was sent (not "
-                f"retried again — '{method}' may have already executed): {e}") from e
+            raise _may_have_run(method, e, retry=True) from e
         raise
 
 
@@ -610,13 +675,16 @@ def _emit(emit_lines, is_notification: bool):
 def _token_on_disk():
     """The BEARER_TOKEN value written in this file now, or None. Claude Bridge
     rewrites the line when the key changes; a proxy started earlier still holds
-    the old one in memory."""
+    the old one in memory. The literal is read as Python reads it at start-up
+    (escaped quotes, backslashes and \\u escapes included), so both reads of
+    the same line give the same key (v1.12)."""
     try:
         with open(os.path.abspath(__file__), "r", encoding="utf-8") as f:
             for line in f:
-                match = re.match(r'\s*BEARER_TOKEN\s*=\s*"([^"]*)"', line)
+                match = re.match(r'\s*BEARER_TOKEN\s*=\s*("(?:[^"\\\n]|\\.)*")', line)
                 if match:
-                    return match.group(1)
+                    value = ast.literal_eval(match.group(1))
+                    return value if isinstance(value, str) else None
     except Exception:
         return None
     return None
@@ -671,11 +739,13 @@ def post_message(data):
     can_recover = (not modern and not is_notification and method != "initialize"
                    and _last_init is not None)
 
+    repeatable = _repeatable(method, data, is_notification)
+
     def _send():
         if method == "initialize" or (modern and method == "server/discover"):
             # The first message of a connection may wait for IWS (see v1.5).
             return _attempt_initialize(body, _build_headers(data), method)
-        return _attempt(body, _build_headers(data), method, is_notification)
+        return _attempt(body, _build_headers(data), method, is_notification, repeatable)
 
     try:
         try:
@@ -730,6 +800,8 @@ def post_message(data):
         _replay(data, body, method)
         return
 
+    if method == "tools/list":
+        _note_tool_list(data, messages)
     _emit(emit_lines, is_notification)
 
 
@@ -737,7 +809,8 @@ def _replay(data: dict, body: bytes, method):
     """Send a request again after a re-handshake and write whatever comes back.
     Once only: a second session error is reported, not chased."""
     try:
-        messages, emit_lines = _attempt(body, _build_headers(), method, False)
+        messages, emit_lines = _attempt(body, _build_headers(), method, False,
+                                        _repeatable(method, data, False))
     except _SendFailed as e:
         _write_error(data.get("id"), str(e))
         return
@@ -750,6 +823,8 @@ def _replay(data: dict, body: bytes, method):
     if not emit_lines:
         _write_error(data.get("id"), "Indigo's web server sent an empty reply")
         return
+    if method == "tools/list":
+        _note_tool_list(data, messages)
     _emit(emit_lines, False)
 
 

@@ -363,9 +363,12 @@ def test_store_handles_missing_file():
 
 
 def test_live_database_smoke():
-    """Parse the real database if this machine has one (skipped elsewhere)."""
+    """Parse the real database if this machine has one, only when asked for
+    with CLAUDEBRIDGE_LIVE_TESTS=1 (skipped otherwise and elsewhere)."""
     import glob
-    from conftest import indigo_install_folders
+    from conftest import indigo_install_folders, live_tests_switched_on
+    if not live_tests_switched_on():
+        pytest.skip("reads the house's database: set CLAUDEBRIDGE_LIVE_TESTS=1 to run it")
     candidates = sorted((db for d in indigo_install_folders()
                          for db in glob.glob(os.path.join(d, "Databases", "*.indiDb"))),
                         reverse=True)
