@@ -251,16 +251,20 @@ def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=Non
 @tool("change_log", scope="read", redact_output=True,
       description=(
           "The permanent record of every change made through Claude Bridge: each call that "
-          "needs the write or admin scope, whether it worked, failed or was refused. Each "
+          "needs the write or admin scope, whether it worked, failed or was refused (by "
+          "scope, the delete setting, the confirm step, unusable arguments, or the rate "
+          "limit, once per key and tool a minute). Each "
           "entry gives the time, the access key's NAME (never the key), the tool, its "
           "arguments with every known secret blanked (including the full Python or script "
           "it ran), the outcome (ok, failed, refused, running for a background job, "
           "whose end has its own 'job finished' entry, or awaiting confirmation for a call "
           "the confirm step held; a `confirm` that was refused is kept too) and how long it "
-          "took. Newest first. "
+          "took. Newest first. A key without admin scope sees every entry, but an admin "
+          "call's arguments and error text are left out for it (args_withheld says so). "
           "Filters match exactly, ignoring case. Argument text is cut to 200 characters "
-          "unless full=true. Kept in monthly files in the plugin's Preferences folder, "
-          "which nothing deletes."),
+          "unless full=true. A search reads at most 20,000 entries; if it stops there the "
+          "reply says scan_limit_reached, so narrow it with since. Kept in monthly files in "
+          "the plugin's Preferences folder, which nothing deletes."),
       properties={
           "limit":   integer("Most entries to return, newest first (default 20, most 500)"),
           "since":   string("Only entries at or after this local time: '2026-09-25' or "
@@ -268,8 +272,8 @@ def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=Non
           "tool":    string("Only this tool, e.g. 'execute_indigo_python'"),
           "key":     string("Only calls made with this access key name (from scopes.json). "
                             "Without a scopes.json every key is 'default'; with one, a key "
-                            "it does not list is 'unregistered'; a call with no key is "
-                            "'anonymous'"),
+                            "it does not list is 'unregistered' and a listed key with no "
+                            "name is 'unnamed'; a call with no key is 'anonymous'"),
           "outcome": enum(["ok", "failed", "refused", "running", "awaiting confirmation"],
                           "Only this outcome"),
           "full":    boolean("Return argument text in full rather than cut to 200 characters "
@@ -289,6 +293,11 @@ def change_log(ctx, limit=20, since=None, tool=None, key=None, outcome=None, ful
                              "entries": entries, "folder": log.folder}
     if found["unreadable_lines"]:
         reply["unreadable_lines"] = found["unreadable_lines"]
+    if found.get("scan_limit_reached"):
+        reply["scan_limit_reached"] = True
+        reply["note"] = (f"The search stopped after reading {found['lines_scanned']} entries "
+                         f"before the page was full, so older matches may exist. "
+                         f"Narrow it with since.")
     return reply
 
 

@@ -24,20 +24,24 @@ Format (forward-compatible — fields can be omitted):
     }
 
 Behaviour (revised 06-Jun-2026 — fail-closed once configured):
-    * If NO scopes.json exists at all, the plugin is in the stock single-token
-      state: every authenticated token gets full access (read+write+admin) and
-      a one-line WARNING is logged so the operator knows the second layer is
-      open. This preserves backward compatibility — the IWS bearer token is
-      still the gate.
+    * If NO scopes.json exists when the plugin starts, the plugin is in the
+      stock single-token state: every authenticated token gets full access
+      (read+write+admin) and a WARNING says so in plain words. The IWS bearer
+      token is still the gate. A file that was there earlier in the run and
+      has gone keeps the scopes it gave (ERROR), never back to full access.
     * If scopes.json EXISTS (the operator has opted into scoping) the gate is
       enforced strictly:
         - a token listed in "tokens" gets exactly its scopes (an explicit
           empty list ``[]`` means deny-all, not "fall back to default");
+        - a listed token with no "scopes", or whose entry is not an object,
+          gets NO scopes (WARNING naming the entry, never the key);
+        - an entry still holding the starter file's placeholder admits nothing;
         - a token NOT listed gets "default_scopes" only if that key was
           explicitly provided, otherwise it is denied;
-        - a malformed/unreadable file never silently widens access — a prior
-          good config is kept, and a broken first load degrades to read-only
-          with an ERROR (not to full admin).
+        - a malformed/unreadable file never silently widens access — the
+          whole file is checked before anything changes, a prior good config
+          is kept exactly, and a broken first load degrades to read-only with
+          an ERROR (not to full admin).
 
 Each built-in tool declares its scope (read / write / admin) in the tool
 registry (mcp_server/registry.py); it is matched against the token's scopes and
@@ -50,7 +54,36 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Dict, List, Optional, Set
+import threading
+from typing import Dict, List, NamedTuple, Optional, Set
+
+
+# The fields a token entry may carry. Anything else is named in a WARNING.
+TOKEN_ENTRY_FIELDS = ("name", "scopes")
+
+# Said at WARNING on every load that finds no scopes.json at all.
+UNCONFIGURED_MESSAGE = (
+    "There is no scopes.json, so every access key in Indigo's secrets.json has full "
+    "access to Claude Bridge: read, write and admin. To give keys their own "
+    "permissions, choose Plugins > Claude Bridge > Create Starter scopes.json."
+)
+
+
+def is_placeholder_key(token) -> bool:
+    """True for a key that is a published placeholder rather than a real key:
+    the starter file's REPLACE_WITH_... strings, and the <bearer-token> form
+    the documentation uses. Such a string is public, so an entry holding one
+    must never admit anything."""
+    t = str(token or "").strip()
+    return t.upper().startswith("REPLACE_WITH") or (t.startswith("<") and t.endswith(">"))
+
+
+class _ScopeState(NamedTuple):
+    """Everything a lookup reads, replaced in one assignment on reload."""
+    tokens: Dict[str, Dict]
+    default: List[str]
+    configured: bool
+    default_explicit: bool
 
 
 # ─── Tool classification ─────────────────────────────────────────────────────
@@ -164,12 +197,30 @@ class ScopeManager:
         self.scopes_file = scopes_file
         self.logger      = logger or logging.getLogger("Plugin")
 
-        self._tokens: Dict[str, Dict] = {}
-        self._default: List[str]      = list(self.DEFAULT_SCOPES)
-        self._configured: bool        = False   # True once a scopes.json has loaded OK
-        self._default_explicit: bool  = False   # True if the file set default_scopes
-        self._ever_loaded_ok: bool    = False   # True once any valid load has happened
+        self._state                  = _ScopeState({}, list(self.DEFAULT_SCOPES), False, False)
+        self._ever_loaded_ok: bool   = False   # True once any valid load has happened
+        self._file_seen: bool        = False   # True once a scopes.json existed this run
+        self._reload_lock            = threading.Lock()
+        self.last_reload: Dict[str, str] = {}
         self.reload()
+
+    # The live state, read through one attribute so a lookup never sees half
+    # of an old file and half of a new one.
+    @property
+    def _tokens(self) -> Dict[str, Dict]:
+        return self._state.tokens
+
+    @property
+    def _default(self) -> List[str]:
+        return self._state.default
+
+    @property
+    def _configured(self) -> bool:
+        return self._state.configured
+
+    @property
+    def _default_explicit(self) -> bool:
+        return self._state.default_explicit
 
     def _coerce_scopes(self, raw, where: str) -> List[str]:
         """Turn a scopes value from the file into a clean list of scope names.
@@ -205,29 +256,49 @@ class ScopeManager:
         return scopes
 
     def reload(self) -> bool:
-        """Re-read scopes.json. Returns True on success, False if missing/invalid."""
-        # No file at all → stock unconfigured state: permissive, but warn so the
-        # operator knows the second layer is open.
-        if not self.scopes_file or not os.path.isfile(self.scopes_file):
-            self._tokens          = {}
-            self._default         = list(self.DEFAULT_SCOPES)
-            self._configured      = False
-            self._default_explicit = False
-            # INFO not WARNING: single-token + IWS-gated is the intended stock
-            # state, not a misconfiguration. The note just tells an operator how
-            # to opt into per-token scoping if they want it.
-            self.logger.info(
-                "\tscopes.json not present — all IWS-authenticated tokens have full access. "
-                "Create scopes.json to restrict per-token scopes (optional)."
-            )
+        """Re-read scopes.json. Returns True on success, False if missing/invalid.
+
+        All or nothing (3.12.3): the whole file is read and checked into local
+        variables first, and the live state is replaced in one assignment only
+        once every entry has passed. A file that fails part way leaves every
+        key exactly as it was, so the log line saying the old scopes are kept
+        is true. Never names any part of a key: an entry is named by its
+        'name' or its position in the file.
+        """
+        with self._reload_lock:
+            return self._reload_locked()
+
+    def _reload_locked(self) -> bool:
+        path = self.scopes_file
+        if not path or not os.path.isfile(path):
+            if self._file_seen:
+                # The file was here earlier in this run and has gone: a stray
+                # delete, a restore that missed it, an upgrade to a new Indigo
+                # folder. Going back to "every key is admin" because a file
+                # vanished would widen access on an accident, so keep what is
+                # in force and say so loudly.
+                self._set_status(
+                    "missing_kept",
+                    "scopes.json has gone, so the scopes loaded from it earlier still apply. "
+                    "Put the file back and reload. To go back to having no scopes.json on "
+                    "purpose, where every key has full access, restart Claude Bridge.")
+                self.logger.error(f"\t{self.last_reload['message']} (expected at {path})")
+                return False
+            # No file at all, from the start: the stock unconfigured install.
+            # Every key Indigo's web server accepts has every scope. That is
+            # the owner's settled design, but say it in plain words.
+            self._state = _ScopeState({}, list(self.DEFAULT_SCOPES), False, False)
+            self._set_status("unconfigured", UNCONFIGURED_MESSAGE)
+            self.logger.warning(f"\t{UNCONFIGURED_MESSAGE}")
             return False
+        self._file_seen = True
         # The file is keyed by full bearer tokens, so re-assert 0600 on every load.
         # A copy restored from a backup, or one created before this was enforced,
         # otherwise sits group/world readable for the life of the install. Same
         # pattern as SubscriptionStore.load() for webhooks.json.
         try:
-            if (os.stat(self.scopes_file).st_mode & 0o077) != 0:
-                os.chmod(self.scopes_file, 0o600)
+            if (os.stat(path).st_mode & 0o077) != 0:
+                os.chmod(path, 0o600)
                 self.logger.warning(
                     "\tscopes.json was readable by other users — permissions "
                     "tightened to 0600. It holds your bearer tokens."
@@ -235,54 +306,101 @@ class ScopeManager:
         except Exception as exc:
             self.logger.warning(f"\tCould not check/repair scopes.json permissions: {exc}")
         try:
-            with open(self.scopes_file, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            if not isinstance(data, dict):
-                raise ValueError("scopes.json must be a JSON object")
-            default_raw = data.get("default_scopes")
-            self._default_explicit = default_raw is not None
-            self._default = (self._coerce_scopes(default_raw, "default_scopes")
-                             if default_raw is not None else list(self.DEFAULT_SCOPES))
-            tokens_raw    = data.get("tokens") or {}
-            if not isinstance(tokens_raw, dict):
-                raise ValueError("'tokens' must be an object keyed by bearer token")
-            new_tokens = {}
-            for token, info in tokens_raw.items():
-                if not isinstance(info, dict):
-                    continue
-                raw_scopes = info.get("scopes")
-                # Distinguish "key absent" (inherit default) from "explicit []"
-                # (deny-all). `raw or default` would wrongly treat [] as falsy.
-                scopes = (self._coerce_scopes(raw_scopes, f"token {token[:8]}…")
-                          if raw_scopes is not None else list(self._default))
-                new_tokens[token] = {"name": info.get("name") or "", "scopes": scopes}
-            self._tokens     = new_tokens
-            self._configured = True
-            self._ever_loaded_ok = True
-            self.logger.info(
-                f"\tScopeManager loaded {len(self._tokens)} token(s); "
-                f"default={self._default if self._default_explicit else '(deny unknown tokens)'}"
-            )
-            return True
+            new_state = self._parse(data)
         except Exception as e:
-            # NEVER widen access on a parse error. Keep a prior good config if we
-            # have one; otherwise degrade to read-only (functional, no mutation)
-            # and shout at ERROR so the operator fixes the file.
+            # NEVER widen access on a parse error. Nothing above has touched
+            # the live state, so a prior good config is still in force; with
+            # none, degrade to read-only (functional, no mutation).
             if self._ever_loaded_ok:
+                self._set_status(
+                    "invalid_kept",
+                    f"scopes.json is invalid ({e}), so the scopes loaded from it earlier "
+                    f"still apply. Fix the file and reload.")
                 self.logger.error(
                     f"\tscopes.json invalid ({e}) — KEEPING the previously loaded scopes; "
                     f"fix the file and reload."
                 )
             else:
-                self._tokens           = {}
-                self._default          = list(self.SAFE_FALLBACK_SCOPES)
-                self._configured       = True
-                self._default_explicit = True
+                self._state = _ScopeState({}, list(self.SAFE_FALLBACK_SCOPES), True, True)
+                self._set_status(
+                    "invalid_read_only",
+                    f"scopes.json is invalid ({e}), so every key has read access only until "
+                    f"the file is fixed and reloaded.")
                 self.logger.error(
                     f"\tscopes.json invalid ({e}) — failing CLOSED to read-only for all tokens "
                     f"until the file is valid. No token can mutate state."
                 )
             return False
+        self._state = new_state
+        self._ever_loaded_ok = True
+        default_text = (new_state.default if new_state.default_explicit
+                        else "(deny unknown tokens)")
+        self._set_status("loaded", f"scopes.json loaded: {len(new_state.tokens)} key(s), "
+                                   f"default {default_text}.")
+        self.logger.info(
+            f"\tScopeManager loaded {len(new_state.tokens)} token(s); default={default_text}"
+        )
+        return True
+
+    def _parse(self, data) -> "_ScopeState":
+        """Check a whole scopes.json and return the state it describes.
+        Raises ValueError for a file that cannot be used as a whole; an entry
+        that is merely unusable is logged and given no scopes."""
+        if not isinstance(data, dict):
+            raise ValueError("scopes.json must be a JSON object")
+        default_raw = data.get("default_scopes")
+        default_explicit = default_raw is not None
+        default = (self._coerce_scopes(default_raw, "default_scopes")
+                   if default_explicit else list(self.DEFAULT_SCOPES))
+        tokens_raw = data.get("tokens")
+        if tokens_raw is None:
+            tokens_raw = {}
+        if not isinstance(tokens_raw, dict):
+            raise ValueError("'tokens' must be an object keyed by bearer token")
+        new_tokens: Dict[str, Dict] = {}
+        for position, (token, info) in enumerate(tokens_raw.items(), start=1):
+            name = info.get("name") if isinstance(info, dict) else None
+            name = str(name) if name not in (None, "") else ""
+            label = f"entry {position} ('{name}')" if name else f"entry {position}"
+            if is_placeholder_key(token):
+                self.logger.error(
+                    f"\tscopes.json: {label} under 'tokens' still holds the placeholder "
+                    f"text from the starter file instead of an access key, so it admits "
+                    f"nothing. Replace it with the real key and reload.")
+                continue
+            if not isinstance(info, dict):
+                self.logger.warning(
+                    f"\tscopes.json: {label} under 'tokens' is not an object like "
+                    f'{{"name": "...", "scopes": ["read"]}}, so that key gets no scopes.')
+                new_tokens[token] = {"name": "", "scopes": []}
+                continue
+            stray = sorted(str(k) for k in info if k not in TOKEN_ENTRY_FIELDS)
+            if stray:
+                self.logger.warning(
+                    f"\tscopes.json: {label} has field(s) {stray} that mean nothing here; "
+                    f"an entry takes only {list(TOKEN_ENTRY_FIELDS)}.")
+            raw_scopes = info.get("scopes")
+            if raw_scopes is None:
+                # No scopes given is NOT "inherit the default": with no
+                # default_scopes that default is every scope, so a typo such
+                # as "scope" for "scopes" made a read-only key an admin key.
+                self.logger.warning(
+                    f"\tscopes.json: {label} has no 'scopes' list, so that key gets no "
+                    f'scopes at all. Add "scopes": ["read"] (or more) and reload.')
+                scopes: List[str] = []
+            else:
+                scopes = self._coerce_scopes(raw_scopes, label)
+            new_tokens[token] = {"name": name, "scopes": scopes}
+        return _ScopeState(new_tokens, default, True, default_explicit)
+
+    def _set_status(self, result: str, message: str) -> None:
+        self.last_reload = {"result": result, "message": message}
+
+    def status_line(self) -> str:
+        """One plain sentence on the scopes in force, for the reload menu."""
+        return self.last_reload.get("message", "")
 
     # ── Classification audit (startup self-check) ──────────────────────────
 
@@ -331,24 +449,36 @@ class ScopeManager:
         unlisted token gets default_scopes only if it was set explicitly, else
         an empty set (deny).
         """
-        if not self._configured:
-            return set(self._default)
+        state = self._state
+        if not state.configured:
+            return set(state.default)
         if not bearer:
             return set()
-        info = self._tokens.get(bearer)
+        info = state.tokens.get(bearer)
         if info is not None:
             return set(info.get("scopes") or [])
         # Unknown token under a configured file: only the explicit default grants.
-        return set(self._default) if self._default_explicit else set()
+        return set(state.default) if state.default_explicit else set()
+
+    def has_any_scope(self, bearer: Optional[str]) -> bool:
+        """False for a key that holds none of read, write or admin: listed
+        with no scopes, or not listed when there is no default. Such a key is
+        shown nothing at all, not even the tool list. Always True with no
+        scopes.json, where every key has every scope."""
+        from .. import registry
+        return bool(self.scopes_for_token(bearer) & set(registry.SCOPES))
 
     def name_for_token(self, bearer: Optional[str]) -> str:
-        """Friendly label for a bearer token, used in logs/health snapshots."""
+        """Friendly label for a bearer token, used in logs/health snapshots.
+        A key scopes.json does not list is 'unregistered'; one it lists
+        without a name is 'unnamed', so the two can be told apart."""
         if not bearer:
             return "anonymous"
-        info = self._tokens.get(bearer)
+        state = self._state
+        info = state.tokens.get(bearer)
         if info is None:
-            return "unregistered" if self._configured else "default"
-        return info.get("name") or "unregistered"
+            return "unregistered" if state.configured else "default"
+        return info.get("name") or "unnamed"
 
     def check(self, bearer: Optional[str], tool_name: str,
               tool_args: Optional[Dict] = None,
@@ -371,12 +501,15 @@ class ScopeManager:
 
     def summary(self) -> Dict:
         """Health-endpoint summary — never exposes the token strings."""
+        state = self._state
         return {
-            "configured":        self._configured,
-            "tokens_configured": len(self._tokens),
-            "default_scopes":    list(self._default) if (self._default_explicit or not self._configured) else [],
+            "configured":        state.configured,
+            "tokens_configured": len(state.tokens),
+            "default_scopes":    (list(state.default)
+                                  if (state.default_explicit or not state.configured) else []),
             "names": [
                 {"name": info["name"] or "unnamed", "scopes": info["scopes"]}
-                for info in self._tokens.values()
+                for info in state.tokens.values()
             ],
+            "last_reload":       dict(self.last_reload),
         }

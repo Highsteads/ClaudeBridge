@@ -15,7 +15,7 @@ Open **Plugins → Claude Bridge → Configure**. Every setting takes effect whe
 
 | Setting | What it does |
 |---|---|
-| **Rate limit (per minute)** | How many requests each access key may make in a minute. The default is 120, and it can be anything from 1 to 100,000. |
+| **Rate limit (per minute)** | How many requests each access key may make in a minute. Tool calls, resource reads and prompt fetches count, listing them does not. The default is 120, and it can be anything from 1 to 100,000. |
 | **Rate limit (per day)** | How many requests each access key may make in a day. The default is 5,000, and it can be anything from 1 to 10,000,000. |
 | **Read-cache TTL (seconds)** | How long the plugin keeps the answer to a question that only reads, so the same question asked again comes back at once. The default is 60 seconds, 0 turns it off, and the most is 300. Anything that changes — through Claude or in Indigo — clears the answers it affects straight away. |
 
@@ -100,7 +100,15 @@ Indigo's web server checks the access key before a request reaches the plugin. O
 3. Replace each placeholder with a real access key, the same one that client uses. Give each key a **name** you will recognise — it is what the change record shows, never the key itself. Add or remove entries as you need.
 4. Save the file and choose **Plugins → Claude Bridge → Reload scopes.json**. No restart is needed.
 
-Until the file exists, every key has every permission. Once it exists, a key the file does not name gets only what `default_scopes` says, which is read-only in the starter file. The [Tool reference](tools.md) lists which tools need which permission.
+Until the file exists, every key has every permission, and the Event Log says so each time the plugin starts. Once it exists, a key the file does not name gets only what `default_scopes` says, which is read-only in the starter file. The [Tool reference](tools.md) lists which tools need which permission.
+
+What the plugin does with a mistake in the file:
+
+- **A key with no `scopes` list**, or an entry that is not written as `{"name": ..., "scopes": [...]}`, gets no permissions at all. The Event Log names the entry by its name or its place in the file, never by the key.
+- **An entry still holding a placeholder** such as `REPLACE_WITH_...` lets nothing in, and the Event Log says the starter file has not been filled in.
+- **A file it cannot read** (broken JSON, a `scopes` value that is not a list) is refused whole. Whatever was in force before stays in force, every key exactly as it was. If the plugin has just started and has nothing to fall back on, every key gets read only until the file is fixed.
+- **A file that disappears** while the plugin is running changes nothing: the scopes loaded earlier stay in force and the Event Log shows an error. To go back to having no `scopes.json` on purpose, delete it and restart the plugin.
+- **A key with no permissions** sees nothing at all, not even the list of tools or the tool explorer page.
 
 ## The credentials file
 

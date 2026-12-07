@@ -183,6 +183,7 @@ def test_a_misnamed_null_argument_is_still_reported_as_unknown(tmp_path):
 
 def test_an_ordinary_request_logs_nothing_at_info(tmp_path, caplog):
     h = _handler(tmp_path)
+    caplog.clear()          # building the handler warns that there is no scopes.json
     with caplog.at_level(logging.DEBUG, logger=_LOGGER.name):
         _post(h, {"jsonrpc": "2.0", "id": 13, "method": "ping"})
     assert [r for r in caplog.records if r.levelno >= logging.INFO] == []

@@ -10,6 +10,22 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.12.3 (2026-12-07)
+Access keys, the change log and the request handling, from the same review as 3.12.2.
+
+- **A bad edit to `scopes.json` can no longer widen anyone's access.** A reload that failed part way kept the old list of keys but could take a new default from the broken file, and one slip there gave every unlisted key admin while the log said the old rules were kept. The file is now checked whole before anything changes, and a broken one changes nothing. If the file disappears while the plugin is running, the last good rules stay and the log says so.
+- **A key listed without scopes gets none.** It used to fall through to the default, which on a file with no `default_scopes` meant admin. A placeholder left in the file (`REPLACE_WITH...`) is refused as a key.
+- **A key with no scopes sees nothing**, where it could still read the tool list, the prompts and the explorer page.
+- **No part of a key is ever logged.** A malformed entry used to put the first eight characters of the key in the event log. Entries are now named by their name or their place in the file.
+- **With no `scopes.json`, the log says what that means**: every key in Indigo's own list has admin. It says so at start-up as a warning, in place of "using defaults".
+- **`change_log` no longer shows a read-only key what an admin call ran.** A key without admin still sees the time, the key name, the tool and the outcome of every entry, but not the arguments or error text of an admin call, which could hold a script or an email.
+- **The change log records the refusals it said it did**: a write or admin call turned away for its arguments, by the delete setting or by the rate limit. An entry that could not be written is counted and reported in the next one, and in `/health` for an admin key. A search that matches nothing stops after 20,000 lines and says it stopped.
+- **Requests.** A tool call sent without an id no longer runs. Reading a resource that does not exist is an error, where it came back as a success with an error inside. Resource reads and prompts count against the rate limit. Each key may hold 32 sessions, and a new one past that drops only that key's own oldest.
+- **`/health` and `/explorer` refuse a request from another web page**, as `/mcp` already did, and an internal error shows a reference in place of the error text.
+- **Other plugins' tools can declare themselves destructive** with `"destructive": true` in the manifest. Such a tool then needs the delete setting and `confirm=true`, like a built-in delete.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.2 (2026-12-07)
 The confirm step now holds what it said it held. A full review of 3.12.1 found ways round it, and this release closes them. If you rely on the step, update.
 

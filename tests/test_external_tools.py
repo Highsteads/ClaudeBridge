@@ -212,7 +212,7 @@ def test_entries_are_prefixed_shaped_like_builtins_and_credited(tmp_path):
     assert set(entries) == {"widgets_get_status", "widgets_set_mode"}
     e = entries["widgets_get_status"]
     assert set(e) == {"description", "inputSchema", "function", "external_provider", "write",
-                      "confirm"}
+                      "confirm", "destructive"}
     assert e["confirm"] is False
     assert e["description"].endswith("[provided by the Widgets plugin]")
     assert e["inputSchema"] == MANIFEST["tools"][0]["inputSchema"]

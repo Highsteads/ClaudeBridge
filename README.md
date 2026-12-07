@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.12.2
+**Version:** 3.12.3
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,22 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.3 (2026-12-07)
+Access keys, the change log and the request handling, from the same review as 3.12.2.
+
+- **A bad edit to `scopes.json` can no longer widen anyone's access.** A reload that failed part way kept the old list of keys but could take a new default from the broken file, and one slip there gave every unlisted key admin while the log said the old rules were kept. The file is now checked whole before anything changes, and a broken one changes nothing. If the file disappears while the plugin is running, the last good rules stay and the log says so.
+- **A key listed without scopes gets none.** It used to fall through to the default, which on a file with no `default_scopes` meant admin. A placeholder left in the file (`REPLACE_WITH...`) is refused as a key.
+- **A key with no scopes sees nothing**, where it could still read the tool list, the prompts and the explorer page.
+- **No part of a key is ever logged.** A malformed entry used to put the first eight characters of the key in the event log. Entries are now named by their name or their place in the file.
+- **With no `scopes.json`, the log says what that means**: every key in Indigo's own list has admin. It says so at start-up as a warning, in place of "using defaults".
+- **`change_log` no longer shows a read-only key what an admin call ran.** A key without admin still sees the time, the key name, the tool and the outcome of every entry, but not the arguments or error text of an admin call, which could hold a script or an email.
+- **The change log records the refusals it said it did**: a write or admin call turned away for its arguments, by the delete setting or by the rate limit. An entry that could not be written is counted and reported in the next one, and in `/health` for an admin key. A search that matches nothing stops after 20,000 lines and says it stopped.
+- **Requests.** A tool call sent without an id no longer runs. Reading a resource that does not exist is an error, where it came back as a success with an error inside. Resource reads and prompts count against the rate limit. Each key may hold 32 sessions, and a new one past that drops only that key's own oldest.
+- **`/health` and `/explorer` refuse a request from another web page**, as `/mcp` already did, and an internal error shows a reference in place of the error text.
+- **Other plugins' tools can declare themselves destructive** with `"destructive": true` in the manifest. Such a tool then needs the delete setting and `confirm=true`, like a built-in delete.
+
+Still 75 tools, 34 of them read-only.
+
 ### 3.12.2 (2026-12-07)
 The confirm step now holds what it said it held. A full review of 3.12.1 found ways round it, and this release closes them. If you rely on the step, update.
 
@@ -71,14 +87,6 @@ Still 75 tools, 34 of them read-only.
 *Also confirm these devices* is now a list of your devices to pick from, where 3.12.0 asked you to type device ids into a box too narrow to show more than two of them. A list typed into 3.12.0 is carried over at start-up, already selected. Nothing else changes.
 
 Still 75 tools, 34 of them read-only.
-
-### 3.12.0 (2026-12-01)
-A confirm step for doors and locks, and search that says when it has found nothing.
-
-- **Doors and locks wait for Claude to confirm.** Switching or locking a lock, a garage or door controller, or any device in the new *Also confirm these devices* setting does nothing on the first request. So does running an action group, trigger or schedule that acts on one of them, runs a script, or cannot be read. Claude gets a one-time token and the instruction to send it back only if you asked for that action yourself, then calls the new `confirm` tool and the action runs. You are not asked anything, and it takes well under a second. It guards against Claude acting on an instruction it read in a variable, a description, a log line or a web page. The token works once, for the same key, for two minutes, and the confirmed call is checked again as itself. Indigo 2026.1's own MCP server works the same way. Python and scripts that Claude runs directly are not covered.
-- **Search says when it has found nothing.** A result that shares only some of the words you searched for is marked `partial_match`, and when every result is like that, or there are none, the reply says `no_match` and tells Claude these are near misses, not answers. Before, "kitchen lamp" listed every kitchen device as if each were a match. Searches for devices in a particular state are unchanged.
-
-Now 75 tools, 34 of them read-only.
 
 ## Authors & licence
 

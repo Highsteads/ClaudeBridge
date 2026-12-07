@@ -44,7 +44,10 @@ registry every time it starts. One action of a tool can need more than the tool 
 needs admin. So does switching a lock with `device_control`, because turning a lock on or off is
 locking or unlocking it, which `lock_control` keeps for admin. Which key has which scopes is `scopes.json` under Preferences, described on the
 [Settings](configuration.md#giving-each-key-its-own-permissions) page. **Without a `scopes.json`, every
-key has every scope**, admin included. The full list is the [Tool reference](tools.md).
+key has every scope**, admin included, and the Event Log says so each time the plugin starts. Once
+the file exists, a key it gives no scopes (an empty list, a missing `scopes` entry, or a key it does
+not name when there is no `default_scopes`) is shown nothing: no tools, no tool list, no prompts, no
+resources and no tool explorer page. The full list is the [Tool reference](tools.md).
 
 ## What a write key can do
 
@@ -69,6 +72,11 @@ under Configure. It is off by default. A folder with things still in it is refus
 says the contents are to go too. Putting the Z-Wave controller into exclusion mode
 (`zwave` with `action="enter_exclusion"`) is behind the same two conditions: it removes the next
 device whose button is pressed from the network, and getting it back means pairing it again.
+
+A tool another plugin provides is behind the same two conditions only when its manifest says
+`"destructive": true` (see [Plugin-provided tools](providers.md)). The delete setting covers Claude
+Bridge's own deletes and those tools, and nothing else: a provider tool that does not declare itself
+destructive is that plugin's own business.
 
 ## The confirm step
 
@@ -172,12 +180,17 @@ creation) always return that bare message on failure.
 ## The change log
 
 From 3.4.0 Claude Bridge keeps a record of every call that needs the write or admin scope,
-whether it worked, failed or was refused. Nothing ever deletes it. Each entry says:
+whether it worked, failed or was refused. Refused means refused by its scope, by the delete
+setting, by the confirm step, for arguments it could not use (missing, empty, misspelt or of the
+wrong type), or by the rate limit. A key that keeps hitting the rate limit gets one entry a
+minute for each tool, not one for every call. Two things are not recorded: a call to a tool that does not exist,
+and a request sent without an id, which is refused before anything reads it as a call. Nothing
+ever deletes the log. Each entry says:
 
 - when, to the second
 - which access key, by the name it has in `scopes.json` ("default" when there is no
-  `scopes.json`, "unregistered" for a key the file does not name, "anonymous" for a call with no
-  key). The key itself is never written down
+  `scopes.json`, "unregistered" for a key the file does not name, "unnamed" for a key it lists
+  without a name, "anonymous" for a call with no key). The key itself is never written down
 - the tool and its arguments, including the full Python or script it ran, up to 64 KB of each
 - the outcome: done, failed (with the first 500 characters of the error), refused (with the
   reason), awaiting confirmation (held by the [confirm step](#the-confirm-step)), or started in the
@@ -200,12 +213,16 @@ The folder and files can be read only by the Mac user that runs Indigo. To read 
 - **Plugins > Claude Bridge > Print Recent Changes** writes the last 20 to the event log in plain
   lines and says where the files are.
 - **The `change_log` tool** lets Claude search it by time, tool, key or outcome. It is a read
-  tool, and a key without admin gets its text with the known credential values blanked, as it does
-  for scripts.
+  tool. A key without admin sees every entry, but an admin call (running Python or a script,
+  sending email, a webhook, a delete) comes back without its arguments or error text, with
+  `args_withheld` saying why: the time, the key's name, the tool and the outcome stay. Its other
+  text has the known credential values blanked, as it does for scripts. A search reads at most
+  20,000 entries, and says `scan_limit_reached` if it stops there before it has a full page.
 
 The entries are written by a thread of their own, so a busy log never slows a reply. If changes
-ever arrive faster than they can be written, the next entry records how many were missed, and
-the event log says so once.
+ever arrive faster than they can be written, or an entry cannot be written (a full disk, a folder
+the plugin cannot write to), the next entry that is written records how many were missed, the
+event log says so once, and `/health` shows the count to an admin key.
 
 ## What a read-only key can see
 
@@ -236,8 +253,9 @@ lines have every credential value Claude Bridge knows about replaced with a mark
 sent unredacted. An admin key sees the text as it is. A secret Claude Bridge does not know about,
 typed straight into a script, is not caught, so keep secrets in `IndigoSecrets.py`.
 
-The `/health` address shows the configured key names, their scopes and recent tool calls to an
-admin key only. Any other key gets the basic status and its own rate limits.
+The `/health` address shows the configured key names, their scopes, recent tool calls and the
+change log's write failures to an admin key only. Any other key gets the basic status and its own
+rate limits.
 
 **A note on variable values.** The Read tools that return variables (`get_variable_by_id`,
 `list_variables`, `home_status` and the like) return each variable's value in full, so any
@@ -253,7 +271,8 @@ shortened in the log line, though they're still returned to the caller as normal
 A web page on any site can make your browser send a request to a device on your home network.
 The MCP endpoint refuses any request whose `Origin` header names a site other than this Mac or
 the Indigo server itself (its own address and its Reflector), with HTTP 403, so a page you happen
-to open cannot drive your house through a browser that is already signed in. Requests with no
+to open cannot drive your house through a browser that is already signed in. The `/health` and
+`/explorer` pages refuse the same requests. Requests with no
 `Origin`, which is every client that is not a browser, are unaffected.
 
 ## Event webhooks — the outbound firewall

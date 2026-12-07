@@ -12,7 +12,12 @@
 The change log (3.4.0).
 
 Every tools/call that needs the write or admin scope is recorded, whether it
-worked, failed or was refused, one JSON object per line in a file per month:
+worked, failed or was refused, one JSON object per line in a file per month.
+"Refused" covers the scope check, the delete gate, the confirm step, arguments
+that could not be used (missing, null, unknown or of the wrong type) and the
+rate limit (once per key and tool a minute, so a flood is one line). Not
+recorded: a call to a tool that does not exist, and a request sent without an
+id, which is refused before it is read as a call:
 
     <Indigo>/Preferences/Plugins/com.clives.indigoplugin.claudebridge/
         change-log/changes-2026-09.jsonl
@@ -38,7 +43,13 @@ rather than written unredacted.
 Writing happens on a thread of its own. tools/call runs on the web server's
 single request thread, and a disk write there makes every page wait for it.
 The queue is bounded; a burst beyond it is counted, logged once, and the count
-recorded in the next entry, so a gap in the log is never silent.
+recorded in the next entry, so a gap in the log is never silent. An entry that
+cannot be written (folder unwritable, disk full) is counted the same way: a
+WARNING once per run of failures, the count in the next entry that is written,
+and the running totals in /health for an admin key.
+
+A key without admin scope reading the log through the change_log tool gets
+admin calls without their arguments or error text (withhold_admin_args).
 """
 
 import json
@@ -57,6 +68,12 @@ MAX_STRING_CHARS = 64 * 1024        # a whole script or block of Python fits
 MAX_ERROR_CHARS = 500
 QUEUE_MAX = 2000
 REDACTED_ARG = "[redacted: credential]"
+# Reading is bounded: it runs on the web server's request thread. A search
+# that finds too few matches stops after this many lines or files and says so.
+MAX_LINES_SCANNED = 20_000
+MAX_FILES_SCANNED = 24
+ADMIN_ARGS_WITHHELD = ("left out: this was an admin call, and its arguments and error text "
+                       "need an admin key to read")
 
 # execute_indigo_python / run_script called with only a job_id collect an
 # earlier run's result; they change nothing, and a client may ask many times.
@@ -109,6 +126,10 @@ class ChangeLog:
         self._dropped = 0
         self._drop_warned = False
         self._write_warned = False
+        self._unwritten = 0                  # entries that failed to write, not yet reported
+        self._write_failures_total = 0
+        self._last_write_error: Optional[str] = None
+        self._last_write_failure: Optional[float] = None
         self._lock = threading.Lock()
         self._job_keys: Dict[str, str] = {}          # job_id -> key name, for "job finished"
         # A job that finished before its "running" entry was recorded (the
@@ -196,22 +217,51 @@ class ChangeLog:
             try:
                 if entry is None:
                     return
-                self._write(self._finish(entry))
+                out, missed, unwritten = self._finish(entry)
+                self._write(out)
+                # Only now are the counts it carried reported: a failed write
+                # leaves them for the next entry instead of losing them.
+                with self._lock:
+                    self._dropped -= missed
+                    self._unwritten -= unwritten
+                    if missed:
+                        self._drop_warned = False
                 self._write_warned = False
             except Exception as exc:            # noqa: BLE001 — the writer must not die
+                with self._lock:
+                    self._unwritten += 1
+                    self._write_failures_total += 1
+                    self._last_write_error = f"{type(exc).__name__}: {exc}"
+                    self._last_write_failure = self._clock()
                 if not self._write_warned and self._logger:
                     self._logger.warning(f"Change log: could not write an entry ({exc}); "
-                                         f"it will keep trying with the next one")
+                                         f"it is counted, and the next entry written says "
+                                         f"how many were lost")
                 self._write_warned = True
             finally:
                 self._queue.task_done()
 
-    def _finish(self, entry: Dict[str, Any]) -> Dict[str, Any]:
-        """Redact, stamp and cap one entry just before it is written."""
+    def stats(self) -> Dict[str, Any]:
+        """For /health (admin only): whether the log is keeping up."""
         with self._lock:
-            missed, self._dropped = self._dropped, 0
-            if missed:
-                self._drop_warned = False
+            out: Dict[str, Any] = {
+                "folder": self.folder,
+                "write_failures_total": self._write_failures_total,
+                "lost_not_yet_reported": self._unwritten + self._dropped,
+            }
+            if self._last_write_error:
+                out["last_write_error"] = self._last_write_error
+                out["last_write_failure"] = datetime.fromtimestamp(
+                    self._last_write_failure).astimezone().isoformat(timespec="seconds")
+        return out
+
+    def _finish(self, entry: Dict[str, Any]):
+        """Redact, stamp and cap one entry just before it is written. Returns
+        the entry and the two counts it reports (queue overflow, failed
+        writes), which _run clears only once the entry is on disk."""
+        entry = dict(entry)
+        with self._lock:
+            missed, unwritten = self._dropped, self._unwritten
         try:
             values = self._secret_values() or {}
             if "args" in entry:
@@ -229,7 +279,9 @@ class ChangeLog:
         out.update(entry)
         if missed:
             out["missed_before_this"] = missed
-        return out
+        if unwritten:
+            out["not_written_before_this"] = unwritten
+        return out, missed, unwritten
 
     def _path_for(self, when: datetime) -> str:
         return os.path.join(self.folder, f"{FILE_PREFIX}{when:%Y-%m}{FILE_SUFFIX}")
@@ -238,9 +290,14 @@ class ChangeLog:
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
         path = self._path_for(datetime.fromisoformat(out["time"]))
         line = json.dumps(out, ensure_ascii=False, default=str) + "\n"
+        data = line.encode("utf-8")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.write(fd, line.encode("utf-8"))
+            while data:                       # a short write (disk nearly full) is finished
+                written = os.write(fd, data)
+                if written <= 0:
+                    raise OSError("the change log file took no bytes")
+                data = data[written:]
         finally:
             os.close(fd)
 
@@ -276,18 +333,37 @@ class ChangeLog:
              outcome: Optional[str] = None) -> Dict[str, Any]:
         """Newest first. `since` is a date or date-time in ISO form; the
         filters match exactly, ignoring case. Reads files newest first and
-        stops as soon as it has `limit` matches."""
+        stops as soon as it has `limit` matches, or after MAX_LINES_SCANNED
+        lines or MAX_FILES_SCANNED files, when `scan_limit_reached` is set:
+        it runs on the web server's request thread."""
         limit = max(1, min(int(limit), 500))
         since_dt = _parse_since(since)
+        # Files are named by LOCAL month, so compare in local time: an
+        # offset ahead of local time would otherwise skip last month's file.
+        since_month = None
+        if since_dt is not None:
+            local = since_dt.astimezone()
+            since_month = (local.year, local.month)
         want_tool = (tool or "").lower() or None
         want_key = (key or "").lower() or None
         want_outcome = (outcome or "").lower() or None
         found: List[Dict[str, Any]] = []
         skipped = 0
-        for path in reversed(self.files()):
-            if since_dt is not None and _month_of(path) < (since_dt.year, since_dt.month):
+        scanned = 0
+
+        def _stop() -> Dict[str, Any]:
+            return {"entries": found, "more": False, "unreadable_lines": skipped,
+                    "scan_limit_reached": True, "lines_scanned": scanned}
+
+        for files_read, path in enumerate(reversed(self.files())):
+            if since_month is not None and _month_of(path) < since_month:
                 break
-            for entry in reversed(_read_lines(path)):
+            if files_read >= MAX_FILES_SCANNED:
+                return _stop()
+            for entry in _read_lines_newest_first(path):
+                if scanned >= MAX_LINES_SCANNED:
+                    return _stop()
+                scanned += 1
                 if entry is None:
                     skipped += 1
                     continue
@@ -312,22 +388,59 @@ def _trim(d: Dict[str, Any], most: int = 200) -> None:
             d.pop(old, None)
 
 
-def _read_lines(path: str) -> List[Optional[Dict[str, Any]]]:
-    out: List[Optional[Dict[str, Any]]] = []
+def _read_lines_newest_first(path: str) -> Iterable[Optional[Dict[str, Any]]]:
+    """Each entry of one file, newest first, parsed only as it is reached, so
+    a search that stops early does not pay to parse the rest. None for a
+    line that is not a JSON object."""
     try:
         with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    out.append(obj if isinstance(obj, dict) else None)
-                except ValueError:
-                    out.append(None)
+            lines = fh.readlines()
     except OSError:
-        pass
-    return out
+        return
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            yield None
+            continue
+        yield obj if isinstance(obj, dict) else None
+
+
+def _is_admin_entry(entry: Dict[str, Any]) -> bool:
+    """Whether an entry records an admin call: its stored scope, or for an
+    entry without one (a background job's finish), the tool's own scope.
+    An unknown tool counts as admin, failing closed."""
+    scope = entry.get("scope")
+    if scope:
+        return scope == "admin"
+    from .scope_manager import required_scope_for
+    args = entry.get("args") if isinstance(entry.get("args"), dict) else None
+    return required_scope_for(str(entry.get("tool", "")), args) == "admin"
+
+
+def withhold_admin_args(result: Any) -> str:
+    """The change_log tool's reply for a caller without admin: entries for
+    admin calls keep their time, key name, tool, outcome and duration, and
+    lose their arguments and error text. Fails closed: a reply that cannot
+    be read is replaced by a refusal."""
+    try:
+        obj = json.loads(result) if isinstance(result, str) else result
+    except (TypeError, ValueError):
+        obj = None
+    if not isinstance(obj, dict):
+        return json.dumps({"success": False, "error": "the change log reply could not be "
+                                                      "checked, so it is withheld"})
+    for entry in obj.get("entries") or ():
+        if isinstance(entry, dict) and _is_admin_entry(entry):
+            had = [k for k in ("args", "error", "args_withheld") if k in entry]
+            for k in had:
+                entry.pop(k, None)
+            if had:
+                entry["args_withheld"] = ADMIN_ARGS_WITHHELD
+    return json.dumps(obj, ensure_ascii=False, default=str)
 
 
 def _month_of(path: str):

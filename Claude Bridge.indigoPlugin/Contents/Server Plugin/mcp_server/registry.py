@@ -105,7 +105,8 @@ class ToolSpec:
 
     def is_destructive_call(self, args: Optional[Dict[str, Any]] = None) -> bool:
         """True if this call goes through the delete gate."""
-        return self.destructive or (args or {}).get(ACTION_ARG) in self.destructive_actions
+        action = (args or {}).get(ACTION_ARG)
+        return self.destructive or (isinstance(action, str) and action in self.destructive_actions)
 
     @property
     def input_schema(self) -> Dict[str, Any]:

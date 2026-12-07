@@ -12,6 +12,7 @@ import json
 
 import pytest
 
+from mcp_server import registry
 from mcp_server.security import scope_manager as sm
 from mcp_server.security.scope_manager import ScopeManager, ScopeDenied, required_scope_for
 
@@ -106,7 +107,7 @@ def test_configured_explicit_default_applies_to_unknown(tmp_path):
     assert mgr.scopes_for_token("stranger") == {"read"}
     mgr.check("stranger", "list_devices")               # read ok
     with pytest.raises(ScopeDenied):
-        mgr.check("stranger", "device_turn_on")          # write denied
+        mgr.check("stranger", "device_control")          # write denied
 
 
 def test_empty_scope_list_means_deny_all(tmp_path):
@@ -123,7 +124,8 @@ def test_read_token_cannot_mutate(tmp_path):
     f = _write(tmp_path, {"tokens": {"phone": {"name": "phone-app", "scopes": ["read"]}}})
     mgr = ScopeManager(scopes_file=f)
     mgr.check("phone", "list_devices")                   # read ok
-    for tool in ("device_turn_on", "delete_device", "run_script", "unlock_device"):
+    for tool in ("device_control", "delete_device", "run_script", "lock_control"):
+        assert registry.spec_for(tool) is not None, f"{tool} is not a real tool"
         with pytest.raises(ScopeDenied):
             mgr.check("phone", tool)
 

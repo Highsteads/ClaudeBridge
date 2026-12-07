@@ -25,6 +25,7 @@ from .common.entity_index import EntityIndexManager
 from .handlers.list_handlers import ListHandlers
 from .security import (RateLimiter, RateLimitExceeded, ScopeManager, ScopeDenied,
                        delete_gate, DeleteDenied)
+from .security.delete_gate import DeleteArgumentError
 from .tools.action_control import ActionControlHandler
 from .tools.device_control import DeviceControlHandler
 from .tools.get_devices_by_type import GetDevicesByTypeHandler
@@ -54,11 +55,26 @@ from .security.secret_redactor import SecretRedactor
 from . import protocol_era as era
 
 
+class ResourceNotFound(Exception):
+    """A resource read for an object that does not exist (-32002)."""
+
+
+# What a key with no scopes is told when it asks to see anything.
+NO_SCOPES_MESSAGE = ("This access key has no scopes in scopes.json, so Claude Bridge shows it "
+                     "nothing. Give it scopes there and choose Reload scopes.json.")
+
+
 class MCPHandler:
     """Handles MCP protocol requests through Indigo IWS."""
     
     # MCP Protocol version we support
     PROTOCOL_VERSION = "2025-06-18"
+
+    # Most sessions one access key may hold. initialize past it evicts that
+    # key's own least recently used session, never another key's.
+    SESSION_MAX_PER_KEY = 32
+    # initialize is logged at INFO once per key per this many seconds.
+    INIT_LOG_INTERVAL = 3600.0
 
     # This plugin's own id — never a provider to itself (v2.26.0).
     SELF_PLUGIN_ID = "com.clives.indigoplugin.claudebridge"
@@ -119,6 +135,7 @@ class MCPHandler:
         self._sessions_lock = threading.Lock()
         self._session_idle_ttl = 24 * 3600   # prune sessions idle longer than this
         self._session_max = 500              # hard cap as a backstop
+        self._session_max_per_key = MCPHandler.SESSION_MAX_PER_KEY
 
         # Tool-call telemetry — rolling window of recent calls for /health metrics.
         # deque(maxlen) is append-atomic and self-trimming; _telemetry_lock guards
@@ -475,6 +492,9 @@ class MCPHandler:
             "rate_limiter": self._rate_limit_report(),
             "cache":  self.tool_cache.stats(),
             "scopes": self.scope_manager.summary(),
+            "change_log": (self.change_log.stats()
+                           if getattr(self, "change_log", None) is not None
+                           else {"running": False}),
         }
 
     def _rate_limit_report(self) -> Dict[str, Any]:
@@ -623,12 +643,15 @@ class MCPHandler:
                                                "not accepted"),
                 status=403)
         
-        # Only support POST
+        # Only support POST. The body is never empty: Indigo's web server
+        # turns an empty "content" into a 500 and a Web Server Error (see
+        # _accepted), so the 405 carries a short JSON-RPC error instead.
         if method != "POST":
             return {
                 "status": 405,
-                "headers": {"Allow": "POST"},
-                "content": ""
+                "headers": {"Allow": "POST", "Content-Type": "application/json; charset=utf-8"},
+                "content": json.dumps(self._json_error(
+                    None, -32600, "Method not allowed: this endpoint takes POST only")),
             }
 
         # Check Accept header - client must accept json or event-stream
@@ -677,6 +700,18 @@ class MCPHandler:
 
         is_notification = isinstance(payload, dict) and "id" not in payload
 
+        # A REQUEST sent without an id (tools/call, resources/read...) is not a
+        # notification, whatever its shape. It is never run: the caller could
+        # not be told what happened, so a switch or a delete would take effect
+        # behind a bare 202. The modern path drops such a message unrun too.
+        if is_notification and self._is_idless_request(payload):
+            self.logger.debug(f"Refused {payload['method']} sent without an id")
+            return self._json_response(
+                self._json_error(None, -32600,
+                                 f"Invalid Request: '{payload['method']}' is a request and "
+                                 f"needs an id; nothing was run"),
+                status=400)
+
         # Process single message
         try:
             # Single message
@@ -690,6 +725,10 @@ class MCPHandler:
                 if isinstance(resp, dict) and "error" in resp:
                     return self._json_response(resp, status=400)
                 return self._accepted()
+            if resp is None:
+                # A notification method sent WITH an id: it is answered as the
+                # request it claims to be, with an empty result, never "null".
+                resp = {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
             # An HTTP status other than 200, asked for by the dispatcher: 404
             # for a session this server does not know, 400 for a missing one.
@@ -721,6 +760,18 @@ class MCPHandler:
                 self._json_error(msg_id, -32603, "Internal error"),
                 status=200
             )
+
+    @staticmethod
+    def _is_idless_request(payload: Dict[str, Any]) -> bool:
+        """A well-formed legacy JSON-RPC message with no id whose method is
+        not a notification. Modern (2026-07-28) messages are left to
+        _dispatch_modern, which already drops one unrun."""
+        method = payload.get("method")
+        if payload.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return False
+        if method.startswith("notifications/"):
+            return False
+        return era.request_meta(payload.get("params")) is None
 
     @staticmethod
     def _accepted() -> Dict[str, Any]:
@@ -854,7 +905,7 @@ class MCPHandler:
 
         # Route to appropriate handler
         if method == "initialize":
-            return self._handle_initialize(msg_id, params)
+            return self._handle_initialize(msg_id, params, headers)
         elif method == "ping":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
         elif method == "notifications/cancelled":
@@ -879,6 +930,17 @@ class MCPHandler:
                       headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
         """The methods both protocol eras serve the same way. None for any
         other method, so each era decides what an unknown one gets."""
+        if method in self._NEED_SOME_SCOPE:
+            # A key scopes.json gives no scopes at all is shown nothing: not
+            # the tool list, not the prompts. (Resources need read already.)
+            refused = self._no_scope_refusal(msg_id, headers, method)
+            if refused:
+                return refused
+        if method in self._RATE_LIMITED_METHODS:
+            # The same data as the read tools, so the same per-key limit.
+            limited = self._rate_limit_refusal(msg_id, headers, method)
+            if limited:
+                return limited
         if method == "tools/list":
             return self._handle_tools_list(msg_id, params)
         if method == "tools/call":
@@ -904,6 +966,51 @@ class MCPHandler:
             if result is None:
                 return self._json_error(msg_id, -32602, f"Unknown prompt: {params.get('name')!r}")
             return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        return None
+
+    # Methods a key with no scopes at all is refused (tools/call and the
+    # resources check their own scopes), and the methods counted against a
+    # key's rate limit besides tools/call.
+    _NEED_SOME_SCOPE = frozenset({"tools/list", "prompts/list", "prompts/get"})
+    _RATE_LIMITED_METHODS = frozenset({"resources/read", "prompts/get"})
+
+    def _no_scope_refusal(self, msg_id: Any, headers: Optional[Dict[str, str]],
+                          what: str) -> Optional[Dict[str, Any]]:
+        """A refusal for a key that scopes.json lists with no scopes, or
+        does not list when there is no default; None otherwise."""
+        bearer = self._extract_bearer(headers or {})
+        if self.scope_manager.has_any_scope(bearer):
+            return None
+        self.logger.warning(f"⛔ {what} refused: key "
+                            f"'{self.scope_manager.name_for_token(bearer)}' has no scopes")
+        return self._json_error(msg_id, -32099, NO_SCOPES_MESSAGE)
+
+    def _rate_key(self, bearer: Optional[str], headers: Optional[Dict[str, str]]) -> str:
+        """The rate-limit bucket for a caller: its key; with no Bearer
+        header, a session this server issued; else one shared bucket. A
+        session id the client made up never gets a bucket of its own, or
+        rotating it would escape the limit."""
+        if bearer:
+            return bearer
+        sid = (headers or {}).get("mcp-session-id") or ""
+        lock = getattr(self, "_sessions_lock", None)
+        if sid and lock is not None:
+            with lock:
+                if sid in getattr(self, "_sessions", {}):
+                    return sid
+        return "anonymous"
+
+    def _rate_limit_refusal(self, msg_id: Any, headers: Optional[Dict[str, str]],
+                            what: str) -> Optional[Dict[str, Any]]:
+        bearer = self._extract_bearer(headers or {})
+        scopes = self.scope_manager.scopes_for_token(bearer)
+        try:
+            self.rate_limiter.check(self._rate_key(bearer, headers), scopes)
+        except RateLimitExceeded as rle:
+            self.logger.warning(f"⛔ Rate limit hit ({rle.window}) for {what}")
+            return self._json_error(
+                msg_id, -32099,
+                f"Rate limit exceeded: {rle.window}={rle.limit}; retry in {int(rle.retry_after)}s")
         return None
 
     def _dispatch_modern(self, msg: Dict[str, Any], msg_id: Any, method: str,
@@ -1047,7 +1154,8 @@ class MCPHandler:
     def _handle_initialize(
         self,
         msg_id: Any,
-        params: Dict[str, Any]
+        params: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Handle initialize request.
 
@@ -1067,15 +1175,20 @@ class MCPHandler:
             self.logger.debug(f"Client asked for protocol {requested_version!r}; "
                               f"offering {self.PROTOCOL_VERSION}")
 
-        # Create new session
+        # Create new session. Each session remembers the key that made it,
+        # so one key re-initialising in a loop pushes out only its own.
+        bearer = self._extract_bearer(headers or {})
+        owner = bearer or "anonymous"
         session_id = secrets.token_urlsafe(24)
         now_ts = time.time()
         with self._sessions_lock:
             self._prune_sessions_locked(now_ts)
+            self._evict_own_sessions_locked(owner)
             self._sessions[session_id] = {
                 "created": now_ts,
                 "last_seen": now_ts,
-                "client_info": client_info
+                "client_info": client_info,
+                "owner": owner,
             }
 
         result = {
@@ -1091,9 +1204,41 @@ class MCPHandler:
         # Add session ID for header
         result["_mcp_session_id"] = session_id
 
-        self.logger.info(f"\t✅ Client initialized: {client_name} | session: {session_id[:8]}")
+        line = f"\t✅ Client initialized: {client_name} | session: {session_id[:8]}"
+        if self._first_init_this_hour(owner, now_ts):
+            self.logger.info(line)
+        else:
+            self.logger.debug(line)
 
         return result
+
+    def _evict_own_sessions_locked(self, owner: str) -> None:
+        """Make room for one more session for `owner` by dropping its own
+        least recently used ones. MUST be called with _sessions_lock held."""
+        cap = getattr(self, "_session_max_per_key", self.SESSION_MAX_PER_KEY)
+        own = sorted((sid for sid, info in self._sessions.items()
+                      if info.get("owner", "anonymous") == owner),
+                     key=lambda sid: self._sessions[sid].get("last_seen", 0))
+        for sid in own[:max(0, len(own) - cap + 1)]:
+            self._sessions.pop(sid, None)
+            try:
+                self.rate_limiter.reset_session(sid)
+            except Exception:
+                pass
+
+    def _first_init_this_hour(self, owner: str, now_ts: float) -> bool:
+        """True the first time a key initialises in INIT_LOG_INTERVAL, so a
+        client re-initialising in a loop cannot flood the event log."""
+        seen = getattr(self, "_init_logged", None)
+        if seen is None:
+            seen = self._init_logged = {}
+        last = seen.get(owner)
+        if last is not None and now_ts - last < self.INIT_LOG_INTERVAL:
+            return False
+        if len(seen) > 200:
+            seen.clear()
+        seen[owner] = now_ts
+        return True
 
     def _handle_cancelled(self, params: Dict[str, Any]):
         """Handle cancellation notification."""
@@ -1146,7 +1291,7 @@ class MCPHandler:
                            or any(sc == "admin" for _, sc in spec.action_scopes))
         elif info.get("external_provider"):
             read_only = not info.get("write", True)
-            destructive = False
+            destructive = bool(info.get("destructive"))
         else:
             return {}
         out: Dict[str, Any] = {"readOnlyHint": read_only}
@@ -1175,6 +1320,9 @@ class MCPHandler:
         if tool_args is None:
             tool_args = {}
         elif not isinstance(tool_args, dict):
+            if tool_name in self._tools:
+                self._log_change(self._extract_bearer(headers), tool_name, {}, "refused",
+                                 error="the arguments were not a JSON object")
             return self._json_error(msg_id, -32602,
                                     f"Invalid params: arguments for {tool_name} must be a JSON object")
 
@@ -1183,23 +1331,28 @@ class MCPHandler:
 
         # ── Bearer / session identification ─────────────────────────────
         bearer = self._extract_bearer(headers)
-        session_id = headers.get("mcp-session-id", "")
         no_cache   = "no-cache" in (headers.get("cache-control") or "").lower()
 
         # ── Rate limit (admin scope gets 10x by default) ─────────────────
         # Key on the bearer first (stable per credential) so a session-rotating
-        # client shares one bucket per token rather than escaping the limit.
-        # Checked before a `confirm` spends its token, so a confirm that is
-        # told to retry still has a token to retry with.
+        # client shares one bucket per token rather than escaping the limit;
+        # with no bearer, only a session this server issued has a bucket of
+        # its own (see _rate_key). Checked before a `confirm` spends its
+        # token, so a confirm that is told to retry still has a token to
+        # retry with.
         scopes = self.scope_manager.scopes_for_token(bearer)
         try:
-            self.rate_limiter.check(bearer or session_id or "anonymous", scopes)
+            self.rate_limiter.check(self._rate_key(bearer, headers), scopes)
         except RateLimitExceeded as rle:
             self.logger.warning(f"⛔ Rate limit hit ({rle.window}) for {tool_name}")
-            return self._json_error(
-                msg_id, -32099,
-                f"Rate limit exceeded: {rle.window}={rle.limit}; retry in {int(rle.retry_after)}s"
-            )
+            message = (f"Rate limit exceeded: {rle.window}={rle.limit}; "
+                       f"retry in {int(rle.retry_after)}s")
+            # A write or delete stopped by the limit shows intent, so it is
+            # recorded, once per key and tool a minute: a flood stays one line.
+            if self._first_refusal_this_minute(bearer, tool_name):
+                self._log_change(bearer, tool_name, tool_args, "refused",
+                                 error=message + " (further refusals this minute not recorded)")
+            return self._json_error(msg_id, -32099, message)
 
         # ── A confirmed call becomes the call it confirms ────────────────
         # The token stands for one exact call made earlier by this same key.
@@ -1249,24 +1402,29 @@ class MCPHandler:
         sent_names = list(tool_args)
         null_required = sorted(k for k, v in tool_args.items() if v is None and k in required)
         if null_required:
-            return self._json_error(
-                msg_id, -32602,
-                f"Required argument(s) for {tool_name} cannot be null: {', '.join(null_required)}"
-            )
+            return self._refuse_arguments(
+                msg_id, bearer, tool_name, tool_args,
+                f"Required argument(s) for {tool_name} cannot be null: {', '.join(null_required)}")
         tool_args = {k: v for k, v in tool_args.items() if v is not None}
 
         # ── Irreversible-delete gate ─────────────────────────────────────
         # Sits AFTER the scope check and is independent of it. Admin scope
         # says the caller is trusted; it cannot say anyone meant to destroy
         # this particular object. Central here rather than in each handler so
-        # a new delete tool cannot be added without the gate applying.
+        # a new built-in delete tool cannot be added without the gate
+        # applying. A plugin-provided tool passes it only when its manifest
+        # says "destructive": true; one that does not is the provider's own
+        # business, and the delete setting does not cover it.
         try:
             delete_gate.check(tool_name, tool_args)
+        except DeleteArgumentError as bad:
+            return self._refuse_arguments(msg_id, bearer, tool_name, tool_args,
+                                          f"Invalid arguments for {tool_name}: {bad}")
         except DeleteDenied as dd:
             self.logger.warning(f"⛔ Delete refused for '{tool_name}': {dd}")
             self._log_change(bearer, tool_name, tool_args, "refused", error=str(dd))
             return self._json_error(msg_id, -32099, str(dd))
-        if spec is not None and spec.gated:
+        if (spec is not None and spec.gated) or (spec is None and delete_gate.is_gated(tool_name)):
             # Consumed by the gate above. The handlers are called with
             # **tool_args and none of them takes a `confirm` parameter, so it
             # has to come out here or every gated delete TypeErrors.
@@ -1278,10 +1436,9 @@ class MCPHandler:
         # than surfacing as an opaque -32603 from the **kwargs call below.
         missing  = [k for k in required if k not in tool_args]
         if missing:
-            return self._json_error(
-                msg_id, -32602,
-                f"Missing required argument(s) for {tool_name}: {', '.join(sorted(missing))}"
-            )
+            return self._refuse_arguments(
+                msg_id, bearer, tool_name, tool_args,
+                f"Missing required argument(s) for {tool_name}: {', '.join(sorted(missing))}")
 
         # ── Unknown-argument rejection (v2.12.1) ─────────────────────────
         # A misnamed argument must FAIL LOUDLY, never silently vanish: a
@@ -1294,11 +1451,10 @@ class MCPHandler:
         if props:
             unknown = [k for k in sent_names if k not in props]
             if unknown:
-                return self._json_error(
-                    msg_id, -32602,
+                return self._refuse_arguments(
+                    msg_id, bearer, tool_name, tool_args,
                     f"Unknown argument(s) for {tool_name}: {', '.join(sorted(unknown))} "
-                    f"— valid arguments: {', '.join(sorted(props))}"
-                )
+                    f"— valid arguments: {', '.join(sorted(props))}")
 
         # ── Schema-aware argument coercion (v2.27.3) ─────────────────────
         # Moved here from the proxy, which could not see the schemas and so
@@ -1308,7 +1464,8 @@ class MCPHandler:
             tool_args = coerce_to_schema(tool_args, props)
         except Exception as exc:
             self.logger.warning(f"⛔ Could not read the arguments for {tool_name}: {exc}")
-            return self._json_error(msg_id, -32602, f"Invalid arguments for {tool_name}: {exc}")
+            return self._refuse_arguments(msg_id, bearer, tool_name, tool_args,
+                                          f"Invalid arguments for {tool_name}: {exc}")
 
         # ── What the call acts on, and the confirm step ─────────────────
         # A tool that declares `actuates=` has its target worked out here, once,
@@ -1419,6 +1576,12 @@ class MCPHandler:
             # typed into it. A caller without admin gets every known secret
             # value blanked, on success as well as failure. The cache holds the
             # plain reply; each caller's copy is redacted on the way out.
+            # The change log goes further for a caller without admin: an
+            # admin call's arguments and error text are left out altogether,
+            # since they hold what admin tools exist to keep from it (the
+            # Python run, an email's body, a webhook's address).
+            if tool_name == "change_log" and "admin" not in scopes:
+                result = change_log_mod.withhold_admin_args(result)
             if spec is not None and spec.redact_output and "admin" not in scopes:
                 result, redacted_ok = self._redact_for_non_admin(tool_name, result)
                 ok = ok and redacted_ok
@@ -1480,6 +1643,29 @@ class MCPHandler:
                 outcome, job_id, error = self._change_outcome(result, ok, failure)
                 self._log_change(bearer, tool_name, tool_args, outcome,
                                  error=error, duration_ms=duration_ms, job_id=job_id)
+
+    def _refuse_arguments(self, msg_id: Any, bearer: Optional[str], tool_name: str,
+                          tool_args: Any, message: str) -> Dict[str, Any]:
+        """-32602 for arguments that cannot be used, recorded in the change
+        log when the tool is a write or admin one: nothing ran, but the call
+        shows what someone tried to change."""
+        self._log_change(bearer, tool_name, tool_args, "refused", error=message)
+        return self._json_error(msg_id, -32602, message)
+
+    def _first_refusal_this_minute(self, bearer: Optional[str], tool_name: str) -> bool:
+        """True for the first rate-limit refusal of a key and tool in a
+        minute, so a flood of refused calls is one change-log line."""
+        seen = getattr(self, "_rate_refusals_logged", None)
+        if seen is None:
+            seen = self._rate_refusals_logged = {}
+        now_ts = time.time()
+        key = (self.scope_manager.name_for_token(bearer), tool_name)
+        if now_ts - seen.get(key, 0.0) < 60.0:
+            return False
+        if len(seen) > 500:
+            seen.clear()
+        seen[key] = now_ts
+        return True
 
     def _log_change(self, bearer: Optional[str], tool_name: str, tool_args: Any,
                     outcome: str, *, error: Optional[str] = None,
@@ -1791,50 +1977,51 @@ class MCPHandler:
         params: Dict[str, Any],
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Handle resources/read request."""
+        """Handle resources/read request. A uri that is not a string is
+        invalid params; a resource that cannot be read is an error reply,
+        never a successful read carrying an error object."""
         denied = self._resources_scope_denied(msg_id, headers)
         if denied:
             return denied
         uri = params.get("uri")
 
-        if not uri:
+        if uri is None or uri == "":
             return self._json_error(msg_id, -32602, "Missing uri parameter")
-        
-        # Try exact match first
+        if not isinstance(uri, str):
+            return self._json_error(msg_id, -32602,
+                                    f"Invalid params: uri must be a string, not {type(uri).__name__}")
+
         if uri in self._resources:
-            try:
-                content = self._resources[uri]["function"]()
-                return self._resource_reply(msg_id, uri, content, headers)
-            except Exception as e:
-                self.logger.error(f"Resource {uri} error: {e}")
-                return self._json_error(
-                    msg_id, 
-                    -32603, 
-                    f"Resource read failed: {str(e)}"
-                )
-        
-        # Try pattern matching for parameterized resources
+            return self._read_resource(msg_id, uri, self._resources[uri]["function"], (), headers)
+
+        # Parameterised resources (e.g. "indigo://devices/{device_id}")
         for pattern, info in self._resources.items():
-            if "{" in pattern:  # Has parameters
-                # Simple pattern matching (e.g., "indigo://devices/{id}")
+            if "{" in pattern:
                 base_pattern = pattern.split("{")[0]
                 if uri.startswith(base_pattern):
-                    # Extract parameter value
                     param_value = uri[len(base_pattern):]
                     if param_value:
-                        try:
-                            content = info["function"](param_value)
-                            return self._resource_reply(msg_id, uri, content, headers)
-                        except Exception as e:
-                            self.logger.error(f"Resource {uri} error: {e}")
-                            return self._json_error(
-                                msg_id, 
-                                -32603, 
-                                f"Resource read failed: {str(e)}"
-                            )
-        
+                        return self._read_resource(msg_id, uri, info["function"],
+                                                   (param_value,), headers)
+
         return self._json_error(msg_id, -32002, f"Resource not found: {uri}")
-    
+
+    def _read_resource(self, msg_id: Any, uri: str, function, args: tuple,
+                       headers: Optional[Dict[str, str]]) -> Dict[str, Any]:
+        try:
+            content = function(*args)
+        except ResourceNotFound as nf:
+            self.logger.debug(f"Resource {uri}: {nf}")
+            return self._json_error(msg_id, -32002, f"Resource not found: {uri} ({nf})")
+        except ValueError as bad:
+            self.logger.debug(f"Resource {uri}: {bad}")
+            return self._json_error(msg_id, -32602, f"Invalid params: {bad}")
+        except Exception as e:
+            self.logger.error(f"Resource {uri} error: {type(e).__name__}: {e}")
+            return self._json_error(msg_id, -32603,
+                                    "Resource read failed: see the Claude Bridge event log")
+        return self._resource_reply(msg_id, uri, content, headers)
+
     # The resources that show log text or an automation's embedded scripts.
     # For a caller without admin their text is redacted, as the matching tools'
     # replies are (redact_output in the registry).
@@ -1881,9 +2068,12 @@ class MCPHandler:
             entries   = self.external_tools.rescan(self._builtin_tool_names, plugin_list=plugin_list)
             old_names = [n for n, t in self._tools.items() if t.get("external_provider")]
             unregister_dynamic_scopes(old_names)
+            delete_gate.unregister_dynamic_destructive(old_names)
             new_tools = {n: t for n, t in self._tools.items() if not t.get("external_provider")}
             for name, entry in entries.items():
                 register_dynamic_scope(name, "write" if entry.get("write") else "read")
+                if entry.get("destructive"):
+                    delete_gate.register_dynamic_destructive(name)
                 new_tools[name] = entry
             self._tools = new_tools
             try:
@@ -2010,15 +2200,21 @@ class MCPHandler:
             "function": self._resource_get_schedule
         }
     
-    # Resource implementation methods
+    # Resource implementation methods. Each returns the resource's JSON text
+    # or RAISES: ResourceNotFound for an object that does not exist, ValueError
+    # for an id that is not a number. _handle_resources_read turns those into
+    # error replies; until 3.12.3 they came back as a successful read whose
+    # text was an error object.
+    @staticmethod
+    def _resource_id(raw: str, what: str) -> int:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"the {what} id must be a number, got {raw!r}") from None
+
     def _resource_list_devices(self) -> str:
         """List all devices resource."""
-        try:
-            devices = self.list_handlers.list_all_devices()
-            return safe_json_dumps(devices)
-        except Exception as e:
-            self.logger.error(f"Resource list devices error: {e}")
-            return safe_json_dumps({"error": str(e)})
+        return safe_json_dumps(self.list_handlers.list_all_devices())
 
     def _resource_recent_logs(self) -> str:
         """Recent Indigo event-log lines (server-wide) as a readable resource.
@@ -2030,86 +2226,50 @@ class MCPHandler:
         """
         import indigo
         _LEVELS = {1: "Error", 3: "Warning", 8: "Info"}
-        try:
-            rows = indigo.server.getEventLogList(returnAsList=True, lineCount=200)
-            lines = []
-            for r in rows:
-                ts = r.get("TimeStamp")
-                lines.append({
-                    "time":    ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, "strftime") else str(ts),
-                    "source":  r.get("TypeStr", ""),
-                    "level":   _LEVELS.get(r.get("TypeVal"), str(r.get("TypeVal", ""))),
-                    "message": r.get("Message", ""),
-                })
-            return safe_json_dumps({"count": len(lines), "lines": lines})
-        except Exception as e:
-            self.logger.error(f"Resource recent logs error: {e}")
-            return safe_json_dumps({"error": str(e)})
-    
+        rows = indigo.server.getEventLogList(returnAsList=True, lineCount=200)
+        lines = []
+        for r in rows:
+            ts = r.get("TimeStamp")
+            lines.append({
+                "time":    ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, "strftime") else str(ts),
+                "source":  r.get("TypeStr", ""),
+                "level":   _LEVELS.get(r.get("TypeVal"), str(r.get("TypeVal", ""))),
+                "message": r.get("Message", ""),
+            })
+        return safe_json_dumps({"count": len(lines), "lines": lines})
+
     def _resource_get_device(self, device_id: str) -> str:
         """Get specific device resource."""
-        try:
-            device = self.data_provider.get_device(int(device_id))
-            if device is None:
-                return safe_json_dumps({
-                    "error": f"Device {device_id} not found"
-                })
-            return safe_json_dumps(device)
-        except Exception as e:
-            self.logger.error(f"Resource get device error: {e}")
-            return safe_json_dumps({"error": str(e)})
-    
+        device = self.data_provider.get_device(self._resource_id(device_id, "device"))
+        if device is None:
+            raise ResourceNotFound(f"Device {device_id} not found")
+        return safe_json_dumps(device)
+
     def _resource_list_variables(self) -> str:
         """List all variables resource."""
-        try:
-            variables = self.list_handlers.list_all_variables()
-            return safe_json_dumps(variables)
-        except Exception as e:
-            self.logger.error(f"Resource list variables error: {e}")
-            return safe_json_dumps({"error": str(e)})
-    
+        return safe_json_dumps(self.list_handlers.list_all_variables())
+
     def _resource_get_variable(self, variable_id: str) -> str:
         """Get specific variable resource."""
-        try:
-            variable = self.data_provider.get_variable(int(variable_id))
-            if variable is None:
-                return safe_json_dumps({
-                    "error": f"Variable {variable_id} not found"
-                })
-            return safe_json_dumps(variable)
-        except Exception as e:
-            self.logger.error(f"Resource get variable error: {e}")
-            return safe_json_dumps({"error": str(e)})
-    
+        variable = self.data_provider.get_variable(self._resource_id(variable_id, "variable"))
+        if variable is None:
+            raise ResourceNotFound(f"Variable {variable_id} not found")
+        return safe_json_dumps(variable)
+
     def _resource_list_actions(self) -> str:
         """List all action groups resource."""
-        try:
-            actions = self.list_handlers.list_all_action_groups()
-            return safe_json_dumps(actions)
-        except Exception as e:
-            self.logger.error(f"Resource list actions error: {e}")
-            return safe_json_dumps({"error": str(e)})
-    
+        return safe_json_dumps(self.list_handlers.list_all_action_groups())
+
     def _resource_get_action(self, action_id: str) -> str:
         """Get specific action group resource."""
-        try:
-            action = self.data_provider.get_action_group(int(action_id))
-            if action is None:
-                return safe_json_dumps({
-                    "error": f"Action group {action_id} not found"
-                })
-            return safe_json_dumps(action)
-        except Exception as e:
-            self.logger.error(f"Resource get action error: {e}")
-            return safe_json_dumps({"error": str(e)})
-    
+        action = self.data_provider.get_action_group(self._resource_id(action_id, "action group"))
+        if action is None:
+            raise ResourceNotFound(f"Action group {action_id} not found")
+        return safe_json_dumps(action)
+
     def _resource_list_triggers(self) -> str:
         """List triggers — same source as the list_triggers tool."""
-        try:
-            return safe_json_dumps(self.schedule_control_handler.list_triggers())
-        except Exception as e:
-            self.logger.error(f"Resource list triggers error: {e}")
-            return safe_json_dumps({"error": str(e)})
+        return safe_json_dumps(self.schedule_control_handler.list_triggers())
 
     def _resource_get_trigger(self, trigger_id: str) -> str:
         """One trigger, through the same renderer as get_automation.
@@ -2118,29 +2278,22 @@ class MCPHandler:
         a read, and a caller that fetched a trigger to find out what it does is
         not helped by a body with the body left out.
         """
-        try:
-            return safe_json_dumps(self.automation_detail_handler.get_details(
-                "trigger", int(trigger_id), include_scripts=True))
-        except Exception as e:
-            self.logger.error(f"Resource get trigger error: {e}")
-            return safe_json_dumps({"error": str(e)})
+        return self._automation_resource("trigger", trigger_id)
 
     def _resource_list_schedules(self) -> str:
         """List schedules — same source as the list_schedules tool."""
-        try:
-            return safe_json_dumps(self.schedule_control_handler.list_schedules())
-        except Exception as e:
-            self.logger.error(f"Resource list schedules error: {e}")
-            return safe_json_dumps({"error": str(e)})
+        return safe_json_dumps(self.schedule_control_handler.list_schedules())
 
     def _resource_get_schedule(self, schedule_id: str) -> str:
         """One schedule, through the same renderer as get_automation."""
-        try:
-            return safe_json_dumps(self.automation_detail_handler.get_details(
-                "schedule", int(schedule_id), include_scripts=True))
-        except Exception as e:
-            self.logger.error(f"Resource get schedule error: {e}")
-            return safe_json_dumps({"error": str(e)})
+        return self._automation_resource("schedule", schedule_id)
+
+    def _automation_resource(self, kind: str, raw_id: str) -> str:
+        details = self.automation_detail_handler.get_details(
+            kind, self._resource_id(raw_id, kind), include_scripts=True)
+        if isinstance(details, dict) and details.get("error") and not details.get("success", True):
+            raise ResourceNotFound(str(details["error"]))
+        return safe_json_dumps(details)
 
     # Helper methods
     def _json_response(self, obj: Any, status: int = 200) -> Dict[str, Any]:

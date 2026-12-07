@@ -4,13 +4,14 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     3.12.2
+# Version:     3.12.3
 
 try:
     import indigo
 except ImportError:
     pass
 
+import html as _html
 import json
 import logging
 import os
@@ -705,10 +706,44 @@ class Plugin(indigo.PluginBase):
         try:
             response = self.mcp_handler.handle_request(method, headers, body)
         except Exception as e:
-            self.logger.error(f"❌ MCP endpoint error: {e}")
-            return self._jsonrpc_http_error(500, body, f"Claude Bridge internal error: {e}")
+            # The detail stays in the event log; the caller gets a fixed
+            # message and a reference to find it by, never the exception text
+            # (an internal path, or anything the exception echoed).
+            ref = self._error_ref()
+            self.logger.error(f"❌ MCP endpoint error [{ref}]: {e}")
+            return self._jsonrpc_http_error(
+                500, body, f"Claude Bridge internal error; see the event log, reference {ref}")
         self._note_activity()
         return response
+
+    @staticmethod
+    def _error_ref() -> str:
+        """A short reference that ties an error reply to its event-log line."""
+        return f"{int(time.time() * 1000) & 0xFFFFFF:06x}"
+
+    def _side_endpoint_refusal(self, action, html: bool):
+        """The checks /health and /explorer share with /mcp: a web page from
+        another site is refused (the MCP endpoint's Origin guard), and for
+        the explorer, a key scopes.json gives no scopes is shown nothing.
+        Returns an IWS reply to send, or None to carry on."""
+        headers = {str(k).lower(): v for k, v in dict(action.props.get("headers", {}) or {}).items()}
+        origin = headers.get("origin")
+        if not self.mcp_handler._origin_allowed(origin):
+            self.logger.warning(f"⛔ Refused a request from a web page at {origin!r}: "
+                                f"not this Mac or the Indigo server")
+            message = "Forbidden: requests from this Origin are not accepted"
+            if html:
+                return {"status": 403, "headers": {"Content-Type": "text/html; charset=utf-8"},
+                        "content": f"<h1>Forbidden</h1><p>{message}</p>"}
+            return {"status": 403, "headers": {"Content-Type": "application/json; charset=utf-8"},
+                    "content": json.dumps({"status": "forbidden", "error": message})}
+        if html:
+            bearer = self.mcp_handler._extract_bearer(headers)
+            if not self.mcp_handler.scope_manager.has_any_scope(bearer):
+                from mcp_server.mcp_handler import NO_SCOPES_MESSAGE
+                return {"status": 403, "headers": {"Content-Type": "text/html; charset=utf-8"},
+                        "content": f"<h1>Forbidden</h1><p>{_html.escape(NO_SCOPES_MESSAGE)}</p>"}
+        return None
 
     @staticmethod
     def _jsonrpc_http_error(status: int, body: str, message: str) -> dict:
@@ -777,6 +812,9 @@ class Plugin(indigo.PluginBase):
                     "error":  "MCP handler not initialized",
                 }),
             }
+        refused = self._side_endpoint_refusal(action, html=False)
+        if refused:
+            return refused
         try:
             headers = dict(action.props.get("headers", {}) or {})
             data = self.mcp_handler.health_for_caller(headers, plugin_start_time=self._start_time)
@@ -786,11 +824,13 @@ class Plugin(indigo.PluginBase):
                 "content": json.dumps(data, default=str, indent=2),
             }
         except Exception as e:
-            self.logger.error(f"❌ Health endpoint error: {e}")
+            ref = self._error_ref()
+            self.logger.error(f"❌ Health endpoint error [{ref}]: {e}")
             return {
                 "status":  500,
                 "headers": {"Content-Type": "application/json"},
-                "content": json.dumps({"status": "error", "error": str(e)}),
+                "content": json.dumps({"status": "error",
+                                       "error": f"see the event log, reference {ref}"}),
             }
 
     ########################################
@@ -804,9 +844,10 @@ class Plugin(indigo.PluginBase):
         — its description, arguments, and required fields. Useful for users,
         plugin testers, and debugging during development.
 
-        Auth: gated by IWS bearer auth only (not the per-token scope layer).
-        Intentional — the page is read-only tool documentation, no secrets and
-        no mutation, so it carries no token strings or live data.
+        Auth: IWS bearer auth, then the MCP endpoint's Origin guard, and a key
+        that scopes.json gives no scopes at all is refused, as it is for
+        tools/list. Any key with a scope sees the whole page: it is read-only
+        tool documentation, with no token strings or live data.
         """
         if not self.mcp_handler:
             return {
@@ -814,6 +855,9 @@ class Plugin(indigo.PluginBase):
                 "headers": {"Content-Type": "text/html"},
                 "content": "<h1>Claude Bridge unavailable</h1><p>MCP handler not initialized.</p>",
             }
+        refused = self._side_endpoint_refusal(action, html=True)
+        if refused:
+            return refused
         try:
             mcp_endpoint = "/message/com.clives.indigoplugin.claudebridge/mcp/"
             html = self.mcp_handler.get_tool_explorer_html(endpoint_url=mcp_endpoint)
@@ -823,11 +867,13 @@ class Plugin(indigo.PluginBase):
                 "content": html,
             }
         except Exception as e:
-            self.logger.error(f"❌ Explorer endpoint error: {e}")
+            ref = self._error_ref()
+            self.logger.error(f"❌ Explorer endpoint error [{ref}]: {e}")
             return {
                 "status":  500,
                 "headers": {"Content-Type": "text/html"},
-                "content": f"<h1>Internal error</h1><pre>{e}</pre>",
+                "content": (f"<h1>Internal error</h1><p>See the Claude Bridge event log, "
+                            f"reference {_html.escape(ref)}.</p>"),
             }
 
     ########################################
@@ -845,7 +891,10 @@ class Plugin(indigo.PluginBase):
             return
         # default_scopes is READ for a new file: a token nobody listed gets
         # read-only access, not everything. Only a NEW file gets this — an
-        # existing scopes.json is never rewritten.
+        # existing scopes.json is never rewritten. The two keys are published
+        # placeholders (REPLACE_WITH_...): the loader refuses any entry still
+        # holding one, with an ERROR, so an unedited starter admits nothing
+        # through them.
         starter = {
             "default_scopes": ["read"],
             "tokens": {
@@ -882,15 +931,23 @@ class Plugin(indigo.PluginBase):
         if not self.mcp_handler:
             indigo.server.log("Claude Bridge: MCP handler not initialized", isError=True)
             return
-        ok = self.mcp_handler.scope_manager.reload()
+        manager = self.mcp_handler.scope_manager
+        ok = manager.reload()
         if ok:
-            summary = self.mcp_handler.scope_manager.summary()
+            summary = manager.summary()
             indigo.server.log(
                 f"Claude Bridge: scopes.json reloaded — {summary['tokens_configured']} token(s), "
                 f"default={summary['default_scopes']}"
             )
+            return
+        # Say exactly what access now applies: no file at all is every key
+        # admin (WARNING); a vanished or broken file keeps what was in force,
+        # or falls to read-only (ERROR). Never "using defaults".
+        line = f"Claude Bridge: {manager.status_line()}"
+        if manager.last_reload.get("result") == "unconfigured":
+            self.logger.warning(line)
         else:
-            indigo.server.log("Claude Bridge: scopes.json missing or invalid — using defaults")
+            self.logger.error(line)
 
     # ── Plugin-provided MCP tools (v2.26.0) ─────────────────────────────
 

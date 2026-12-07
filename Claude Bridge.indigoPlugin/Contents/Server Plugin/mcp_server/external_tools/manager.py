@@ -92,13 +92,27 @@ class ExternalToolManager:
                         f"name as one from {holder} — skipped")
                     self.skipped_names.append(exposed)
                     continue
+                description = f"{tool.description} [provided by the {m.display_name} plugin]"
+                schema = tool.input_schema
+                if tool.destructive:
+                    # The same confirm argument and wording a built-in delete
+                    # carries, so the model knows to pass confirm=true and the
+                    # unknown-argument check lets it through.
+                    from ..security import delete_gate
+                    schema = dict(schema)
+                    schema["properties"] = dict(schema.get("properties") or {})
+                    schema["properties"]["confirm"] = {
+                        "type": "boolean",
+                        "description": delete_gate.CONFIRM_ARG_DESCRIPTION}
+                    description += delete_gate.CONFIRM_DESCRIPTION_SUFFIX
                 entries[exposed] = {
-                    "description":       f"{tool.description} [provided by the {m.display_name} plugin]",
-                    "inputSchema":       tool.input_schema,
+                    "description":       description,
+                    "inputSchema":       schema,
                     "function":          self._make_function(m, tool),
                     "external_provider": m.plugin_id,
                     "write":             tool.write,
                     "confirm":           tool.confirm,
+                    "destructive":       tool.destructive,
                 }
         return entries
 
@@ -112,7 +126,8 @@ class ExternalToolManager:
             lines.append(f"{m.display_name} ({m.plugin_id}) — prefix '{m.prefix}', "
                          f"{len(m.tools)} tool(s), manifest {m.path}")
             for t in m.tools:
-                lines.append(f"    {m.exposed_name(t)}  [{'write' if t.write else 'read'}, "
+                kind = "write, destructive" if t.destructive else ("write" if t.write else "read")
+                lines.append(f"    {m.exposed_name(t)}  [{kind}, "
                              f"{t.timeout_seconds}s]")
         for pid in self.rejected:
             lines.append(f"REJECTED {pid} — its prefix is already claimed (see the event log)")

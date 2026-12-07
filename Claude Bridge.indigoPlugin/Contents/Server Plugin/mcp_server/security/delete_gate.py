@@ -31,7 +31,7 @@ tool gains or loses a recovery path, move it in or out of this set rather than
 adding a special case at the call site.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from .. import runtime_config
 
@@ -52,16 +52,43 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+# Plugin-provided tools whose manifest says "destructive": true. They are not
+# in the registry, so they are named here when they are registered and pass
+# the same gate as a built-in delete. A provider tool not named here is not
+# gated: the delete setting covers Claude Bridge's own deletes and the
+# provider tools that declare themselves destructive, nothing else.
+_DYNAMIC_DESTRUCTIVE: Set[str] = set()
+
+
+def register_dynamic_destructive(tool_name: str) -> None:
+    _DYNAMIC_DESTRUCTIVE.add(tool_name)
+
+
+def unregister_dynamic_destructive(tool_names) -> None:
+    for name in list(tool_names or ()):
+        _DYNAMIC_DESTRUCTIVE.discard(name)
+
+
+class DeleteArgumentError(ValueError):
+    """An argument the gate reads has the wrong type: the call is refused as
+    invalid params (-32602), never let through or answered with a traceback."""
+
+
 def is_gated(tool_name: str, tool_args: Optional[Dict[str, Any]] = None) -> bool:
     """True if this call must pass the gate. With no arguments, whether the
     whole tool is gated; with them, also whether the chosen action is (zwave's
-    enter_exclusion, which removes hardware from the network)."""
+    enter_exclusion, which removes hardware from the network). Raises
+    DeleteArgumentError when the action that decides it is not a string."""
     from .. import registry
     spec = registry.spec_for(tool_name)
     if spec is None:
-        return False
+        return tool_name in _DYNAMIC_DESTRUCTIVE
     if tool_args is None:
         return spec.destructive
+    if spec.destructive_actions and registry.ACTION_ARG in tool_args \
+            and not isinstance(tool_args[registry.ACTION_ARG], str):
+        raise DeleteArgumentError(f"'{registry.ACTION_ARG}' must be a string, not "
+                                  f"{type(tool_args[registry.ACTION_ARG]).__name__}")
     return spec.is_destructive_call(tool_args)
 
 

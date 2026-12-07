@@ -42,7 +42,9 @@ class RateLimiter:
     """
     Sliding-window limiter keyed by caller: the dispatcher passes the bearer
     token when there is one (so a client that rotates sessions still shares
-    one bucket per credential), else the Mcp-Session-Id, else "anonymous".
+    one bucket per credential), else the Mcp-Session-Id only if this server
+    issued it, else "anonymous" (a made-up session id never gets a bucket).
+    tools/call, resources/read and prompts/get are counted.
 
     Args:
         per_minute:   Max requests per 60-second window (per caller).
