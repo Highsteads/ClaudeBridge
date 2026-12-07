@@ -267,8 +267,11 @@ holding JSON, whether stored as text or as bytes, so a list of camera logins los
 and keeps each user name. In a web address such as `rtsp://user:pass@camera/stream` it hides the
 `user:pass` part and keeps the rest, even when the password holds a `/` or an `@`. A password
 made only of digits and followed by a `/` reads exactly like a port number, so it is left alone. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
-or a weather station's `passkey`, is hidden too. A value under some other name is not seen, and
-Python run with an admin key can still read anything.
+or a weather station's `passkey`, is hidden too. A count of tokens is not a token: a value whose
+name says token and nothing else of a credential, such as `happyHourTokens` holding 4 or
+`maxTokens` holding 2048, is shown when it is a number (or text of one to four digits), and a
+field marked `secure` stays hidden whatever it holds. A value under some other name is not
+seen, and Python run with an admin key can still read anything.
 
 ## The change log
 

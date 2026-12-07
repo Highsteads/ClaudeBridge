@@ -5,7 +5,8 @@
 #              lists of dicts, JSON text), in device props and states, and in
 #              variable and action group props; ordinary props that only look
 #              like a credential word are left alone; and the value redactor
-#              finds secrets nested under a name that is not itself one.
+#              finds secrets nested under a name that is not itself one. A
+#              count of tokens (a number under a 'token' name) is shown.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
 # Version:     1.0
@@ -75,6 +76,29 @@ def test_states_with_a_credential_name_are_masked_and_others_kept():
     out = device_props.redact_device_data(data, "")["states"]
     assert out["pincode"] == MASK and out["passkey"] == MASK
     assert out["onOffState"] is True and out["keyCount"] == 3 and out["pinState"] == "high"
+
+
+def test_a_count_of_tokens_is_shown_and_a_token_is_still_masked():
+    # SigenEnergyManager's Battery Manager: a state and a setting that count
+    # Octopus Happy Hour tokens read "********" until 3.12.12.
+    data = {"states": {"happyHourTokens": 4, "happyHourTokens.ui": "4", "maxTokens": 2048.0,
+                       "accessToken": "eyJhbGciOiJIUzI1NiJ9.abc", "refreshToken": "123456789",
+                       "pinToken": 1234, "tokenSecret": 99, "bearerToken": 7},
+            "pluginProps": {}}
+    out = device_props.redact_device_data(data, "")["states"]
+    assert out["happyHourTokens"] == 4 and out["happyHourTokens.ui"] == "4"
+    assert out["maxTokens"] == 2048.0
+    for name in ("accessToken", "refreshToken", "pinToken", "tokenSecret", "bearerToken"):
+        assert out[name] == MASK, name
+
+    prefs = {"happyHourTokensRequired": "2", "apiToken": "sk-live-abcdef123456",
+             "pushoverToken": "12345", "tokenCount": 3, "deviceToken": True}
+    shown, hidden = plugin_prefs.mask(prefs, frozenset({"tokenCount"}))
+    assert shown["happyHourTokensRequired"] == "2"
+    assert shown["apiToken"] == MASK and shown["pushoverToken"] == MASK
+    assert shown["tokenCount"] == MASK            # a field marked secure stays hidden
+    assert shown["deviceToken"] is True           # an on/off flag was never masked
+    assert "happyHourTokensRequired" not in hidden and "apiToken" in hidden
 
 
 @pytest.fixture()

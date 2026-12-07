@@ -198,6 +198,31 @@ def is_secret_state_name(name: Any) -> bool:
     return bool(_STRONG.search(str(name or "")))
 
 
+# A count of tokens is not a token. SigenEnergyManager's Battery Manager keeps
+# its Octopus Happy Hour tokens in the state happyHourTokens (an integer, 4 on
+# 07-12-2026) and the setting happyHourTokensRequired ("2"), and both read
+# "********" because "token" is a strong word. A credential token is a long
+# string; a count is a number. So a name whose ONLY credential word is "token"
+# is shown when it holds an int or float, or text of one to four digits. Any
+# other credential word in the name ("pinToken", "tokenSecret", "bearerToken"),
+# a field the plugin marks secure, and any other value keep the mask.
+_TOKEN = re.compile(r"token", re.I)
+_SHORT_COUNT = re.compile(r"\d{1,4}")
+
+
+def is_token_count(name: Any, value: Any) -> bool:
+    """Whether a value whose name reads as a credential only because it says
+    "token" is a count of tokens (shown) rather than a token (masked)."""
+    text = str(name or "")
+    if not _TOKEN.search(text) or is_secret_name(_TOKEN.sub("_", text)):
+        return False
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, str) and bool(_SHORT_COUNT.fullmatch(value.strip()))
+
+
 def as_mapping(value: Any) -> Optional[Dict[Any, Any]]:
     """A plain dict copy of anything that behaves as a mapping (keys() and
     item access), or None. indigo.Dict is not a dict subclass, so a test by
@@ -289,7 +314,8 @@ def mask_tree(value: Any, secure: FrozenSet[str] = frozenset(), path: str = "",
         out = {}
         for key, item in mapping.items():
             name = f"{path}{key}"
-            if (is_secret_name(key) or str(key) in secure) and _worth_masking(item):
+            named = is_secret_name(key) and not is_token_count(key, item)
+            if (named or str(key) in secure) and _worth_masking(item):
                 out[key] = MASK
                 hidden.append(name)
             else:
@@ -411,14 +437,16 @@ def redact_props(props: Any, plugin_id: str = "", xml_name: str = "Devices.xml")
 
 def redact_states(states: Any) -> Any:
     """A copy of a device's states with credential-named ones masked (a
-    HomeKit bridge's setup code, a weather station's pass key)."""
+    HomeKit bridge's setup code, a weather station's pass key); a count of
+    tokens is shown (see is_token_count)."""
     if states is None:
         return states
     try:
         plain = dict(states)
     except Exception:
         return states
-    return {k: (MASK if is_secret_state_name(k) and _worth_masking(v) else v)
+    return {k: (MASK if is_secret_state_name(k) and not is_token_count(k, v)
+                and _worth_masking(v) else v)
             for k, v in plain.items()}
 
 

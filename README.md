@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.12.11
+**Version:** 3.12.12
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,11 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.12.12 (2026-12-07)
+- **A count of tokens is shown.** A device state or setting whose name says token was always hidden as `********`, so the Octopus Happy Hour token count on the Battery Manager (`happyHourTokens`, 4) and its `happyHourTokensRequired` setting could not be read. A token used as a password is a long string of letters and numbers, and a count is a number, so a value whose name says token and nothing else of a credential is now shown when it holds a number or text of one to four digits. `accessToken`, `apiToken`, a token named with another credential word (`pinToken`, `bearerToken`, `tokenSecret`), and any field the plugin marks `secure` stay hidden.
+
+Still 75 tools: 34 read, 20 write, 21 admin.
+
 ### 3.12.11 (2026-12-07)
 Found by running 3.12.10 on a real Indigo 2025.2 server, where everything else tried passed.
 
@@ -65,14 +70,6 @@ Wording only, from the audit of 3.12.9, and a mend to the tests. No filter is al
 
 - **A refused filter names its real cause.** A pattern such as `^(\d+\.){3}\d+ .*kitchen.*light` was told its group was at fault when the row of `.*` after it was. A row of alternatives such as `(a|a|a)(a|a|a)...` was told it had too many repeats, and nine emoji written as `(a|b|c...)` were told about a class. Each now gets a message of its own.
 - **The tests pass on GitHub again.** The run for 3.12.9 failed 14 tests there and none here, because GitHub had a newer pytest that undoes a patch on the stand-in `indigo` by deleting it. The stand-in now survives that, and a guard test does the same delete by hand. The plugin itself was not at fault.
-
-Still 75 tools: 34 read, 20 write, 21 admin.
-
-### 3.12.9 (2026-12-07)
-One mend to the pattern check, from the audit of 3.12.8. This is the release that carries 3.12.4 to 3.12.8, none of which went out by itself.
-
-- **The pattern check counts what each character test costs.** 3.12.8 counted every test as one step, but a class listing many characters beyond U+FFFF is tested one member at a time, and one such pattern took nearly a second. A class may now list at most 8 characters or ranges beyond U+FFFF, and a fixed repeat such as `[a-z]{66}` is charged for the characters it has to test. The slowest of 107,247 allowed patterns tried took 15.2 ms. That is a search and not a proof.
-- **A refused number pattern says why.** `^\d+(\.\d+)?$` is still refused, because it puts a repeat of varying length inside an optional group. The message now says so and suggests `^-?[\d.]+$` or the `gt`, `gte`, `lt`, `lte` and `eq` operators.
 
 Still 75 tools: 34 read, 20 write, 21 admin.
 
