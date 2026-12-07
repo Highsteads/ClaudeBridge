@@ -57,7 +57,7 @@ import os
 import queue
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .secret_redactor import SecretRedactor, is_credential_name
@@ -71,6 +71,8 @@ REDACTED_ARG = "[redacted: credential]"
 # Reading is bounded: it runs on the web server's request thread. A search
 # that finds too few matches stops after this many lines or files and says so.
 MAX_LINES_SCANNED = 20_000
+# How far out of time order the file may be before a `since` search stops.
+SINCE_SLACK_SECONDS = 60
 MAX_FILES_SCANNED = 24
 ADMIN_ARGS_WITHHELD = ("left out: this was an admin call, and its arguments and error text "
                        "need an admin key to read")
@@ -368,12 +370,17 @@ class ChangeLog:
                     skipped += 1
                     continue
                 if since_dt is not None and _entry_time(entry) < since_dt:
-                    # Entries are written in time order and read newest first,
-                    # so once one with a real time is older than `since`, so is
-                    # everything after it. Stopping here, not reading on to the
-                    # line cap, keeps a `since` search from reporting
-                    # scan_limit_reached when no older match can exist.
-                    if _has_time(entry):
+                    # Entries are written in close to time order and read
+                    # newest first, but not strictly: a background job's held
+                    # "finished" entry can be written after a newer one, and
+                    # two threads can cross at a second boundary. So an older
+                    # entry is skipped, and the search stops only at one more
+                    # than SINCE_SLACK_SECONDS older than `since`. Stopping
+                    # there, not reading on to the line cap, keeps a `since`
+                    # search from reporting scan_limit_reached when no older
+                    # match can exist.
+                    if _has_time(entry) and \
+                            _entry_time(entry) < since_dt - timedelta(seconds=SINCE_SLACK_SECONDS):
                         return {"entries": found, "more": False, "unreadable_lines": skipped}
                     continue
                 if want_tool and str(entry.get("tool", "")).lower() != want_tool:

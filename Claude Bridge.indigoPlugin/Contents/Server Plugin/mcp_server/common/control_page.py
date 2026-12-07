@@ -168,14 +168,23 @@ def describe_action_steps(action_group: Any) -> List[Dict[str, Any]]:
             entry["action"] = schema.label(
                 schema.THERMOSTAT_ACTION_CODES, s.get("HVACAction"))
         elif cls == schema.ACTION_CLASS_UNIVERSAL:
-            entry["action"] = schema.label(
-                schema.UNIVERSAL_ACTION_CODES, s.get("UniversalAction"))
+            # The .indiDb decoder reads a universal step's code from
+            # DeviceAction and a variable from VarID; this read UniversalAction
+            # and VariableID. No GetControlPage reply with such a step has
+            # been captured, so read both spellings, the database's first
+            # (deep review U4, unverified either way).
+            code = s.get("DeviceAction")
+            if code is None:
+                code = s.get("UniversalAction")
+            entry["action"] = schema.label(schema.UNIVERSAL_ACTION_CODES, code)
 
-        for key, out_key in (("DeviceID", "device_id"),
-                             ("ActionGroupID", "action_group_id"),
-                             ("VariableID", "variable_id")):
-            if s.get(key) is not None:
-                entry[out_key] = s.get(key)
+        for keys, out_key in ((("DeviceID",), "device_id"),
+                              (("ActionGroupID",), "action_group_id"),
+                              (("VarID", "VariableID"), "variable_id")):
+            for key in keys:
+                if s.get(key) is not None:
+                    entry[out_key] = s.get(key)
+                    break
         out.append(entry)
     return out
 

@@ -16,10 +16,13 @@ process-wide sys.stdout / sys.stderr for a StringIO, which also caught what
 every other thread of the plugin host printed while a job ran. Now
 sys.stdout and sys.stderr are, once installed, a stream that sends a write
 from a job's own worker thread to that job's buffer and every other write to
-the stream it replaced (captured_output below). Output printed by a thread
-the job's code starts itself is not captured: it goes where the host's output
-goes. One run at a time is still the rule (the "slot" below), so the jobs and
-their buffers stay simple.
+the stream it replaced (captured_output below). A thread the job's code starts
+(threading.Thread, a ThreadPoolExecutor's workers, and threads those start)
+inherits the job's route, so what it prints reaches the job's buffer too. A
+thread that is still running when the job ends prints to the host's own
+output from then on. Threads the rest of the host starts are not touched.
+One run at a time is still the rule (the "slot" below), so the jobs and their
+buffers stay simple.
 
 Whose job it is
 ---------------
@@ -109,6 +112,25 @@ _ROUTES = threading.local()
 _INSTALL_LOCK = threading.Lock()
 
 
+class _Route:
+    """Where one job's output goes. Shared by the job's worker and every
+    thread it starts; closed when the job ends, so a thread that outlives the
+    job falls back to the host's output instead of writing into a buffer
+    nobody will read."""
+
+    __slots__ = ("out", "err", "live")
+
+    def __init__(self, out: Any, err: Any):
+        self.out, self.err, self.live = out, err, True
+
+
+def _route_buffer(which: str) -> Any:
+    route = getattr(_ROUTES, "route", None)
+    if route is None or not route.live:
+        return None
+    return route.out if which == "out" else route.err
+
+
 class _ThreadRoutedStream:
     """Stands in for sys.stdout or sys.stderr. A write from a thread that is
     running a job goes to that job's buffer; any other write goes to the
@@ -119,7 +141,7 @@ class _ThreadRoutedStream:
         self._cb_which = which
 
     def _cb_target(self) -> Any:
-        buf = getattr(_ROUTES, self._cb_which, None)
+        buf = _route_buffer(self._cb_which)
         return buf if buf is not None else self._cb_fallback
 
     def write(self, text: str) -> int:
@@ -149,6 +171,46 @@ def _install_routing() -> None:
             sys.stdout = _ThreadRoutedStream(sys.stdout, "out")
         if not isinstance(sys.stderr, _ThreadRoutedStream):
             sys.stderr = _ThreadRoutedStream(sys.stderr, "err")
+        _install_thread_inheritance()
+
+
+def _install_thread_inheritance() -> None:
+    """Wrap threading.Thread.start once so a thread started by a thread that
+    holds a route gets the same route for as long as it runs. A thread started
+    by any other thread is started exactly as before, at the cost of one
+    attribute read. Idempotent: a second call, or a plugin reload that loads
+    this module afresh, replaces the wrapper (keeping the original start)
+    rather than wrapping it again. Call with _INSTALL_LOCK held."""
+    current = threading.Thread.start
+    if getattr(current, "_cb_routes", None) is _ROUTES:
+        return
+    original = getattr(current, "_cb_original_start", current)
+
+    def start(self, *args, **kwargs):
+        route = getattr(_ROUTES, "route", None)
+        if route is not None and route.live:
+            run = self.run
+
+            def _routed_run():
+                _ROUTES.route = route
+                try:
+                    run()
+                finally:
+                    _ROUTES.route = None
+
+            self.run = _routed_run
+        return original(self, *args, **kwargs)
+
+    start._cb_routes = _ROUTES
+    start._cb_original_start = original
+    threading.Thread.start = start
+
+
+def current_route() -> Any:
+    """The route of the job this thread belongs to (its worker, or a thread
+    it started), or None. Compare with `is` to tell a job's threads apart."""
+    route = getattr(_ROUTES, "route", None)
+    return route if route is not None and route.live else None
 
 
 @contextlib.contextmanager
@@ -158,11 +220,13 @@ def captured_output() -> Iterator[Tuple[io.StringIO, io.StringIO]]:
     afterwards that another thread could be relying on."""
     out, err = io.StringIO(), io.StringIO()
     _install_routing()
-    _ROUTES.out, _ROUTES.err = out, err
+    route = _Route(out, err)
+    _ROUTES.route = route
     try:
         yield out, err
     finally:
-        _ROUTES.out = _ROUTES.err = None
+        route.live = False
+        _ROUTES.route = None
 
 
 class Job:

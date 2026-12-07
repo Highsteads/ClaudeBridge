@@ -197,3 +197,34 @@ def test_every_text_mode_subprocess_call_in_the_bundle_names_its_encoding():
                 if kw & {"text", "universal_newlines"} and "encoding" not in kw:
                     offenders.append(f"{os.path.relpath(path, SERVER_PLUGIN)}:{node.lineno}")
     assert not offenders, "text-mode subprocess calls with no encoding: " + ", ".join(offenders)
+
+
+# ── finding 93: never launch a client that is not running ──────────────────
+
+def _scripts_sent(monkeypatch):
+    sent = []
+
+    def _fake_run(argv, **kw):
+        sent.append(argv[-1])
+        return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    return sent
+
+
+def _activate_is_guarded(script):
+    lines = [ln.strip() for ln in script.splitlines() if ln.strip()]
+    act = next(i for i, ln in enumerate(lines) if ln.endswith("to activate"))
+    guard = [i for i, ln in enumerate(lines) if "is not running then error" in ln]
+    return bool(guard) and guard[0] < act
+
+
+def test_a_plugin_menu_click_checks_the_client_is_running_before_activate(monkeypatch):
+    sent = _scripts_sent(monkeypatch)
+    _Handler().execute_plugin_menu_item("Zigbee2MQTT Bridge", "Permit Join")
+    assert sent and _activate_is_guarded(sent[0])
+
+
+def test_a_client_menu_click_checks_the_client_is_running_before_activate(monkeypatch):
+    sent = _scripts_sent(monkeypatch)
+    _Handler().execute_client_menu_item(["Interfaces", "Z-Wave", "Disable"])
+    assert sent and _activate_is_guarded(sent[0])

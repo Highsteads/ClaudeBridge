@@ -7,10 +7,13 @@
 # Date:        21-11-2026
 # Version:     1.2 (3.10.0: who_controls and explain_device_changes)
 
+from typing import Any
+
 from ..common.paging import paged_reply, paging_args
 from ..registry import tool
 from ._schema import (AUTOMATION_ID, AUTOMATION_KIND, AUTOMATION_KINDS, DEVICE, bad_choice, boolean,
                       coerce_bool, enum, id_or_name, integer, number, refuse, string)
+from ..tools.base_handler import CallerError
 from ..tools.schedule_control.schedule_control_handler import (_resolve_action_group,
                                                                 _resolve_schedule,
                                                                 _resolve_trigger)
@@ -292,7 +295,10 @@ def action_execute_group(ctx, action_group_id, delay=None):
     # The handler takes an integer id only, so a name used to come back as
     # "action_group_id must be an integer". Resolve it here, by exact name.
     if isinstance(action_group_id, str) and not action_group_id.strip().lstrip("-").isdigit():
-        group = _resolve_action_group(action_group_id)
+        try:
+            group = _resolve_action_group(action_group_id)
+        except CallerError as exc:
+            return refuse(str(exc))
         if group is None:
             return refuse(f"No action group is called '{action_group_id}'. Give its ID "
                           f"(list_action_groups) or its exact name.")
@@ -309,8 +315,23 @@ def action_execute_group(ctx, action_group_id, delay=None):
                                                "false)")},
       required=["schedule_id"])
 def execute_schedule_now(ctx, schedule_id, ignore_conditions=None):
-    return ctx.extended_tools_handler.execute_schedule_now(
-        schedule_id, ignore_conditions=coerce_bool(ignore_conditions, default=False))
+    # The handler takes a numeric id only, so a name (which the schema and the
+    # confirm step both accept) failed after the token was spent (finding 126).
+    if isinstance(schedule_id, str) and not schedule_id.strip().lstrip("-").isdigit():
+        try:
+            sched = _resolve_schedule(schedule_id)
+        except CallerError as exc:
+            return refuse(str(exc))
+        if sched is None:
+            return refuse(f"No schedule is called '{schedule_id}'. Give its ID "
+                          f"(list_schedules) or its exact name.")
+        schedule_id = sched.id
+    ignore = coerce_bool(ignore_conditions, default=False)
+    result = ctx.extended_tools_handler.execute_schedule_now(schedule_id,
+                                                             ignore_conditions=ignore)
+    if not ignore:
+        _note_conditions(ctx, result, "schedule", "schedule_id")
+    return result
 
 
 @tool("fire_trigger", scope="write", invalidates={"device", "variable"}, actuates="automation",
@@ -321,7 +342,42 @@ def execute_schedule_now(ctx, schedule_id, ignore_conditions=None):
       properties={"trigger_id": id_or_name("Trigger ID (number) or trigger name (string)")},
       required=["trigger_id"])
 def fire_trigger(ctx, trigger_id):
-    return ctx.schedule_control_handler.fire_trigger(trigger_id)
+    result = ctx.schedule_control_handler.fire_trigger(trigger_id)
+    _note_conditions(ctx, result, "trigger", "trigger_id")
+    return result
+
+
+def _note_conditions(ctx, result: Any, kind: str, id_key: str) -> None:
+    """Say when a fired trigger or a run schedule has conditions: Indigo runs
+    its actions only if they pass, and this reply cannot tell whether they
+    did (finding 119). Read from the structure database; when that cannot be
+    read, say so rather than imply the actions ran."""
+    if not isinstance(result, dict) or result.get("success") is not True:
+        return
+    from ..adapters.indidb.schema import CONDITION_TYPES
+    record = None
+    try:
+        store = getattr(ctx, "indidb_store", None)
+        if store is not None:
+            record = store.get_structure(kind, int(result.get(id_key)))
+    except Exception:
+        record = None
+    if not isinstance(record, dict):
+        result["conditions"] = "unknown"
+        result["note"] = (f"Claude Bridge could not read this {kind}'s conditions. If it has "
+                          f"any, its actions ran only if they passed.")
+        return
+    condition = record.get("Condition")
+    if not isinstance(condition, dict) and isinstance(record.get("ActionGroup"), dict):
+        condition = record["ActionGroup"].get("Condition")
+    code = condition.get("Type") if isinstance(condition, dict) else 0
+    if code in (0, None):
+        result["conditions"] = "always"
+        return
+    label = CONDITION_TYPES.get(code, f"type {code}")
+    result["conditions"] = label
+    result["note"] = (f"This {kind} has a condition ({label}). Indigo runs its actions only "
+                      f"if the condition passes, and this reply cannot tell whether it did.")
 
 
 @tool("fire_indigo_event", scope="write", invalidates={"device", "variable"},
@@ -464,7 +520,10 @@ def remove_delayed_actions(ctx, kind, id=None):
             result.update(match)
         return result
     resolver = _resolve_schedule if kind == "schedule" else _resolve_trigger
-    elem = resolver(id)
+    try:
+        elem = resolver(id)
+    except CallerError as exc:
+        return refuse(str(exc))
     if elem is None:
         return refuse(f"No {kind} matches '{id}' — give its ID or its exact name")
     if kind == "schedule":

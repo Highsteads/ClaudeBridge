@@ -20,7 +20,8 @@ class ResultFormatter:
         query: str,
         minimal_fields: bool = False,
         search_metadata: Optional[Dict[str, Any]] = None,
-        state_detected: bool = False
+        state_detected: bool = False,
+        state_filtered: bool = False
     ) -> Dict[str, Any]:
         """
         Format search results for output.
@@ -58,14 +59,23 @@ class ResultFormatter:
 
         # Honest "not found" (3.12.0). A hit scoring under STRONG_MATCH shares
         # only some of the query's words: "kitchen lamp" finds every kitchen
-        # device at 0.25. Those are near misses, and when they are all there
-        # is, say so rather than present the best of them as the answer. A
-        # state query is left alone: its hits are justified by the state filter.
-        if not state_detected:
+        # device at 0.25. A name that only looks like the query ('Bedroom 3
+        # Lamp' for 'Bedroom 2 Lamp' scores 0.93) is a near miss too, whatever
+        # its score. When near misses are all there is, say so rather than
+        # present the best of them as the answer. Left alone only when a state
+        # filter was given and applied: its hits are justified by that filter.
+        # A state WORD in the query applies no filter, so it changes nothing.
+        fuzzy = set()
+        for entries in formatted["results"].values():
+            for entry in entries:
+                if entry.pop("_fuzzy", False):
+                    fuzzy.add(id(entry))
+        if not state_filtered:
             strong = 0
             for entries in formatted["results"].values():
                 for entry in entries:
-                    if (entry.get("relevance_score") or 0) < STRONG_MATCH:
+                    if (entry.get("relevance_score") or 0) < STRONG_MATCH \
+                            or id(entry) in fuzzy:
                         entry["partial_match"] = True
                     else:
                         strong += 1
@@ -121,6 +131,7 @@ class ResultFormatter:
         for entity in entities:
             # Extract similarity score
             score = entity.pop("_similarity_score", 0.0)
+            kind = entity.pop("_match_kind", None)
             
             # Create base formatted entry
             formatted_entry = {
@@ -137,6 +148,8 @@ class ResultFormatter:
             elif entity_type == "actions":
                 formatted_entry.update(self._format_action_fields(entity))
             
+            if kind == "fuzzy":
+                formatted_entry["_fuzzy"] = True
             formatted_entities.append(formatted_entry)
         
         return formatted_entities

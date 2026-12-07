@@ -26,6 +26,7 @@ from .handlers.list_handlers import ListHandlers
 from .security import (RateLimiter, RateLimitExceeded, ScopeManager, ScopeDenied,
                        delete_gate, DeleteDenied)
 from .security.delete_gate import DeleteArgumentError
+from .common import delete_effects
 from .tools.action_control import ActionControlHandler
 from .tools.device_control import DeviceControlHandler
 from .tools.get_devices_by_type import GetDevicesByTypeHandler
@@ -85,6 +86,10 @@ class MCPHandler:
     # session used in the last hour is dropped only when all of that key's
     # sessions are that fresh. SESSION_MAX stays the hard stop for all keys.
     SESSION_MAX_PER_KEY = 200
+    # A caller with no key, or with a key scopes.json does not list (any key
+    # IWS accepts), holds at most this many, so callers that are not the
+    # owner's listed keys cannot push his sessions out (audit C10).
+    SESSION_MAX_PER_UNLISTED = 32
     # initialize is logged at INFO once per key per this many seconds.
     INIT_LOG_INTERVAL = 3600.0
 
@@ -235,6 +240,7 @@ class MCPHandler:
             entity_index=self.entity_index_manager.get_entity_index(),
             logger=self.logger,
             freshen=self.entity_index_manager.refresh_if_dirty,
+            ready=self.entity_index_manager.is_ready,
         )
         
         # Get devices by type handler
@@ -404,11 +410,13 @@ class MCPHandler:
             sid for sid, info in self._sessions.items()
             if (now_ts - info.get("last_seen", 0)) > self._session_idle_ttl
         ]
-        # Hard cap: if still over the limit, drop the oldest by last_seen.
+        # Hard cap: if still over the limit, drop the oldest by last_seen,
+        # every unlisted or no-key caller's before any listed key's.
         if (len(self._sessions) - len(stale)) > self._session_max:
             remaining = sorted(
                 (s for s in self._sessions if s not in stale),
-                key=lambda s: self._sessions[s].get("last_seen", 0),
+                key=lambda s: (self._owner_is_listed(self._sessions[s].get("owner")),
+                               self._sessions[s].get("last_seen", 0)),
             )
             overflow = len(self._sessions) - len(stale) - self._session_max
             stale.extend(remaining[:overflow])
@@ -1228,6 +1236,8 @@ class MCPHandler:
         """Make room for one more session for `owner` by dropping its own
         least recently used ones. MUST be called with _sessions_lock held."""
         cap = getattr(self, "_session_max_per_key", self.SESSION_MAX_PER_KEY)
+        if not self._owner_is_listed(owner):
+            cap = min(cap, self.SESSION_MAX_PER_UNLISTED)
         own = sorted((sid for sid, info in self._sessions.items()
                       if info.get("owner", "anonymous") == owner),
                      key=lambda sid: self._sessions[sid].get("last_seen", 0))
@@ -1237,6 +1247,16 @@ class MCPHandler:
                 self.rate_limiter.reset_session(sid)
             except Exception:
                 pass
+
+    def _owner_is_listed(self, owner: Optional[str]) -> bool:
+        """Whether a session's owner is a key scopes.json lists (always True
+        with no scopes.json). A session made with no key is owned by
+        "anonymous", which is never listed on a configured install."""
+        bearer = None if owner in (None, "anonymous") else owner
+        try:
+            return bool(self.scope_manager.is_listed(bearer))
+        except Exception:
+            return False
 
     def _first_init_this_hour(self, owner: str, now_ts: float) -> bool:
         """True the first time a key initialises in INIT_LOG_INTERVAL, so a
@@ -1444,7 +1464,10 @@ class MCPHandler:
         except DeleteDenied as dd:
             self.logger.warning(f"⛔ Delete refused for '{tool_name}': {dd}")
             self._log_change(bearer, tool_name, tool_args, "refused", error=str(dd))
-            return self._json_error(msg_id, -32099, str(dd))
+            # Name the triggers that would go with a device before confirm is
+            # sent, not only after (finding 35). Never raises.
+            return self._json_error(msg_id, -32099,
+                                    str(dd) + delete_effects.refusal_note(tool_name, tool_args))
         if (spec is not None and spec.gated) or (spec is None and delete_gate.is_gated(tool_name)):
             # Consumed by the gate above. The handlers are called with
             # **tool_args and none of them takes a `confirm` parameter, so it

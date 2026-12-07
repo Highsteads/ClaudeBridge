@@ -73,3 +73,25 @@ def battery_pct(dev: Any) -> Optional[int]:
         except (ValueError, TypeError):
             pass
     return None
+
+
+# One rule for "which devices count for low battery", so audit and home_status
+# cannot give two different lists for one house without saying why.
+LOW_BATTERY_RULE_ALL     = "every device, disabled ones included"
+LOW_BATTERY_RULE_ENABLED = "enabled devices only"
+
+
+def low_battery_devices(devices: Any, threshold: int, include_disabled: bool) -> list:
+    """(device, percent) for each device at or below threshold, lowest first.
+    include_disabled says whether a disabled device counts: audit lists them
+    (a flat cell is worth knowing about wherever it is), home_status does not
+    (it reports on the house as it runs now)."""
+    low = []
+    for dev in devices:
+        if not include_disabled and not getattr(dev, "enabled", True):
+            continue
+        pct = battery_pct(dev)
+        if pct is not None and pct <= threshold:
+            low.append((dev, pct))
+    low.sort(key=lambda pair: pair[1])
+    return low

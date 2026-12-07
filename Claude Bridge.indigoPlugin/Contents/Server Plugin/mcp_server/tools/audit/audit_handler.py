@@ -26,12 +26,33 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common.battery import battery_pct as _battery_pct
+from ...common.battery import LOW_BATTERY_RULE_ALL, low_battery_devices
 from ...common.script_refs import (
     scripts_dirs as _scripts_dirs,
     iter_script_files as _iter_script_files,
     scan_scripts_for_ids as _scan_scripts_for_ids,
 )
+
+
+def _safe_len(collection) -> Optional[int]:
+    try:
+        return len(collection)
+    except Exception:
+        return None
+
+
+def _exists_directly(iid: int) -> bool:
+    """True when Indigo has a device or variable with this id, asked directly.
+    Iterating indigo.devices skips a device whose config was never saved
+    (measured under Indigo 26-08-2026, unverified under Woad), so a script
+    naming one was reported as an orphaned reference."""
+    for coll in (indigo.devices, indigo.variables):
+        try:
+            if iid in coll:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _days_since(ts) -> Optional[float]:
@@ -130,6 +151,9 @@ class AuditHandler(BaseToolHandler):
                     "disabled_schedules":  len(disabled_schedules),
                     "python_scripts":      script_count,
                     "total_devices":       len(list(indigo.devices)),
+                    # len() counts devices whose config was never saved, which
+                    # iterating indigo.devices skips (measured under Indigo).
+                    "total_devices_len":   _safe_len(indigo.devices),
                     "total_variables":     len(list(indigo.variables)),
                     "total_triggers":      len(list(indigo.triggers)),
                     "total_schedules":     len(list(indigo.schedules)),
@@ -137,6 +161,7 @@ class AuditHandler(BaseToolHandler):
                 },
                 "devices_in_error":   errors[:20],
                 "low_battery":        batteries[:20],
+                "low_battery_rule":   LOW_BATTERY_RULE_ALL,
                 "stale_devices":      stale[:20],
                 "empty_variables":    empty_vars[:20],
                 "disabled_triggers":  disabled_triggers[:20],
@@ -206,6 +231,7 @@ class AuditHandler(BaseToolHandler):
                 "threshold": threshold,
                 "count":     len(low),
                 "devices":   low,
+                "rule":      LOW_BATTERY_RULE_ALL,
             }
             self.log_tool_outcome("find_low_battery", True,
                                   f"{len(low)} devices below {threshold}%")
@@ -214,21 +240,16 @@ class AuditHandler(BaseToolHandler):
             return self.handle_exception(exc, "find_low_battery")
 
     def _collect_low_battery(self, threshold: int = 20) -> List[Dict[str, Any]]:
-        low = []
-        for did in indigo.devices:
-            dev = indigo.devices[did]
-            pct = _battery_pct(dev)
-            if pct is None:
-                continue
-            if pct <= threshold:
-                low.append({
-                    "id":           dev.id,
-                    "name":         dev.name,
-                    "battery_pct":  pct,
-                    "plugin_id":    dev.pluginId,
-                })
-        low.sort(key=lambda x: x["battery_pct"])
-        return low
+        # Disabled devices count here (LOW_BATTERY_RULE_ALL); home_status
+        # counts enabled ones only. Each entry says which it is.
+        devices = (indigo.devices[did] for did in indigo.devices)
+        return [{
+            "id":           dev.id,
+            "name":         dev.name,
+            "battery_pct":  pct,
+            "plugin_id":    dev.pluginId,
+            "enabled":      bool(getattr(dev, "enabled", True)),
+        } for dev, pct in low_battery_devices(devices, threshold, include_disabled=True)]
 
     # ────────────────────────────────────────────────────────────────────────
     # find_stale_devices
@@ -511,7 +532,7 @@ class AuditHandler(BaseToolHandler):
                  "note": "ID referenced via an Indigo entity accessor in scripts "
                          "but no matching device or variable"}
                 for iid, scripts in ctx_id_map.items()
-                if iid not in all_known
+                if iid not in all_known and not _exists_directly(iid)
             ]
 
             write_conflicts = []

@@ -57,6 +57,9 @@ def rig(tmp_path, monkeypatch):
     handler = PluginControlHandler(data_provider=None, logger=log)
     handler.ACTION_DEADLINE_SECONDS = 0.3
     fetched = []
+    logged = []
+    monkeypatch.setattr(pch.indigo.server, "log", lambda msg, *a, **k: logged.append(msg),
+                        raising=False)
 
     def _install(action):
         plugin = FakePlugin(tmp_path, action)
@@ -66,7 +69,8 @@ def rig(tmp_path, monkeypatch):
             return plugin
         monkeypatch.setattr(pch.indigo.server, "getPlugin", _get, raising=False)
         return plugin
-    return SimpleNamespace(handler=handler, install=_install, fetched=fetched, rec=rec)
+    return SimpleNamespace(handler=handler, install=_install, fetched=fetched, rec=rec,
+                           logged=logged)
 
 
 def test_a_quick_action_returns_its_result(rig):
@@ -90,12 +94,33 @@ def test_a_hung_action_is_abandoned_at_the_deadline(rig):
         assert "may still be running" in out["error"]
     finally:
         release.set()
-    # The late outcome is logged when it lands, not lost.
+    # The late outcome reaches the event log when it lands, whatever the
+    # plugin's own log level (the reply told the caller to look there).
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline and not any("after its reply" in m
-                                                  for m in rig.rec.lines):
+                                                  for m in rig.logged):
         time.sleep(0.02)
-    assert any("after its reply" in m for m in rig.rec.lines)
+    assert any("after its reply" in m for m in rig.logged)
+
+
+def test_a_plugin_with_a_stuck_action_gets_nothing_more_until_it_finishes(rig):
+    release = threading.Event()
+    plugin = rig.install(lambda: release.wait(5) and "late")
+    first = rig.handler.execute_device_action("open_valve", plugin_id="com.acme.valves")
+    try:
+        assert first["timed_out"] is True
+        again = rig.handler.execute_device_action("open_valve", plugin_id="com.acme.valves")
+        assert again["success"] is False and "still running" in again["error"]
+        assert "open_valve" in again["still_running"]
+        assert len(plugin.calls) == 1, "a retry must not start a second blocked call"
+    finally:
+        release.set()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and rig.handler._stuck_action("com.acme.valves"):
+        time.sleep(0.02)
+    rig.install(lambda: "quick")
+    after = rig.handler.execute_device_action("open_valve", plugin_id="com.acme.valves")
+    assert after["success"] is True
 
 
 def test_an_action_that_raises_is_a_failure(rig):

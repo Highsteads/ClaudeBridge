@@ -67,8 +67,8 @@ _CHECKS = {
           "Contents/Resources. lint: plugin.py against CliveS-plugin conventions (header, log() "
           "helper, no bare print(), open() of .py with encoding='utf-8', no hardcoded Indigo "
           "version paths, the pluginId loop-guard with subscribeToChanges). diff: the source "
-          "repo bundle against the installed one (stale assets, gutted Packages, version "
-          "mismatch). packages: the {name: version} of every bundled library. Default: all five."),
+          "repo bundle against the installed one (stale assets, version mismatch); it skips "
+          "Contents/Packages, so use packages to look for a gutted Packages folder. packages: the {name: version} of every bundled library. Default: all five."),
       properties={
           "plugin_name": _PLUGIN_NAME,
           "checks": {"type": "array", "items": {"type": "string", "enum": list(_CHECKS)},
@@ -104,8 +104,9 @@ def plugin_check(ctx, plugin_name, checks=None):
 
 @tool("plugin_refresh_deps", scope="admin", invalidates={"plugin"},
       description=("Delete the pip-install success marker so Indigo re-runs requirements.txt "
-                   "on next plugin restart. restart=true also triggers the restart "
-                   "immediately (refused for Claude Bridge itself)."),
+                   "on next plugin restart. restart=true also asks an enabled plugin to restart "
+                   "at once (refused for Claude Bridge itself; a plugin that is not enabled is "
+                   "left alone and the reply says restarted false)."),
       properties={"plugin_name": _PLUGIN_NAME,
                   "restart": boolean("Restart plugin after (default false)")},
       required=["plugin_name"])
@@ -160,9 +161,12 @@ def list_plugin_actions(ctx, plugin_id=None, device_id=None, action_type_id=None
           "alone for a plugin-level action. props carries the action's ConfigUI fields; "
           "list_plugin_actions shows the ids, which need a device, and the fields. The "
           "call is checked against the plugin's Actions.xml first, so an unknown action id, a "
-          "device action with no device, or a stopped owning plugin come back as errors "
-          "before anything is sent. Indigo itself does nothing in all three cases, and says "
-          "nothing for the last two. A plugin action "
+          "device action with no device, a device the action's deviceFilter does not fit, or "
+          "a stopped owning plugin come back as errors before anything is sent. Indigo itself "
+          "does nothing in the first two cases and the last, and says nothing. When the "
+          "Actions.xml cannot be read, the call is sent unchecked and the reply carries "
+          "unverified true. While an earlier action to the same plugin is still running past "
+          "its deadline, nothing more is sent to that plugin. A plugin action "
           "reports success by changing state, not by returning a value, so re-read the device "
           f"to confirm the effect. The call waits at most {MAX_WAIT_SECONDS} seconds: an action "
           "still going "

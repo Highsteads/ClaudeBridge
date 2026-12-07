@@ -353,3 +353,19 @@ def test_an_entry_without_a_stored_scope_is_judged_by_its_tool():
                                     {"tool": "fire_trigger", "error": "no such trigger"}]})
     out = json.loads(cl.withhold_admin_args(reply))["entries"]
     assert "error" not in out[0] and out[1]["error"] == "no such trigger"
+
+
+def test_a_since_search_reads_past_an_entry_written_out_of_order(tmp_path):
+    # Audit C9: a background job's held "finished" entry can be written after
+    # a newer one. With `since` in that second, the older entry must not end
+    # the search before the matching entry written just before it.
+    # File order, first written first: too-old, match, held.
+    lines = [{"time": "2026-11-20T09:58:00+00:00", "tool": "too-old"},
+             {"time": "2026-11-20T10:00:05+00:00", "tool": "match"},
+             {"time": "2026-11-20T10:00:03+00:00", "tool": "held"}]
+    folder, _ = _month_file(tmp_path, lines)
+    log = cl.ChangeLog(str(folder), secret_values=dict)
+    got = log.read(since="2026-11-20T10:00:04+00:00")
+    assert [e["tool"] for e in got["entries"]] == ["match"]
+    assert got.get("scan_limit_reached") is not True
+    log.stop()

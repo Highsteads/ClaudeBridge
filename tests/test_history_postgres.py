@@ -85,7 +85,7 @@ class FakePg:
                               f"ORDER BY id DESC LIMIT 1", (floor_id,)).fetchone()
         return (self._dt(r[0]), r[1]) if r else None
 
-    def variable_rows(self, table, floor_id, limit, newest_first):
+    def variable_rows(self, table, floor_id, limit, newest_first, budget_seconds=None):
         order = "DESC" if newest_first else "ASC"
         return [(self._dt(r[0]), r[1]) for r in self.conn.execute(
             f"SELECT ts, value FROM {table} WHERE id >= ? ORDER BY id {order} LIMIT ?",

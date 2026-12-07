@@ -56,6 +56,13 @@ class EntityIndex:
 
     def _score(self, query: str, entity: Dict[str, Any]) -> float:
         """Return a 0.0-1.0 relevance score for an entity against a query."""
+        return self._score_kind(query, entity)[0]
+
+    def _score_kind(self, query: str, entity: Dict[str, Any]) -> Tuple[float, str]:
+        """(score, kind of match): name, words, fuzzy, description, alias,
+        partial or none. A fuzzy name ratio can score high for a different
+        device ('Bedroom 3 Lamp' for 'Bedroom 2 Lamp' is 0.93), so the kind
+        lets the reply call it a near miss whatever its score."""
         q     = query.lower().strip()
         name  = str(entity.get("name",        "")).lower()
         desc  = str(entity.get("description", "")).lower()
@@ -64,20 +71,20 @@ class EntityIndex:
 
         # Exact substring in name
         if q in name:
-            return 1.0
+            return 1.0, "name"
 
         # All query words present in name
         if words and all(w in name for w in words):
-            return 0.95
+            return 0.95, "words"
 
         # Fuzzy ratio on name
         ratio = SequenceMatcher(None, q, name).ratio()
         if ratio >= 0.6:
-            return ratio
+            return ratio, "fuzzy"
 
         # Exact substring in description or model
         if q in desc or q in model:
-            return 0.75
+            return 0.75, "description"
 
         # Type-alias category bridge: e.g. "light" -> a dimmer's aliases,
         # "plug" -> a relay's, "motion" -> an occupancy sensor's. Aliases are
@@ -86,17 +93,17 @@ class EntityIndex:
         aliases = aliases_for(entity)
         if aliases:
             if q in aliases:
-                return 0.7
+                return 0.7, "alias"
             if words and all(w in aliases for w in words):
-                return 0.7
+                return 0.7, "alias"
 
         # Partial word matches across name + description + aliases
         if words:
             matched = sum(1 for w in words if w in name or w in desc or w in aliases)
             if matched:
-                return 0.5 * (matched / len(words))
+                return 0.5 * (matched / len(words)), "partial"
 
-        return 0.0
+        return 0.0, "none"
 
     # ------------------------------------------------------------------
     # Search
@@ -135,16 +142,18 @@ class EntityIndex:
             if et not in self._store:
                 continue
             for entity in self._store[et]:
-                score = self._score(query, entity)
+                score, kind = self._score_kind(query, entity)
                 for variant in variants:
                     if score >= 1.0:
                         break  # already a perfect literal hit
-                    variant_score = self._score(variant, entity) * _SYNONYM_DISCOUNT
+                    variant_score, variant_kind = self._score_kind(variant, entity)
+                    variant_score *= _SYNONYM_DISCOUNT
                     if variant_score > score:
-                        score = variant_score
+                        score, kind = variant_score, variant_kind
                 if score >= similarity_threshold:
                     item = dict(entity)
                     item["_similarity_score"] = score
+                    item["_match_kind"]       = kind
                     item["_entity_type"]      = et.rstrip("s")  # 'devices' -> 'device'
                     results.append(item)
 

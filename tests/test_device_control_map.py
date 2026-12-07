@@ -265,7 +265,8 @@ def test_what_only_reads_the_device_is_kept_apart(rig):
     out = cmap.who_controls(DEV_LAMP)
     assert [c["id"] for c in out["checks_it"]] == [TRIG_MOTION]
     sensor = cmap.who_controls(DEV_SENSOR)
-    assert [r["id"] for r in sensor["reacts_to_it"]] == [TRIG_MOTION]
+    # The plugin event trigger whose settings name the sensor fires on it too.
+    assert sorted(r["id"] for r in sensor["reacts_to_it"]) == [TRIG_MOTION, TRIG_OFF]
 
 
 def test_the_sources_can_be_switched_off(rig):

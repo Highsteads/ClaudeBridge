@@ -349,7 +349,7 @@ def test_a_late_ping_refusal_is_logged_in_plain_words(zw, caplog):
 
 # ── start_optimize: false or 0.0 is not "the whole network" (finding 91) ────
 
-@pytest.mark.parametrize("device_id", [False, True, 0.0, 9.0])
+@pytest.mark.parametrize("device_id", [False, True, 0.0, 9.5])
 def test_start_optimize_refuses_a_boolean_or_float_id(zw, device_id):
     ext, z = zw(reply=None)
     out = ext.zwave_start_network_optimize(device_id)
@@ -362,3 +362,16 @@ def test_start_optimize_whole_network_is_still_reached_on_purpose(zw, device_id)
     ext, z = zw(reply=None)
     ext.zwave_start_network_optimize(device_id)
     assert z.calls and z.calls[0][0] == "startNetworkOptimize" and z.calls[0][1:] == ((), {})
+
+
+def test_start_optimize_reads_a_whole_float_id_as_that_id(zw):
+    # Audit C7: JSON clients send ids as 123456789.0; 3.12.3 ran it on that
+    # device, and it must reach the same call as the int id.
+    ext, z = zw(reply=None)
+    by_int = ext.zwave_start_network_optimize(9)
+    calls_int = list(z.calls)
+    ext, z = zw(reply=None)
+    by_float = ext.zwave_start_network_optimize(9.0)
+    assert list(z.calls) == calls_int
+    assert by_float.get("success") == by_int.get("success")
+    assert "device_id must be" not in str(by_float)

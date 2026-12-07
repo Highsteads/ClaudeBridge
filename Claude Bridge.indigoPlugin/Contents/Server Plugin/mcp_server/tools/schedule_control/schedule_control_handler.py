@@ -27,7 +27,7 @@ try:
 except ImportError:
     pass
 
-from ..base_handler import BaseToolHandler
+from ..base_handler import BaseToolHandler, CallerError
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
@@ -73,50 +73,44 @@ def _trigger_to_dict(t) -> Dict[str, Any]:
     return d
 
 
-def _resolve_schedule(id_or_name: Union[int, str]):
-    """Return an Indigo schedule object by numeric ID or name, or None."""
+def _resolve_named(collection, id_or_name: Union[int, str], kind: str):
+    """An Indigo object by numeric ID or by name, or None when nothing
+    matches. A name matching several (ignoring case) is used only when exactly
+    one of them matches with its case too; otherwise CallerError names the
+    ids, so a disable or a fire never acts on whichever came first (finding
+    120)."""
     try:
-        sid = int(id_or_name)
-        if sid in indigo.schedules:
-            return indigo.schedules[sid]
+        oid = int(id_or_name)
+        if oid in collection:
+            return collection[oid]
     except (ValueError, TypeError):
         pass
-    # Name lookup (case-insensitive)
-    name_lower = str(id_or_name).lower()
-    for s in indigo.schedules:
-        if indigo.schedules[s].name.lower() == name_lower:
-            return indigo.schedules[s]
-    return None
+    wanted = str(id_or_name)
+    matches = [collection[o] for o in collection
+               if str(collection[o].name).lower() == wanted.lower()]
+    if len(matches) > 1:
+        exact = [m for m in matches if m.name == wanted]
+        if len(exact) == 1:
+            return exact[0]
+        ids = ", ".join(str(m.id) for m in matches)
+        raise CallerError(f"{len(matches)} {kind}s are called '{wanted}' (ids {ids}); "
+                          f"nothing was done. Give the id of the one you mean.")
+    return matches[0] if matches else None
+
+
+def _resolve_schedule(id_or_name: Union[int, str]):
+    """Return an Indigo schedule object by numeric ID or name, or None."""
+    return _resolve_named(indigo.schedules, id_or_name, "schedule")
 
 
 def _resolve_trigger(id_or_name: Union[int, str]):
     """Return an Indigo trigger object by numeric ID or name, or None."""
-    try:
-        tid = int(id_or_name)
-        if tid in indigo.triggers:
-            return indigo.triggers[tid]
-    except (ValueError, TypeError):
-        pass
-    name_lower = str(id_or_name).lower()
-    for t in indigo.triggers:
-        if indigo.triggers[t].name.lower() == name_lower:
-            return indigo.triggers[t]
-    return None
+    return _resolve_named(indigo.triggers, id_or_name, "trigger")
 
 
 def _resolve_action_group(id_or_name: Union[int, str]):
     """Return an Indigo action group object by numeric ID or name, or None."""
-    try:
-        agid = int(id_or_name)
-        if agid in indigo.actionGroups:
-            return indigo.actionGroups[agid]
-    except (ValueError, TypeError):
-        pass
-    name_lower = str(id_or_name).lower()
-    for ag in indigo.actionGroups:
-        if indigo.actionGroups[ag].name.lower() == name_lower:
-            return indigo.actionGroups[ag]
-    return None
+    return _resolve_named(indigo.actionGroups, id_or_name, "action group")
 
 
 def _enable_kwargs(value: bool,

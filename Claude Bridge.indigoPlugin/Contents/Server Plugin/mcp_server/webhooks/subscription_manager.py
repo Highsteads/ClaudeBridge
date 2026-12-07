@@ -164,6 +164,11 @@ class SubscriptionManager:
             self._rebuild_watch_locked()
         if loaded:
             self._logger.info(f"Loaded {len(loaded)} webhook subscription(s) from disk")
+        for sub in loaded:
+            problem = sub.conditions_problem()
+            if problem:
+                name = sub.description or sub.subscription_id
+                self._logger.warning(f"Webhook '{name}' ({sub.subscription_id}): {problem}")
         return len(loaded)
 
     def save(self) -> None:
@@ -223,8 +228,16 @@ class SubscriptionManager:
                 self._emit(sub, build_event(orig, new, sub), entity_id, matches)
                 continue
 
-            new_match = StateFilter.matches_state(new, sub.conditions)
-            old_match = StateFilter.matches_state(orig, sub.conditions)
+            # One webhook's conditions must never stop the others being
+            # judged for this change, whatever they hold.
+            try:
+                new_match = StateFilter.matches_state(new, sub.conditions)
+                old_match = StateFilter.matches_state(orig, sub.conditions)
+            except Exception as exc:
+                self._logger.warning(f"Webhook {sub.subscription_id}: its conditions could "
+                                     f"not be judged ({type(exc).__name__}), so it was "
+                                     f"skipped for this change")
+                continue
             if new_match and not old_match:
                 self._emit(sub, build_event(orig, new, sub), entity_id, matches)
             elif old_match and not new_match:

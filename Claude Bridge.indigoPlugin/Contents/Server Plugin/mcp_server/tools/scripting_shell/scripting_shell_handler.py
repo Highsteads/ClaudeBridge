@@ -295,6 +295,9 @@ class ScriptingShellHandler(BaseToolHandler):
             return s.replace('\\', '\\\\').replace('"', '\\"')
 
         script = f'''
+        -- "activate" launches a client that is not running, so check first
+        -- and click only in one that is already open (finding 93).
+        if application "{_esc(app)}" is not running then error "The Indigo client is not running on this Mac, so nothing was clicked. Open it there first." number 1001
         tell application "{_esc(app)}" to activate
         delay 0.4
         tell application "System Events"
@@ -466,6 +469,9 @@ class ScriptingShellHandler(BaseToolHandler):
             '''
         else:
             script = f'''
+            -- "activate" launches a client that is not running, so check first
+            -- and click only in one that is already open (finding 93).
+            if application "{esc(app)}" is not running then error "The Indigo client is not running on this Mac, so nothing was clicked. Open it there first." number 1001
             tell application "{esc(app)}" to activate
             delay 0.4
             tell application "System Events"

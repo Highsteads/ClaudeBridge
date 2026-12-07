@@ -191,3 +191,48 @@ def load_plugin_module():
     assert module.CLAUDEBRIDGE_BEARER_TOKEN == "", "a real IndigoSecrets.py was loaded"
     _PLUGIN_MODULE = module
     return module
+
+
+# ── The real dispatcher, with the real registry tools ─────────────────────────
+
+DISPATCH_KEY  = "dispatch-admin-key-5093"
+DISPATCH_AUTH = {"authorization": f"Bearer {DISPATCH_KEY}"}
+
+
+def dispatch_tool(tmp_path, tool_name, args, **ctx):
+    """Call a registry tool through MCPHandler._handle_tools_call, the way a
+    client's tools/call reaches it: scope check, argument coercion, the real
+    tool function. `ctx` sets handler attributes the tool reaches
+    (plugin_control_handler=..., data_provider=...). Returns the parsed reply,
+    or the JSON-RPC error dict when the dispatcher refuses the call."""
+    import json
+    import logging
+    import threading
+    from collections import deque
+    from mcp_server.common.tool_cache import ToolCache
+    from mcp_server.mcp_handler import MCPHandler
+    from mcp_server.security import RateLimiter, ScopeManager
+
+    scopes = tmp_path / "dispatch-scopes.json"
+    scopes.write_text(json.dumps({"tokens": {DISPATCH_KEY: {
+        "name": "desk", "scopes": ["read", "write", "admin"]}}}), encoding="utf-8")
+    log = logging.getLogger("dispatch-tool")
+    h = object.__new__(MCPHandler)
+    h.logger = log
+    h.scope_manager = ScopeManager(scopes_file=str(scopes), logger=log)
+    h.rate_limiter = RateLimiter(per_minute=1000, per_day=10_000, admin_multiplier=1.0,
+                                 logger=log)
+    h.tool_cache = ToolCache(default_ttl=0, logger=log)
+    h._telemetry_lock = threading.Lock()
+    h._tool_call_log = deque(maxlen=50)
+    h._tool_error_count = 0
+    h.entity_index_manager = None
+    h.change_log = None
+    for key, value in ctx.items():
+        setattr(h, key, value)
+    h._tools = h._build_tools()
+    resp = h._handle_tools_call(1, {"name": tool_name, "arguments": args},
+                                headers=DISPATCH_AUTH)
+    if "error" in resp:
+        return resp["error"]
+    return json.loads(resp["result"]["content"][0]["text"])

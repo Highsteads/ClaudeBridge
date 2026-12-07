@@ -8,7 +8,8 @@
 
 from ..common.paging import paged_reply, paging_args
 from ..registry import tool
-from ._schema import boolean, coerce_bool, id_or_name, integer, number, refuse, string
+from ._schema import (boolean, coerce_bool, id_or_name, integer, number, numeric_id, refuse,
+                      string)
 
 
 @tool("list_variables", scope="read", cacheable=True, reads={"variable"},
@@ -32,7 +33,9 @@ def list_variables(ctx, limit=None, offset=None):
       properties={"variable_id": id_or_name("The variable ID")},
       required=["variable_id"])
 def get_variable_by_id(ctx, variable_id):
-    variable_id = int(variable_id)
+    variable_id = numeric_id(variable_id, "variable_id", "list_variables")
+    if isinstance(variable_id, dict):
+        return variable_id
     variable = ctx.data_provider.get_variable(variable_id)
     if variable is None:
         return {"error": f"Variable {variable_id} not found"}

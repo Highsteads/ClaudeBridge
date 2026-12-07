@@ -26,6 +26,7 @@ class SearchEntitiesHandler(BaseToolHandler):
         entity_index: EntityIndex,
         logger: Optional[logging.Logger] = None,
         freshen: Optional[Callable[[], Any]] = None,
+        ready: Optional[Callable[[], bool]] = None,
     ):
         """
         Initialize the search entities handler.
@@ -37,11 +38,15 @@ class SearchEntitiesHandler(BaseToolHandler):
             freshen: Called before every search; rebuilds the index when
                 Indigo has reported an added, removed or renamed entity
                 (EntityIndexManager.refresh_if_dirty)
+            ready: True once the index has loaded at least once. Until then
+                an empty index would answer 'Nothing matched' for a device
+                that exists, so search refuses instead.
         """
         super().__init__(tool_name="search_entities", logger=logger)
         self.data_provider = data_provider
         self.entity_index = entity_index
         self._freshen = freshen
+        self._ready = ready
         self.query_parser = QueryParser()
         self.result_formatter = ResultFormatter()
     
@@ -87,6 +92,13 @@ class SearchEntitiesHandler(BaseToolHandler):
             # Rebuild first if Indigo has told us the index is out of date.
             if self._freshen is not None:
                 self._freshen()
+
+            if self._ready is not None and not self._ready():
+                return {"success": False, "index_ready": False,
+                        "error": ("The search index has not finished loading since Claude "
+                                  "Bridge started, so a search now could miss things that "
+                                  "exist. Try again in a few seconds, or use list_devices "
+                                  "or list_variables, which read Indigo directly.")}
 
             # Parse query to determine search parameters
             search_params = self.query_parser.parse(query, device_types, entity_types)
@@ -164,7 +176,9 @@ class SearchEntitiesHandler(BaseToolHandler):
                 query,
                 minimal_fields=use_minimal,
                 search_metadata=search_metadata,
-                state_detected=search_params.get("state_detected", False)
+                state_detected=search_params.get("state_detected", False),
+                state_filtered=(state_filter is not None
+                                and "devices" in search_params["entity_types"])
             )
 
             return formatted_results

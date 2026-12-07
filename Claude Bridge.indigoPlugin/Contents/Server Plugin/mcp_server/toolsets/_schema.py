@@ -54,6 +54,23 @@ def refuse(message: str, **extra) -> Dict[str, Any]:
     return {"success": False, "error": message, **extra}
 
 
+def numeric_id(value: Any, field: str, by_name: str) -> Any:
+    """An object id as an int, or a refusal dict. A name, a fraction or a
+    boolean is refused plainly rather than raising from int() or being
+    truncated to a different id (finding 179); `by_name` names the tool to
+    use for a name."""
+    if isinstance(value, bool):
+        return refuse(f"{field} must be a numeric id, got {value!r}.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return refuse(f"{field} must be a numeric id, got {value!r}. For a name use {by_name} "
+                  f"or search_entities.")
+
+
 def bad_choice(field: str, value: Any, choices: Iterable[str]) -> Dict[str, Any]:
     return refuse(f"{field} must be one of {', '.join(choices)} — got {value!r}")
 

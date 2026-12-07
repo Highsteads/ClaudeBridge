@@ -169,7 +169,7 @@ MASK = "********"
 # "auth" counts only as the last word ("basicAuth", not "authMode").
 _STRONG = re.compile(r"password|passwd|passcode|passphrase|passkey|pincode|secret|token"
                      r"|apikey|credential|bearer|privatekey", re.I)
-_WEAK = frozenset({"pass", "pin", "key", "pwd", "psk", "pw", "logins"})
+_WEAK = frozenset({"pass", "pin", "key", "pwd", "psk", "pw", "logins", "cookie", "otp"})
 _HARDWARE_PIN = frozenset({"gpio", "led", "relay", "io", "input", "output", "data", "clock",
                            "sda", "scl", "button", "sensor", "trigger", "echo", "reset",
                            "enable", "power", "pwm", "analog", "digital", "tx", "rx", "pir",
@@ -198,26 +198,87 @@ def is_secret_state_name(name: Any) -> bool:
     return bool(_STRONG.search(str(name or "")))
 
 
+def as_mapping(value: Any) -> Optional[Dict[Any, Any]]:
+    """A plain dict copy of anything that behaves as a mapping (keys() and
+    item access), or None. indigo.Dict is not a dict subclass, so a test by
+    type passed over nested settings on a real device and left them in clear."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (str, bytes, bytearray)) or not hasattr(value, "keys") \
+            or not hasattr(value, "__getitem__"):
+        return None
+    try:
+        return {key: value[key] for key in value.keys()}
+    except Exception:
+        return None
+
+
+def as_sequence(value: Any) -> Optional[list]:
+    """A list copy of any non-text container that is not a mapping (it has a
+    length and can be iterated), or None. indigo.List is not a list subclass."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, (str, bytes, bytearray)) or as_mapping(value) is not None:
+        return None
+    if not (hasattr(value, "__iter__") and hasattr(value, "__len__")):
+        return None
+    try:
+        return list(value)
+    except Exception:
+        return None
+
+
 def _worth_masking(value: Any) -> bool:
     """Anything but an empty value or a plain on/off flag."""
     if value is None or isinstance(value, bool):
         return False
-    if isinstance(value, (str, list, tuple, dict)):
+    if isinstance(value, (str, bytes, bytearray)):
         return len(value) > 0
+    for container in (as_mapping(value), as_sequence(value)):
+        if container is not None:
+            return len(container) > 0
     return True
+
+
+# user:password@ inside a URL value (a camera's rtsp://user:pass@host/ address):
+# the userinfo is masked and the rest of the URL kept.
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/@\s:]*:[^/@\s]*)@")
+
+
+def _mask_text(value: str, path: str, hidden: list, secure: FrozenSet[str]) -> str:
+    """A string with the userinfo of any URL in it masked, and the credentials
+    in JSON text masked; otherwise the string unchanged."""
+    if value.lstrip()[:1] in ("{", "["):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            before = len(hidden)
+            masked = mask_tree(parsed, secure, path, hidden)
+            return json.dumps(masked) if len(hidden) > before else value
+    if "@" in value and "://" in value:
+        text, count = _URL_USERINFO.subn(lambda m: f"{m.group(1)}{MASK}@", value)
+        if count:
+            hidden.append(path[:-1] if path.endswith(".") else path)
+            return text
+    return value
 
 
 def mask_tree(value: Any, secure: FrozenSet[str] = frozenset(), path: str = "",
               hidden: Optional[list] = None) -> Any:
     """A copy of a settings value with every credential replaced by MASK,
-    through dicts, lists, dicts inside lists and strings holding JSON. A
-    value is hidden, whatever its type, when its own name is a credential
-    name or a field the plugin marks secure. `hidden` collects the dotted
-    names hidden (list items as name[0])."""
+    through mappings, lists, mappings inside lists, strings holding JSON,
+    the same held as bytes, and the user:password part of a URL. Containers
+    are recognised by how they behave, not by type, so indigo.Dict and
+    indigo.List are searched too. A value is hidden, whatever its type, when
+    its own name is a credential name or a field the plugin marks secure.
+    `hidden` collects the dotted names hidden (list items as name[0])."""
     hidden = [] if hidden is None else hidden
-    if isinstance(value, dict):
+    mapping = as_mapping(value)
+    if mapping is not None:
         out = {}
-        for key, item in value.items():
+        for key, item in mapping.items():
             name = f"{path}{key}"
             if (is_secret_name(key) or str(key) in secure) and _worth_masking(item):
                 out[key] = MASK
@@ -225,18 +286,21 @@ def mask_tree(value: Any, secure: FrozenSet[str] = frozenset(), path: str = "",
             else:
                 out[key] = mask_tree(item, secure, name + ".", hidden)
         return out
-    if isinstance(value, (list, tuple)):
+    sequence = as_sequence(value)
+    if sequence is not None:
         base = path[:-1] if path.endswith(".") else path
         return [mask_tree(item, secure, f"{base}[{i}].", hidden)
-                for i, item in enumerate(value)]
-    if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
+                for i, item in enumerate(sequence)]
+    if isinstance(value, str):
+        return _mask_text(value, path, hidden, secure)
+    if isinstance(value, (bytes, bytearray)):
         try:
-            parsed = json.loads(value)
-        except ValueError:
+            text = bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
             return value
         before = len(hidden)
-        masked = mask_tree(parsed, secure, path, hidden)
-        return json.dumps(masked) if len(hidden) > before else value
+        masked = _mask_text(text, path, hidden, secure)
+        return masked.encode("utf-8") if len(hidden) > before else value
     return value
 
 # The dict(dev) keys that carry props: the owner's view, the repaired read,
@@ -331,7 +395,7 @@ def redact_props(props: Any, plugin_id: str = "", xml_name: str = "Devices.xml")
     name, or when the owning plugin's Devices.xml (PluginConfig.xml for plugin
     settings) declares that field secure; dicts, lists and JSON text inside
     the props are searched the same way (see mask_tree)."""
-    if not isinstance(props, dict):
+    if as_mapping(props) is None:
         return props
     return mask_tree(props, _secure_fields(plugin_id, xml_name))
 
@@ -362,7 +426,7 @@ def redact_device_data(data: Dict[str, Any], plugin_id: str = "") -> Dict[str, A
     """Mask credentials in every props block of a serialised device, and in
     its states, in place."""
     for block in _PROP_BLOCKS:
-        if isinstance(data.get(block), dict):
+        if as_mapping(data.get(block)) is not None:
             data[block] = redact_props(data[block], plugin_id)
     gp = data.get("globalProps")
     if gp is not None:

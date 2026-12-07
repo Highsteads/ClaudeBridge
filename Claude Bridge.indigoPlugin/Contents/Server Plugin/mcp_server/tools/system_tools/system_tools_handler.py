@@ -33,6 +33,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler
+from ...common import delete_effects
 from ..script_tools.script_tools_handler import is_protected_script
 from typing import TYPE_CHECKING
 
@@ -883,11 +884,15 @@ class SystemToolsHandler(BaseToolHandler):
                                  f"refusing to delete. Move them out first, or pass "
                                  f"delete_children=true to delete the devices too.",
                         "members": members[:20]}
+            before = delete_effects.automation_snapshot() if members else {}
             indigo.devices.folder.delete(f, deleteAllChildren=bool(members))
             msg = (f"Deleted device folder '{f.name}'"
                    + (f" and its {len(members)} device(s)" if members else ""))
             self.log_tool_outcome("delete_device_folder", True, msg)
-            return {"success": True, "message": msg, "deleted_children": len(members)}
+            reply = {"success": True, "message": msg, "deleted_children": len(members)}
+            if members:
+                delete_effects.note_removed(reply, before)
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_device_folder")
 
@@ -907,11 +912,15 @@ class SystemToolsHandler(BaseToolHandler):
                                  f"refusing to delete. Move them out first, or pass "
                                  f"delete_children=true to delete the variables too.",
                         "members": members[:20]}
+            before = delete_effects.automation_snapshot() if members else {}
             indigo.variables.folder.delete(f, deleteAllChildren=bool(members))
             msg = (f"Deleted variable folder '{f.name}'"
                    + (f" and its {len(members)} variable(s)" if members else ""))
             self.log_tool_outcome("delete_variable_folder", True, msg)
-            return {"success": True, "message": msg, "deleted_children": len(members)}
+            reply = {"success": True, "message": msg, "deleted_children": len(members)}
+            if members:
+                delete_effects.note_removed(reply, before)
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_variable_folder")
 

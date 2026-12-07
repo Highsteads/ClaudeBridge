@@ -17,7 +17,7 @@ from ..common.indigo_device_types import DeviceTypeResolver, IndigoDeviceType, I
 from ..registry import tool
 from ..tools.device_control.color_names import parse_color
 from ._schema import (DELAY, DEVICE, DURATION, bad_choice, boolean, coerce_bool, enum,
-                      id_or_name, integer, number, refuse, string, unused_args)
+                      id_or_name, integer, number, numeric_id, refuse, string, unused_args)
 
 _DEVICE_TYPES_HELP = ("Valid types: dimmer, relay, sensor, multiio, speedcontrol, sprinkler, "
                       "thermostat, device. Aliases supported: light→dimmer, switch→relay, "
@@ -147,7 +147,9 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
     if len(confident) == 1:
         only = confident[0]
         score = only.get("relevance_score") or 0
-        if score >= _CONTROL_MIN_SCORE:
+        # A name that only looks like the one asked for ('Bedroom 3 Lamp' for
+        # 'Bedroom 2 Lamp') comes back marked partial_match whatever its score.
+        if score >= _CONTROL_MIN_SCORE and not only.get("partial_match"):
             return only, None
         return None, {"success": False,
                       "error": f"No device is called '{name}'. The nearest is "
@@ -174,7 +176,9 @@ _RESOLVE_TOP_K = 50
 _REGEX_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. A regex runs on "
                "Indigo's web server thread, so it must be at most "
                f"{REGEX_MAX_PATTERN} characters, with no repeat inside a repeat such as "
-               "(a+)+, no repeated alternation, no back-reference and at most "
+               "(a+)+ (except inside a small bounded one, each round ending in a character "
+               "the inner repeat cannot match, as in (\\d+\\.){3}\\d+), no repeated "
+               "alternation, no back-reference and at most "
                f"{REGEX_MAX_WIDE_REPEATS} open-ended repeats such as .*; it searches "
                f"the first {REGEX_MAX_VALUE} characters of each value. A pattern that "
                "breaks these rules is refused.")
@@ -209,6 +213,8 @@ def resolve_device(ctx, device) -> Tuple[Optional[int], Dict[str, Any], Optional
     # be "Landing One Nightlight" instead of the device called exactly that.
     found = ctx.search_handler.search(query=text, entity_types=["devices"], detail="slim",
                                       top_k=_RESOLVE_TOP_K)
+    if isinstance(found, dict) and found.get("success") is False:
+        return None, {}, refuse(str(found.get("error") or "Device search failed"))
     devices = (found.get("results") or {}).get("devices") or []
     if not devices:
         return None, {}, refuse(f"No device found matching '{text}'")
@@ -436,7 +442,9 @@ def get_device_by_id(ctx, device_id, detail=None):
     refusal = _check_one_device_detail(detail)
     if refusal:
         return refusal
-    device_id = int(device_id)
+    device_id = numeric_id(device_id, "device_id", "get_device_by_name")
+    if isinstance(device_id, dict):
+        return device_id
     device = ctx.data_provider.get_device(device_id)
     if device is None:
         return {"error": f"Device {device_id} not found"}
@@ -809,7 +817,11 @@ def rename_device(ctx, device_id, new_name):
 
 @tool("delete_device", scope="admin", invalidates={"device"}, refresh_search=True,
       destructive=True,
-      description="Permanently delete a device. Destructive — cannot be undone.",
+      description=("Permanently delete a device. Destructive — cannot be undone. Indigo also "
+                   "deletes every trigger that watches the device, and any trigger, schedule "
+                   "or action group that acts on it or tests it. A refusal for want of "
+                   "confirm names the watching triggers; the reply lists in also_deleted "
+                   "every automation that went with it."),
       properties={"device_id": id_or_name("Device ID")},
       required=["device_id"])
 def delete_device(ctx, device_id):

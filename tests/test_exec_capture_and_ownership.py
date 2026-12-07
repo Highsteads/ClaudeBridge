@@ -172,6 +172,20 @@ def test_the_dispatcher_names_the_caller_for_a_job(tmp_path, _gate):
     _wait_finished()
     out = _as("phone-key-55667788", exec_lock.collect, "execute_indigo_python", job_id, 0)
     assert out["success"] is False and "another access key" in out["error"]
+
+    # Audit C14: both collects go through the dispatcher too, so a dispatcher
+    # that named every caller as one owner would let the second key in.
+    def collect(key):
+        resp = h._handle_tools_call(2, {"name": "execute_indigo_python",
+                                        "arguments": {"job_id": job_id, "wait_seconds": 0}},
+                                    headers={"authorization": f"Bearer {key}"})
+        return json.loads(resp["result"]["content"][0]["text"])
+    other = collect("phone-key-55667788")
+    # The dispatcher scrubs this sensitive tool's failure text; the refusal
+    # itself is what matters.
+    assert other["success"] is False and "stdout" not in other
+    mine = collect("desk-key-11223344")
+    assert mine["stdout"] == "released\n"
     h.change_log.stop()
 
 
@@ -229,3 +243,139 @@ def test_a_real_handler_installs_its_redactor_for_failed_output(tmp_path):
     finally:
         h.stop()
         output_clip.set_failure_redactor(before)
+
+
+# ── threads the script starts inherit its capture (audit C1) ────────────────
+# 3.12.4 captured only the worker thread, so a script that printed from a
+# threading.Thread or a ThreadPoolExecutor came back with stdout "" (3.12.3
+# returned the lines). A thread the script starts now inherits the route.
+
+THREAD_BODY = ("import threading\n"
+               "t = threading.Thread(target=lambda: print('from thread'))\n"
+               "t.start(); t.join()\n")
+POOL_BODY = ("from concurrent.futures import ThreadPoolExecutor\n"
+             "with ThreadPoolExecutor(2) as p:\n"
+             "    list(p.map(lambda i: print(f'pool {i}'), range(2)))\n")
+NESTED_BODY = ("import threading\n"
+               "def inner():\n"
+               "    print('grandchild')\n"
+               "def outer():\n"
+               "    t = threading.Thread(target=inner); t.start(); t.join()\n"
+               "t = threading.Thread(target=outer); t.start(); t.join()\n")
+OUTLIVES_BODY = ("import builtins, threading\n"
+                 "def late():\n"
+                 "    builtins._cb_late_gate.wait(5)\n"
+                 "    print('after the run')\n"
+                 "t = threading.Thread(target=late, daemon=True); t.start()\n"
+                 "builtins._cb_late_thread = t\n"
+                 "print('during the run')\n")
+BACKGROUND_BODY = ("import builtins, threading\n"
+                   "builtins._cb_gate.wait(5)\n"
+                   "t = threading.Thread(target=lambda: print('bg thread')); t.start(); t.join()\n")
+
+
+def _run(tool, tmp_path, monkeypatch, body, wait=5):
+    if tool == "run_script":
+        handler = _script_handler(tmp_path, monkeypatch, body)
+        return handler, handler.run_script("Job.py", wait_seconds=wait)
+    handler = _shell()
+    return handler, handler.execute_indigo_python(body, wait_seconds=wait)
+
+
+@pytest.mark.parametrize("tool", ["execute_indigo_python", "run_script"])
+@pytest.mark.parametrize("body,expected", [
+    (THREAD_BODY, ["from thread"]),
+    (POOL_BODY, ["pool 0", "pool 1"]),
+    (NESTED_BODY, ["grandchild"]),
+])
+def test_output_from_threads_the_script_starts_is_captured(tmp_path, monkeypatch, tool,
+                                                           body, expected):
+    with _HostStdout() as host_stdout:
+        _, out = _run(tool, tmp_path, monkeypatch, body)
+    assert out["success"] is True
+    assert sorted(out["stdout"].splitlines()) == expected
+    assert not any(line in host_stdout.getvalue() for line in expected)
+
+
+@pytest.mark.parametrize("tool", ["execute_indigo_python", "run_script"])
+def test_a_thread_that_outlives_the_run_prints_to_the_host(tmp_path, monkeypatch, tool):
+    late_gate = threading.Event()
+    monkeypatch.setattr(builtins, "_cb_late_gate", late_gate, raising=False)
+    with _HostStdout() as host_stdout:
+        _, out = _run(tool, tmp_path, monkeypatch, OUTLIVES_BODY)
+        late_gate.set()
+        builtins._cb_late_thread.join(5)
+    assert out["stdout"] == "during the run\n"
+    assert "after the run" in host_stdout.getvalue()
+
+
+@pytest.mark.parametrize("tool", ["execute_indigo_python", "run_script"])
+def test_a_background_jobs_thread_output_is_collected(_gate, tmp_path, monkeypatch, tool):
+    handler, first = _run(tool, tmp_path, monkeypatch, BACKGROUND_BODY, wait=0.1)
+    assert first["status"] == "running"
+    _gate.set()
+    done = getattr(handler, tool)(job_id=first["job_id"], wait_seconds=5)
+    assert done["stdout"] == "bg thread\n"
+
+
+def test_a_host_thread_started_during_a_run_is_not_captured(_gate):
+    with _HostStdout() as host_stdout:
+        first = _shell().execute_indigo_python(GATED, wait_seconds=0.1)
+        t = threading.Thread(target=lambda: print("host worker"))
+        t.start()
+        t.join()
+        _gate.set()
+        done = _shell().execute_indigo_python(job_id=first["job_id"], wait_seconds=5)
+    assert done["stdout"] == "released\n"
+    assert "host worker" in host_stdout.getvalue()
+
+
+def test_the_thread_hook_is_installed_once_across_a_reload():
+    import importlib.util
+    exec_lock._install_routing()
+    hooked = threading.Thread.start
+    original = hooked._cb_original_start
+    exec_lock._install_routing()
+    assert threading.Thread.start is hooked
+    saved = sys.stdout, sys.stderr
+    spec = importlib.util.spec_from_file_location("cb_exec_lock_reloaded", exec_lock.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    try:
+        fresh._install_routing()
+        assert threading.Thread.start._cb_original_start is original
+        assert threading.Thread.start._cb_routes is fresh._ROUTES
+    finally:
+        sys.stdout, sys.stderr = saved
+        with exec_lock._INSTALL_LOCK:
+            exec_lock._install_thread_inheritance()
+    assert threading.Thread.start._cb_original_start is original
+    assert threading.Thread.start._cb_routes is exec_lock._ROUTES
+
+
+# ── run_script undoes only its own sys.path changes (audit C12) ─────────────
+
+def test_run_script_keeps_a_path_another_thread_added_meanwhile(_gate, tmp_path, monkeypatch):
+    mine = str(tmp_path / "script-lib")
+    theirs = str(tmp_path / "host-lib")
+    gone = sys.path[-1]
+    body = ("import builtins, sys\n"
+            f"sys.path.insert(0, {mine!r})\n"
+            f"sys.path.remove({gone!r})\n"
+            "builtins._cb_gate.wait(5)\n")
+    handler = _script_handler(tmp_path, monkeypatch, body)
+    before = list(sys.path)
+    original = sys.path
+    try:
+        first = handler.run_script("Job.py", wait_seconds=0.1)
+        assert first["status"] == "running"
+        sys.path.append(theirs)             # another part of the host, meanwhile
+        _gate.set()
+        _wait_finished()
+        assert sys.path is original
+        assert theirs in sys.path
+        assert mine not in sys.path
+        assert gone in sys.path
+        assert [p for p in sys.path if p != theirs] == before
+    finally:
+        sys.path[:] = before

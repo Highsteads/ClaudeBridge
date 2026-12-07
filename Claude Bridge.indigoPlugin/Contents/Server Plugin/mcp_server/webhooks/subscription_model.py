@@ -97,7 +97,24 @@ class Subscription:
             d["signing_key"] = self.signing_key
         else:
             d["auth_token"] = "***" if self.auth_token else ""
+            problem = self.conditions_problem()
+            if problem:
+                d["conditions_problem"] = problem
         return d
+
+    def conditions_problem(self) -> Optional[str]:
+        """Why these conditions are refused now (a regex saved before a
+        stricter check), or None. Such a webhook matches nothing, so it never
+        fires; the list says so instead of leaving it silently dead."""
+        from ..common.state_filter import check_conditions
+        try:
+            check_conditions(self.conditions)
+        except ValueError as exc:
+            return (f"{exc}. This webhook matches nothing and will not fire until "
+                    f"it is deleted and created again with a pattern that is allowed.")
+        except Exception:
+            return "its conditions could not be checked, so it matches nothing"
+        return None
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Subscription":

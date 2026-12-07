@@ -12,6 +12,8 @@
 import sys
 from unittest.mock import MagicMock
 
+import pytest
+
 from mcp_server.common.control_page import (
     FULL_PAGE_FLAGS, PAGE_ELEMENT_TYPES, PAGE_FLAGS_WITH_ACTIONS,
     describe_action_steps, describe_element,
@@ -352,3 +354,14 @@ def test_the_dead_controls_key_is_gone(monkeypatch):
                         raising=False)
     page = _handler().get_control_page(1735784515)["control_page"]
     assert "controls" not in page
+
+
+# ── deep review U4: both spellings of a universal step and a variable ──────
+
+@pytest.mark.parametrize("code_key,var_key", [("DeviceAction", "VarID"),
+                                              ("UniversalAction", "VariableID")])
+def test_a_universal_step_reads_either_spelling(code_key, var_key):
+    steps = describe_action_steps({"ActionSteps": [
+        {"Class": 9, code_key: 11, "DeviceID": 52731904, var_key: 61120937}]})
+    assert steps[0]["action"].startswith("request status")
+    assert steps[0]["variable_id"] == 61120937

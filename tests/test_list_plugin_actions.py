@@ -176,11 +176,25 @@ def test_asked_for_action_that_does_not_fit_the_device_says_so(setup):
     assert any("not this one" in n for n in r["notes"])
 
 
-def test_device_without_plugin_and_mismatched_plugin_are_refused(setup):
-    assert call_tool(setup.ctx, "list_plugin_actions", device_id=12)["success"] is False
-    r = call_tool(setup.ctx, "list_plugin_actions", device_id=11,
-                  plugin_id="com.example.timesheet")
-    assert r["success"] is False and "belongs to" in r["error"]
+def test_a_device_with_no_plugin_needs_plugin_id(setup):
+    r = call_tool(setup.ctx, "list_plugin_actions", device_id=12)
+    assert r["success"] is False and "plugin_id" in r["error"]
+
+
+def test_another_plugins_actions_are_listed_for_a_device(setup):
+    # Actions are often declared for Indigo's own devices or another plugin's
+    # (Action Collection's startDim for a Z-Wave dimmer); execute_device_action
+    # takes them, so discovery must list them, judged by their deviceFilter.
+    r = call_tool(setup.ctx, "list_plugin_actions", device_id=12, plugin_id=PID)
+    assert r["success"] is True and r["plugin_id"] == PID
+    acts = _by_id(r)
+    assert set(acts) == {"classFilter"}            # the self.* ones do not fit
+    assert acts["classFilter"]["fits_device"] is None
+
+
+def test_device_of_one_plugin_with_another_plugin_id_is_judged_not_refused(setup):
+    r = call_tool(setup.ctx, "list_plugin_actions", device_id=11, plugin_id=PID)
+    assert r["success"] is True
 
 
 def test_stopped_plugin_is_still_listed_with_a_warning(setup):
@@ -205,11 +219,23 @@ def test_neither_argument_is_refused(setup):
     ("self.timer, self.relay", "relay", True),
     ("self.relay", "timer", False),
     ("indigo.relay", "timer", None),
-    ("self.relay, com.other.plugin", "timer", None),
+    ("self.relay, com.other.plugin", "timer", False),   # another plugin's: does not fit
+    ("indigo.relay, self.timer", "timer", True),         # a later part still counts
+    ("indigo.relay, self.relay", "timer", None),
+    (f"{PID}.timer", "timer", True),
+    ("props.SupportsOnState", "timer", None),
     ("", "timer", None),
 ])
 def test_device_filter_matching(flt, ptype, expected):
     assert plugin_actions.device_filter_matches(flt, PID, PID, ptype) is expected
+
+
+def test_button_fields_are_not_props():
+    xml = """<Actions><Action id="go" deviceFilter="self"><Name>Go</Name>
+        <CallbackMethod>go</CallbackMethod><ConfigUI>
+        <Field id="refresh" type="button"><Label>Refresh</Label></Field>
+        <Field id="amount" type="textfield"/></ConfigUI></Action></Actions>"""
+    assert plugin_actions.parse_actions_xml(xml)["go"]["fields"] == ["amount"]
 
 
 def test_other_plugins_device_never_fits_self():

@@ -20,9 +20,10 @@ _JOB_NOTE = (
     "that job_id waits a little longer and returns the finished result. Only one run of this "
     "tool or its sibling can hold the output capture at a time, so another is refused at once, "
     "naming the running job, and only the access key that started a run can collect it. "
-    f"Results are kept {exec_lock.RESULT_TTL_SECONDS // 60} minutes. Only what the run's own "
-    "code prints is captured: output from a thread that code starts goes to the plugin host's "
-    "own output, not the reply.")
+    f"Results are kept {exec_lock.RESULT_TTL_SECONDS // 60} minutes. What the run's code prints "
+    "is captured, including from threads it starts while it runs; a thread still running "
+    "after the run ends prints to the plugin host's own output, and what the rest of the "
+    "plugin prints never reaches the reply.")
 
 
 # Neither script reader is cached. Scripts are edited outside Claude Bridge

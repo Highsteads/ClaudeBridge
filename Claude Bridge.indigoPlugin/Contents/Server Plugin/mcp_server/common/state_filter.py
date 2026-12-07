@@ -12,7 +12,8 @@ except ImportError:                     # pragma: no cover - older Pythons
 
 # The `regex` operator runs a pattern a client chose on the plugin's one web
 # server thread, and Python's re has no time limit. So a pattern is checked
-# before it is used: short, no repeat inside a repeat ("(a+)+"), no repeated
+# before it is used: short, no repeat inside a repeat ("(a+)+") except inside a
+# small bounded one whose rounds end in a fixed character ("(\d+\.){3}"), no repeated
 # alternation ("(a|ab)*"), no back-reference, at most two wide repeats, and
 # only the first REGEX_MAX_VALUE characters of a value are searched. That
 # keeps the worst case to about a millisecond a device.
@@ -22,43 +23,105 @@ REGEX_MAX_WIDE_REPEATS = 2
 _WIDE = 10                              # a repeat allowing more than this is "wide"
 
 
+_SMALL_OUTER = 16                       # (x){n,m} with m at most this may hold a delimited repeat
+_UNCHECKABLE = ("the regex pattern could not be checked, so it is refused; write it "
+                "without atomic groups or other rare constructs")
+
+try:                                    # Python 3.11 and later
+    import re._compiler as _re_compiler
+except ImportError:                     # pragma: no cover - older Pythons
+    import sre_compile as _re_compiler  # type: ignore[no-redef]
+
+
+def _single_char_matcher(item, state):
+    """A compiled pattern for one parsed item that matches one character
+    (a literal, a class, a category), or None for anything else."""
+    if str(item[0]) not in ("LITERAL", "NOT_LITERAL", "IN", "ANY"):
+        return None
+    return _re_compiler.compile(_re_parser.SubPattern(state, [item]))
+
+
+def _delimited(items, index, state) -> bool:
+    """True when the repeat at items[index] repeats one character kind and is
+    followed in the same group by one character it can never match, as in
+    (\\d+\\.){3}: each round then ends at a fixed place, so a small bounded
+    outer repeat cannot make the search try every way of splitting the text."""
+    _op, (_low, _high, body) = items[index]
+    if len(body) != 1 or index + 1 >= len(items):
+        return False
+    inner = _single_char_matcher(body[0], state)
+    after = _single_char_matcher(items[index + 1], state)
+    if inner is None or after is None:
+        return False
+    return not any(inner.match(c) and after.match(c) for c in map(chr, range(256)))
+
+
 def regex_problem(pattern: Any) -> Optional[str]:
-    """Why this `regex` pattern is refused, or None when it may be used."""
+    """Why this `regex` pattern is refused, or None when it may be used.
+    Never raises: a pattern the checks cannot handle is refused in words."""
+    try:
+        return _regex_problem(pattern)
+    except Exception:
+        return _UNCHECKABLE
+
+
+def _regex_problem(pattern: Any) -> Optional[str]:
     if not isinstance(pattern, str):
         return "a regex pattern must be a string"
     if len(pattern) > REGEX_MAX_PATTERN:
         return f"a regex pattern may be at most {REGEX_MAX_PATTERN} characters"
     try:
         tree = _re_parser.parse(pattern)
+        re.compile(pattern)
     except re.error as exc:
         return f"the regex pattern does not compile: {exc}"
+    except Exception:
+        return _UNCHECKABLE
+    state = tree.state
     wide = [0]
+    nested = "a repeat inside a repeat, such as (a+)+, can take minutes to run"
 
-    def walk(items, inside_repeat):
-        for op, arg in items:
+    # inside: False (no repeat around), "bounded" (only small bounded repeats
+    # around, such as {3}), or True (an open-ended or large repeat around).
+    def walk(items, inside):
+        items = list(items)
+        for index, (op, arg) in enumerate(items):
             name = str(op)
             if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
                 low, high, body = arg
-                many = high is _re_parser.MAXREPEAT or high > 1
-                if many and inside_repeat:
-                    return "a repeat inside a repeat, such as (a+)+, can take minutes to run"
-                if high is _re_parser.MAXREPEAT or high > _WIDE:
+                open_ended = high is _re_parser.MAXREPEAT
+                many = open_ended or high > 1
+                if many and inside is True:
+                    return nested
+                if many and inside == "bounded" and not _delimited(items, index, state):
+                    return nested
+                if open_ended or high > _WIDE:
                     wide[0] += 1
-                why = walk(body, inside_repeat or many)
+                if not many:
+                    child = inside
+                elif inside == "bounded":
+                    child = True        # nothing may repeat inside the delimited repeat
+                elif not open_ended and high <= _SMALL_OUTER:
+                    child = "bounded"
+                else:
+                    child = True
+                why = walk(body, child)
                 if why:
                     return why
             elif name == "BRANCH":
-                if inside_repeat:
+                if inside:
                     return "a repeated alternation, such as (a|ab)*, can take minutes to run"
                 for alt in arg[1]:
-                    why = walk(alt, inside_repeat)
+                    why = walk(alt, inside)
                     if why:
                         return why
             elif name in ("GROUPREF", "GROUPREF_EXISTS"):
                 return "back-references are not allowed in a regex filter"
             elif name in ("SUBPATTERN", "ATOMIC_GROUP", "ASSERT", "ASSERT_NOT"):
-                body = arg[-1]
-                why = walk(body, inside_repeat)
+                # An atomic group's argument is the group's items themselves;
+                # the others carry them last.
+                body = arg if name == "ATOMIC_GROUP" else arg[-1]
+                why = walk(body, inside)
                 if why:
                     return why
         return None

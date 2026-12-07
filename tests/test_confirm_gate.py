@@ -935,11 +935,12 @@ def test_the_store_reports_a_file_that_fails_to_parse(tmp_path):
 
 # ── Search: an honest "not found" ────────────────────────────────────────────
 
-def _fmt(scores, state=False):
+def _fmt(scores, state=False, filtered=False):
     results = {"devices": [{"id": i, "name": f"d{i}", "_similarity_score": s}
                            for i, s in enumerate(scores)]}
     return ResultFormatter().format_search_results(results, "kitchen lamp",
-                                                   state_detected=state)
+                                                   state_detected=state,
+                                                   state_filtered=filtered)
 
 
 def test_all_partial_hits_say_no_match():
@@ -960,9 +961,16 @@ def test_nothing_found_says_no_match():
     assert out["no_match"] is True and out["total_count"] == 0
 
 
-def test_a_state_query_is_not_flagged():
-    out = _fmt([0.25], state=True)
+def test_a_state_filtered_query_is_not_flagged():
+    out = _fmt([0.25], state=True, filtered=True)
     assert "no_match" not in out and "partial_match" not in out["results"]["devices"][0]
+
+
+def test_a_state_word_with_no_filter_keeps_the_labels():
+    # Deep review finding 128: a state word skipped the labels even when no
+    # state filter ran, so a near miss read as a match.
+    out = _fmt([0.25], state=True)
+    assert out["no_match"] is True and out["results"]["devices"][0]["partial_match"] is True
 
 
 # ── The device list setting (3.12.1) ─────────────────────────────────────────

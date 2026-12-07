@@ -18,7 +18,8 @@ _REPORT_SECTIONS = ["energy", "heating", "security", "devices", "alerts", "autom
 _HOME_SECTIONS = ("summary", "energy", "heating", "security", "report")
 
 
-@tool("home_status", scope="read", cacheable=True, reads={"device", "variable"},
+@tool("home_status", scope="read", cacheable=True,
+      reads={"device", "variable", "trigger", "schedule", "action_group"},
       description=(
           "The state of the house. section='summary' (default): every device grouped by type, "
           "key variable values, energy status, active alerts (errors, low battery) and "
@@ -53,7 +54,8 @@ def home_status(ctx, section="summary", report_sections=None):
           "Per-day kWh totals from SigenEnergyManager's own daily record: PV generated, grid "
           "imported, grid exported, home consumption, max/min SOC and self-sufficiency, over "
           "the last `days` complete days (default 14, max 90), with today's running totals as "
-          "today_so_far. compare=true instead sets those days against an equally long earlier "
+          "today_so_far (under their own date, with stale true, while SigenEnergyManager's "
+          "daily figures are still an earlier day's). compare=true instead sets those days against an equally long earlier "
           "period ending compare_offset_days before them (default: the period just before) "
           "and returns kWh deltas and percentage changes."),
       properties={

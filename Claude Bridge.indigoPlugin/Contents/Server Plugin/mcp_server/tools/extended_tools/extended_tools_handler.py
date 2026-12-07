@@ -27,6 +27,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler, interface_refusal
+from ...common import delete_effects
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
@@ -52,6 +53,41 @@ def _coerce_id(value) -> int:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     raise ValueError(f"Expected numeric ID, got {value!r}")
+
+
+def _folder_refusal(collection, fid: int, kind: str) -> Optional[Dict[str, Any]]:
+    """A refusal when folder `fid` is not one of this collection's folders
+    (0, the top level, always is). Deep review U5: a folder id from another
+    collection, or one that does not exist, went straight to moveToFolder."""
+    if fid == 0:
+        return None
+    try:
+        known = {int(f.id) for f in collection.folders}
+    except Exception:
+        return None          # cannot list them: let the move and the read-back decide
+    if fid in known:
+        return None
+    return {"success": False,
+            "error": (f"Folder {fid} is not a {kind} folder, so nothing was moved. Use "
+                      f"folder_id 0 for the top level, or a {kind} folder's id.")}
+
+
+def _moved_reply(collection, oid: int, fid: int, kind: str, name: str) -> Dict[str, Any]:
+    """Read the object's folder back after a move and report what it is."""
+    try:
+        now = collection[oid].folderId
+    except Exception:
+        now = None
+    if now is None:
+        return {"success": True, "folder_id": fid, "confirmed": False,
+                "message": f"Asked to move {kind} '{name}' to folder {fid}",
+                "note": "Claude Bridge could not read the folder back after the move."}
+    if int(now) != fid:
+        return {"success": False, "folder_id": int(now), "requested_folder_id": fid,
+                "error": (f"The {kind} '{name}' is still in folder {now}, not {fid}, "
+                          f"after the move.")}
+    return {"success": True, "folder_id": fid, "confirmed": True,
+            "message": f"Moved {kind} '{name}' to folder {fid}"}
 
 
 def _whole_number(value, name: str) -> int:
@@ -243,10 +279,13 @@ class ExtendedToolsHandler(BaseToolHandler):
             did = _coerce_id(device_id)
             dev = indigo.devices[did]
             name = dev.name
+            before = delete_effects.automation_snapshot()
             indigo.device.delete(did)
             msg = f"Deleted device '{name}' (ID {did})"
             self.log_tool_outcome("delete_device", True, msg)
-            return {"success": True, "device_id": did, "name": name, "message": msg}
+            reply = {"success": True, "device_id": did, "name": name, "message": msg}
+            delete_effects.note_removed(reply, before)
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_device")
 
@@ -272,10 +311,15 @@ class ExtendedToolsHandler(BaseToolHandler):
             did = _coerce_id(device_id)
             fid = _coerce_id(folder_id)
             dev = indigo.devices[did]
+            refusal = _folder_refusal(indigo.devices, fid, "device")
+            if refusal:
+                return refusal
             indigo.device.moveToFolder(did, value=fid)
-            msg = f"Moved device '{dev.name}' to folder {fid}"
-            self.log_tool_outcome("move_device_to_folder", True, msg)
-            return {"success": True, "device_id": did, "folder_id": fid, "message": msg}
+            reply = _moved_reply(indigo.devices, did, fid, "device", dev.name)
+            reply["device_id"] = did
+            self.log_tool_outcome("move_device_to_folder", reply["success"], reply.get("message")
+                                  or reply.get("error", ""))
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "move_device_to_folder")
 
@@ -448,10 +492,15 @@ class ExtendedToolsHandler(BaseToolHandler):
             vid = _coerce_id(variable_id)
             fid = _coerce_id(folder_id)
             var = indigo.variables[vid]
+            refusal = _folder_refusal(indigo.variables, fid, "variable")
+            if refusal:
+                return refusal
             indigo.variable.moveToFolder(vid, value=fid)
-            msg = f"Moved variable '{var.name}' to folder {fid}"
-            self.log_tool_outcome("variable_move_to_folder", True, msg)
-            return {"success": True, "variable_id": vid, "folder_id": fid, "message": msg}
+            reply = _moved_reply(indigo.variables, vid, fid, "variable", var.name)
+            reply["variable_id"] = vid
+            self.log_tool_outcome("variable_move_to_folder", reply["success"], reply.get("message")
+                                  or reply.get("error", ""))
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "variable_move_to_folder")
 
@@ -501,7 +550,8 @@ class ExtendedToolsHandler(BaseToolHandler):
                    f"{' (conditions bypassed)' if ignore else ''}")
             self.log_tool_outcome("execute_schedule_now", True, msg)
             return {"success": True, "schedule_id": sid,
-                    "ignore_conditions": ignore, "message": msg}
+                    "ignore_conditions": ignore, "message": msg,
+                    "enabled": bool(getattr(sched, "enabled", True))}
         except Exception as exc:
             return self.handle_exception(exc, "execute_schedule_now")
 
@@ -559,10 +609,15 @@ class ExtendedToolsHandler(BaseToolHandler):
             tid = _coerce_id(trigger_id)
             fid = _coerce_id(folder_id)
             trig = indigo.triggers[tid]
+            refusal = _folder_refusal(indigo.triggers, fid, "trigger")
+            if refusal:
+                return refusal
             indigo.trigger.moveToFolder(tid, value=fid)
-            msg = f"Moved trigger '{trig.name}' to folder {fid}"
-            self.log_tool_outcome("move_trigger_to_folder", True, msg)
-            return {"success": True, "trigger_id": tid, "folder_id": fid, "message": msg}
+            reply = _moved_reply(indigo.triggers, tid, fid, "trigger", trig.name)
+            reply["trigger_id"] = tid
+            self.log_tool_outcome("move_trigger_to_folder", reply["success"], reply.get("message")
+                                  or reply.get("error", ""))
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "move_trigger_to_folder")
 
@@ -739,6 +794,10 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             # A JSON false or 0.0 compared equal to 0 here and started a whole-
             # mesh heal; only an absent id, "" or a real 0 means the whole network.
+            # A whole-number float id (JSON clients send 123456789.0) is read as
+            # that id; 0.0 and a fraction stay refused.
+            if isinstance(device_id, float) and device_id.is_integer() and device_id != 0:
+                device_id = int(device_id)
             if isinstance(device_id, bool) or (isinstance(device_id, float)):
                 return {"success": False,
                         "error": (f"device_id must be a device id, or left out for the whole "

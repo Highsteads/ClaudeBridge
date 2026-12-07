@@ -370,3 +370,42 @@ def test_past_the_cap_a_session_used_in_the_last_hour_outlives_an_idle_one(tmp_p
     newest = init()
     assert second not in h._sessions
     assert {first, third, newest} <= set(h._sessions)
+
+
+# ── audit C10: callers that are not listed keys cannot push the owner out ────
+
+def _init(h, headers):
+    resp = _post(h, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": MCPHandler.PROTOCOL_VERSION}}, headers)
+    return resp["headers"]["Mcp-Session-Id"]
+
+
+@pytest.mark.parametrize("headers", [_auth("stranger-key-not-in-scopes"), {}])
+def test_an_unlisted_or_keyless_caller_holds_at_most_32_sessions(tmp_path, headers):
+    h = _handler(tmp_path, scopes={**SCOPES, "default_scopes": ["read"]})
+    made = [_init(h, headers) for _ in range(40)]
+    assert len(h._sessions) == MCPHandler.SESSION_MAX_PER_UNLISTED == 32
+    assert made[-1] in h._sessions and made[0] not in h._sessions
+
+
+def test_a_listed_key_still_holds_two_hundred_on_a_configured_install(tmp_path):
+    h = _handler(tmp_path)
+    for _ in range(201):
+        _init(h, _auth(READ))
+    assert len(h._sessions) == 200
+
+
+def test_the_global_cap_drops_strangers_before_a_listed_key(tmp_path):
+    h = _handler(tmp_path, scopes={**SCOPES, "default_scopes": ["read"]})
+    h._session_max = 10
+    mine = [_init(h, _auth(ADMIN)) for _ in range(5)]
+    now = time.time()
+    for i, sid in enumerate(mine):
+        h._sessions[sid]["last_seen"] = now - 3000 + i    # the owner's are the oldest
+    for n in range(3):
+        for _ in range(4):
+            _init(h, _auth(f"stranger-{n}-key"))
+    for _ in range(4):
+        _init(h, {})
+    assert set(mine) <= set(h._sessions)
+    assert len(h._sessions) <= 11

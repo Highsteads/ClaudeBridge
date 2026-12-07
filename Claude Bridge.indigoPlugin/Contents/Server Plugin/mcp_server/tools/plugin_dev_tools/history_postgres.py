@@ -21,6 +21,7 @@
 
 import os
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from decimal import Decimal
@@ -42,6 +43,7 @@ PREF_NAMES = {"host": "history_pg_host", "database": "history_pg_database",
               "user": "history_pg_user", "password": "history_pg_password"}
 
 CONNECT_TIMEOUT = 5          # seconds; the web server waits for this call
+CONNECT_BUDGET = 6           # seconds across every candidate: a down server is one wait, not three
 QUERY_TIMEOUT_MS = 15_000    # no single statement may hold the dispatch thread longer
 
 # The session time zone, as SQL: turns the logger's naive ts into naive UTC.
@@ -197,11 +199,17 @@ class PostgresHistory:
                 "dialog, or the CLAUDEBRIDGE_PG_ keys in IndigoSecrets.py.")
         pg_open = opener or load_driver(indigo_base)
         failures = []
+        deadline = time.monotonic() + CONNECT_BUDGET
         for label, s in candidates:
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                failures.append(f"{label}: not tried, the {CONNECT_BUDGET} s allowed for "
+                                f"connecting had run out")
+                continue
             try:
                 conn = pg_open(host=s["host"], port=s["port"], user=s["user"],
                                password=s["password"], database=s["database"],
-                               connect_timeout=CONNECT_TIMEOUT)
+                               connect_timeout=max(1, min(CONNECT_TIMEOUT, int(remaining))))
             except Exception as exc:
                 reason = _scrub(f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}",
                                 s["password"])
@@ -327,9 +335,26 @@ class PostgresHistory:
                         f"WHERE id < $1 ORDER BY id DESC LIMIT 1", int(floor_id))
         return (got[0][0], _plain(got[0][1])) if got else None
 
-    def variable_rows(self, table: str, floor_id: int, limit: int,
-                      newest_first: bool) -> List[Tuple[Any, Any]]:
+    def variable_rows(self, table: str, floor_id: int, limit: int, newest_first: bool,
+                      budget_seconds: Optional[float] = None) -> List[Tuple[Any, Any]]:
+        """(ts as naive UTC, value) rows. With budget_seconds the statement is
+        cancelled past that time and BudgetExceeded raised."""
         order = "DESC" if newest_first else "ASC"
-        got = self._run(f"SELECT {_to_utc('ts')}, value FROM {_qi(table)} "
-                        f"WHERE id >= $1 ORDER BY id {order} LIMIT $2", int(floor_id), int(limit))
+        sql = (f"SELECT {_to_utc('ts')}, value FROM {_qi(table)} "
+               f"WHERE id >= $1 ORDER BY id {order} LIMIT $2")
+        if budget_seconds is None:
+            got = self._run(sql, int(floor_id), int(limit))
+        else:
+            try:
+                self._conn.execute(f"SET statement_timeout = {max(1, int(budget_seconds * 1000))}")
+                got = self._run(sql, int(floor_id), int(limit))
+            except Exception as exc:
+                if getattr(exc, "code", None) == "57014" or "statement timeout" in str(exc).lower():
+                    raise BudgetExceeded() from exc
+                raise
+            finally:
+                try:
+                    self._conn.execute(f"SET statement_timeout = {QUERY_TIMEOUT_MS}")
+                except Exception:
+                    pass
         return [(r[0], _plain(r[1])) for r in got]

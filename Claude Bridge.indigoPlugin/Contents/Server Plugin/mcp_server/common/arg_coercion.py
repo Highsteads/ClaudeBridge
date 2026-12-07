@@ -98,10 +98,14 @@ def _check(value: Any, types: Set[str]) -> Any:
     if types == {"boolean"}:
         if isinstance(value, bool):
             return value
-        if isinstance(value, int) and value in (0, 1):
+        # 1.0 and 0.0 count as 1 and 0, and an empty string as false, as
+        # they did before 3.12.4.
+        if isinstance(value, (int, float)) and value in (0, 1):
             return bool(value)
         if isinstance(value, str):
             word = value.strip().lower()
+            if word == "":
+                return False
             if word in TRUE_WORDS:
                 return True
             if word in FALSE_WORDS:

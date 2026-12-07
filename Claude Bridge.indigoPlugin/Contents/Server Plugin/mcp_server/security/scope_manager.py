@@ -484,6 +484,14 @@ class ScopeManager:
         # Unknown token under a configured file: only the explicit default grants.
         return set(state.default) if state.default_explicit else set()
 
+    def is_listed(self, bearer: Optional[str]) -> bool:
+        """True for a key scopes.json lists by name, and for every caller on
+        an install with no scopes.json (there is only the one key there)."""
+        state = self._state
+        if not state.configured:
+            return True
+        return bool(bearer) and bearer in state.tokens
+
     def has_any_scope(self, bearer: Optional[str]) -> bool:
         """False for a key that holds none of read, write or admin: listed
         with no scopes, or not listed when there is no default. Such a key is

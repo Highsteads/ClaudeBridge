@@ -60,6 +60,9 @@ class PluginControlHandler(BaseToolHandler):
         self.data_provider = data_provider
         self.scanner = PluginScanner(logger or self.logger)
         self._plugin_cache = {}  # {cache_key: (timestamp, data)}
+        # plugin id -> the overrun action still blocked inside that plugin
+        self._stuck_actions: Dict[str, Dict[str, Any]] = {}
+        self._stuck_lock = threading.Lock()
 
     def list_plugins(self, include_disabled: bool = False) -> Dict[str, Any]:
         """
@@ -293,8 +296,9 @@ class PluginControlHandler(BaseToolHandler):
                     return {
                         "success": False,
                         "error": (f"Device {dev_id} ('{device.name}') is not owned by a "
-                                  f"plugin, so it has no plugin actions. Use the "
-                                  f"built-in device tools instead."),
+                                  f"plugin, so it has no plugin actions of its own. Pass "
+                                  f"plugin_id for an action another plugin declares for "
+                                  f"it, or use the built-in device tools."),
                     }
 
             # Claude Bridge's own actions would run on the plugin that is
@@ -307,6 +311,21 @@ class PluginControlHandler(BaseToolHandler):
                     "error": ("execute_device_action refuses Claude Bridge's own actions: "
                               "they would run inside the plugin answering this request, "
                               "which then waits on itself. Use the matching tool instead."),
+                }
+
+            # An earlier action to this plugin that overran its deadline may
+            # still be blocked inside it; each retry would leave one more
+            # thread waiting on a plugin that is not answering.
+            stuck = self._stuck_action(plugin_id)
+            if stuck:
+                return {
+                    "success": False,
+                    "error": (f"An earlier action to '{plugin_id}' ({stuck['label']}) did not "
+                              f"finish within its deadline {stuck['seconds_ago']:.0f} s ago and "
+                              f"is still running inside the plugin, so nothing more is sent "
+                              f"to it until that one finishes. Check the device or the event "
+                              f"log, or restart the plugin if it has stopped answering."),
+                    "still_running": stuck["label"],
                 }
 
             plugin = indigo.server.getPlugin(plugin_id)
@@ -355,6 +374,28 @@ class PluginControlHandler(BaseToolHandler):
                     }
                 warnings = verdict["warnings"]
                 action_meta = verdict["action"]
+                if device is not None and action_meta.get("device_action"):
+                    fits = plugin_actions.device_filter_matches(
+                        action_meta.get("device_filter", ""), plugin_id,
+                        getattr(device, "pluginId", "") or "",
+                        getattr(device, "deviceTypeId", "") or "")
+                    if fits is False:
+                        return {
+                            "success": False,
+                            "error": (f"'{action_type_id}' is declared for other devices "
+                                      f"(deviceFilter '{action_meta.get('device_filter')}'), "
+                                      f"not '{device.name}' ({dev_id}), so nothing was sent. "
+                                      f"list_plugin_actions with this device shows the "
+                                      f"actions that fit it."),
+                            "plugin_id": plugin_id,
+                            "device_filter": action_meta.get("device_filter"),
+                        }
+                    if fits is None:
+                        warnings.append(
+                            f"Could not tell whether '{device.name}' fits this action's "
+                            f"deviceFilter ('{action_meta.get('device_filter')}'): it names an "
+                            f"Indigo class or a props test. Re-read the device to see whether "
+                            f"the action did anything.")
             else:
                 warnings.append(
                     f"Could not check this call against the plugin's Actions.xml "
@@ -384,7 +425,8 @@ class PluginControlHandler(BaseToolHandler):
                 kwargs["props"] = props
 
             finished, returned, overrun = self._execute_with_deadline(
-                plugin, action_type_id, kwargs, f"{plugin_id}:{action_type_id}{target}")
+                plugin, action_type_id, kwargs, f"{plugin_id}:{action_type_id}{target}",
+                plugin_id=plugin_id)
             if not finished:
                 return overrun
 
@@ -405,6 +447,15 @@ class PluginControlHandler(BaseToolHandler):
                          "state, not by returning a value — re-read the device if "
                          "you need proof the effect landed."),
             }
+            if not validated:
+                # Nothing could check the id or the device need, and Indigo
+                # drops a wrong one without a word.
+                result["unverified"] = True
+                result["note"] = ("Handed to the plugin unchecked: its Actions.xml could not "
+                                  "be read, so a wrong action id or a device action sent "
+                                  "without a device would have done nothing, with no error. "
+                                  "Re-read the device or the plugin's state to see whether "
+                                  "anything happened.")
             if action_meta:
                 result["action"] = {
                     "name": action_meta.get("name", ""),
@@ -453,11 +504,12 @@ class PluginControlHandler(BaseToolHandler):
             device, err = self._resolve_device(device_id)
             if err:
                 return {"success": False, "error": err}
-            if not device.pluginId:
+            if not device.pluginId and not plugin_id:
                 return {"success": False,
                         "error": (f"Device {device.id} ('{device.name}') is not owned by a "
-                                  f"plugin, so it has no plugin actions. Use the built-in "
-                                  f"device tools instead.")}
+                                  f"plugin, so it has no plugin actions of its own. Pass "
+                                  f"plugin_id to list the actions another plugin declares "
+                                  f"for it, or use the built-in device tools.")}
 
         if not plugin_id and device is None:
             return {"success": False,
@@ -473,11 +525,9 @@ class PluginControlHandler(BaseToolHandler):
             if err:
                 return {"success": False, "error": err,
                         "suggestion": "Use list_plugins to see installed plugin ids"}
-            if device is not None and device.pluginId != entry["id"]:
-                return {"success": False,
-                        "error": (f"Device {device.id} ('{device.name}') belongs to "
-                                  f"'{device.pluginId}', not '{entry['id']}'. Leave "
-                                  f"plugin_id out to use the device's own plugin.")}
+            # A device of another plugin, or of none, is fine: many actions
+            # are declared for Indigo's own devices or another plugin's, and
+            # each is judged below by its deviceFilter.
         else:
             entry = next((p for p in plugins if p["id"] == device.pluginId), None)
             if entry is None:
@@ -586,7 +636,7 @@ class PluginControlHandler(BaseToolHandler):
                              f"actions whose deviceFilter does not fit this device type.")
             if any(a.get("fits_device") is None for a in listed):
                 notes.append("fits_device null means the deviceFilter names an Indigo "
-                             "class or another plugin, which this tool cannot judge.")
+                             "class or a props test, which this tool cannot judge.")
             if action_type_id and listed and listed[0].get("fits_device") is False:
                 notes.append(f"'{action_type_id}' is declared for other device types "
                              f"({listed[0].get('device_filter')}), not this one.")
@@ -620,8 +670,16 @@ class PluginControlHandler(BaseToolHandler):
     # (external_tools/dispatch.py) and a long Python run (exec_lock).
     ACTION_DEADLINE_SECONDS = MAX_WAIT_SECONDS
 
+    def _stuck_action(self, plugin_id: str) -> Optional[Dict[str, Any]]:
+        """The earlier overrun action to this plugin that is still running, if any."""
+        with self._stuck_lock:
+            entry = self._stuck_actions.get(plugin_id)
+        if not entry:
+            return None
+        return {"label": entry["label"], "seconds_ago": time.monotonic() - entry["since"]}
+
     def _execute_with_deadline(self, plugin, action_type_id: str, kwargs: Dict[str, Any],
-                               label: str):
+                               label: str, plugin_id: str = ""):
         """plugin.executeAction on a short-lived thread, waited on for at most
         ACTION_DEADLINE_SECONDS. executeAction has no timeout of its own, so a
         slow or hung action with waitUntilDone=True used to hold Indigo's web
@@ -641,6 +699,9 @@ class PluginControlHandler(BaseToolHandler):
                 slot["done"] = True
                 abandoned = slot.get("abandoned", False)
             if abandoned:
+                with self._stuck_lock:
+                    if self._stuck_actions.get(plugin_id, {}).get("token") is slot:
+                        self._stuck_actions.pop(plugin_id, None)
                 try:
                     elapsed = time.monotonic() - started
                     if "exception" in slot:
@@ -648,8 +709,10 @@ class PluginControlHandler(BaseToolHandler):
                                             f"{elapsed:.0f}s, after its reply had gone back, "
                                             f"and FAILED: {slot['exception']}")
                     else:
-                        self.logger.info(f"execute_device_action {label} finished after "
-                                         f"{elapsed:.0f}s, after its reply had gone back")
+                        # Straight to the event log, whatever the plugin's log
+                        # level: the overrun reply told the caller to look there.
+                        indigo.server.log(f"execute_device_action {label} finished after "
+                                          f"{elapsed:.0f}s, after its reply had gone back")
                 except Exception:             # noqa: BLE001 — never kill the thread
                     pass
 
@@ -661,6 +724,9 @@ class PluginControlHandler(BaseToolHandler):
             finished = slot.get("done", False)
             if not finished:
                 slot["abandoned"] = True
+                with self._stuck_lock:
+                    self._stuck_actions[plugin_id] = {"label": label, "since": started,
+                                                 "token": slot}
         if not finished:
             deadline = self.ACTION_DEADLINE_SECONDS
             self.logger.warning(f"⏱ execute_device_action {label} still running after "

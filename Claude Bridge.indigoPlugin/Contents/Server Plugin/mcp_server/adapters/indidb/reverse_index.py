@@ -5,7 +5,10 @@ Answers "which triggers / schedules / action groups reference entity X, and
 in what role?" using the action steps and conditions that the IOM never
 exposes. Roles:
 
-  watches                 trigger fires on this device/variable changing
+  watches                 trigger fires on this device/variable changing; a
+                          plugin event trigger whose settings hold the id
+                          counts too (heuristic: it reacts to the device,
+                          it does not act on it)
   condition_reads         a condition compares this device/variable, or a
                           SCRIPTED condition's source mentions it (the latter
                           heuristic — text match)
@@ -14,8 +17,8 @@ exposes. Roles:
   executes                an action step runs this action group
   script_reference        the entity's id or quoted name appears in an
                           EMBEDDED script's source (heuristic — text match)
-  plugin_config_reference the entity's id appears in a plugin action's or
-                          plugin trigger's config props (heuristic)
+  plugin_config_reference the entity's id appears in a plugin action step's
+                          config props (heuristic)
 
 Compound conditions (Type 100) are recursed. Action-group execution chains
 are followed transitively (cycle-safe, bounded) so "trigger T acts on device
@@ -238,8 +241,10 @@ def _index_trigger_event(
         index.add(("variable", trigger["VarID"]),
                   Reference("trigger", trigger_id, "watches", detail=detail))
     elif trigger_class == 598:
+        # The event's own settings: a plugin event that names the device
+        # fires when the device changes, so it watches it; it does not act on it.
         _index_plugin_props(index, "trigger", trigger_id,
-                            trigger.get("MetaProps"), known_ids)
+                            trigger.get("MetaProps"), known_ids, role="watches")
 
 
 def _index_container(
@@ -418,6 +423,7 @@ def _index_plugin_props(
     props: Any,
     known_ids: Dict[int, List[str]],
     _seen: Optional[Set[TargetKey]] = None,
+    role: str = "plugin_config_reference",
 ) -> None:
     """Plugin-config heuristic: id-shaped values matching known entities."""
     if _seen is None:
@@ -433,7 +439,7 @@ def _index_plugin_props(
     for value in values:
         if isinstance(value, (dict, list)):
             _index_plugin_props(index, container_kind, container_id, value,
-                                known_ids, _seen)
+                                known_ids, _seen, role)
             continue
         candidate: Optional[int] = None
         if isinstance(value, int) and not isinstance(value, bool):
@@ -448,6 +454,5 @@ def _index_plugin_props(
                 continue
             _seen.add(target)
             index.add(target,
-                      Reference(container_kind, container_id,
-                                "plugin_config_reference",
+                      Reference(container_kind, container_id, role,
                                 confidence="heuristic"))

@@ -302,6 +302,32 @@ class IndigoDataProvider:
             raise ValueError(f"{field} must be >= 0, got {secs}")
         return secs
 
+    @staticmethod
+    def _onoff_refusal(dev) -> Optional[str]:
+        """Why an on/off command would go nowhere, or None (finding 127): a
+        disabled device, or a plugin device whose plugin is disabled or not
+        running, takes the command and silently drops it. Only a plain answer
+        from Indigo refuses; a plugin lookup that fails lets the command go,
+        and the confirmed flag then says whether the device followed."""
+        if getattr(dev, "enabled", True) is False:
+            return (f"Device '{dev.name}' (ID {dev.id}) is disabled, so it would ignore the "
+                    f"command. Nothing was sent. Enable it first (enable_device).")
+        plugin_id = getattr(dev, "pluginId", "")
+        if not isinstance(plugin_id, str) or not plugin_id:
+            return None
+        try:
+            plugin = indigo.server.getPlugin(plugin_id)
+            enabled = plugin.isEnabled() if plugin is not None else None
+            is_running = getattr(plugin, "isRunning", None)
+            running = is_running() if callable(is_running) else None
+        except Exception:
+            return None
+        if enabled is False or running is False:
+            state = "not enabled" if enabled is False else "enabled but not running"
+            return (f"Device '{dev.name}' (ID {dev.id}) belongs to the plugin {plugin_id}, "
+                    f"which is {state}, so the command would be dropped. Nothing was sent.")
+        return None
+
     def turn_on_device(self, device_id: int, delay: int = 0,
                        duration: int = 0) -> Dict[str, Any]:
         """
@@ -323,6 +349,9 @@ class IndigoDataProvider:
             duration = self._coerce_seconds(duration, "duration")
 
             device_before = indigo.devices[device_id]
+            refusal = self._onoff_refusal(device_before)
+            if refusal:
+                return {"success": False, "error": refusal}
             previous_state = device_before.onState
 
             indigo.device.turnOn(device_id, delay=delay, duration=duration)
@@ -341,18 +370,15 @@ class IndigoDataProvider:
 
             # Briefly poll for the state to update (early exit on change) instead
             # of an unconditional 1s sleep that would stall the IWS worker thread.
-            current_state = self._poll_for_change(device_id, "onState", previous_state)
-            device_after = indigo.devices[device_id]
-
-            result = {
-                "changed": previous_state != current_state,
-                "previous": previous_state,
-                "current": current_state,
-                "device_name": device_after.name
-            }
+            # Wait for the device to read back the asked-for state and say
+            # whether it did, as the lock and setpoint paths do (finding 127).
+            result = self._confirmed_reply(device_id, "onState", previous_state, True,
+                                           "its on/off state")
+            result["changed"] = previous_state != result["current"]
             if duration > 0:
                 result["duration_seconds"] = duration
-                result["note"] = f"Auto-off scheduled after {duration}s"
+                auto = f"Auto-off scheduled after {duration}s."
+                result["note"] = f"{result['note']} {auto}" if result.get("note") else auto
             return result
 
         except Exception as e:
@@ -380,6 +406,9 @@ class IndigoDataProvider:
             duration = self._coerce_seconds(duration, "duration")
 
             device_before = indigo.devices[device_id]
+            refusal = self._onoff_refusal(device_before)
+            if refusal:
+                return {"success": False, "error": refusal}
             previous_state = device_before.onState
 
             indigo.device.turnOff(device_id, delay=delay, duration=duration)
@@ -397,18 +426,15 @@ class IndigoDataProvider:
 
             # Briefly poll for the state to update (early exit on change) instead
             # of an unconditional 1s sleep that would stall the IWS worker thread.
-            current_state = self._poll_for_change(device_id, "onState", previous_state)
-            device_after = indigo.devices[device_id]
-
-            result = {
-                "changed": previous_state != current_state,
-                "previous": previous_state,
-                "current": current_state,
-                "device_name": device_after.name
-            }
+            # Wait for the device to read back the asked-for state and say
+            # whether it did, as the lock and setpoint paths do (finding 127).
+            result = self._confirmed_reply(device_id, "onState", previous_state, False,
+                                           "its on/off state")
+            result["changed"] = previous_state != result["current"]
             if duration > 0:
                 result["duration_seconds"] = duration
-                result["note"] = f"Auto-on scheduled after {duration}s"
+                auto = f"Auto-on scheduled after {duration}s."
+                result["note"] = f"{result['note']} {auto}" if result.get("note") else auto
             return result
 
         except Exception as e:
@@ -608,8 +634,11 @@ class IndigoDataProvider:
             return log_entries if log_entries else []
 
         except Exception as e:
+            # Raised, not swallowed: an empty list here was reported as a
+            # successful read with no entries, which an assistant checking
+            # for errors after a change reads as "none" (finding 132).
             self.logger.error(f"Error getting event log list: {e}")
-            return []
+            raise
 
     def create_variable(
         self,

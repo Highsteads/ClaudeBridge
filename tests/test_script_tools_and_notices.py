@@ -113,7 +113,7 @@ def test_archiving_the_same_name_many_times_keeps_every_copy(scripts):
 
 # ── finding 87: log_message honours its level or refuses ────────────────────
 
-@pytest.mark.parametrize("level", ["WARNNG", 30, "", True, "CRITICAL"])
+@pytest.mark.parametrize("level", ["WARNNG", 30, True, "SHOUT"])
 def test_log_message_refuses_a_level_it_would_not_honour(monkeypatch, level):
     lines = []
     monkeypatch.setattr(indigo.server, "log", lambda *a, **k: lines.append((a, k)),
@@ -124,7 +124,11 @@ def test_log_message_refuses_a_level_it_would_not_honour(monkeypatch, level):
 
 
 @pytest.mark.parametrize("level, expected", [("warning", "WARNING"), (None, "INFO"),
-                                             (" debug ", "DEBUG")])
+                                             (" debug ", "DEBUG"),
+                                             # audit C6: honoured before 3.12.4
+                                             ("WARN", "WARNING"), ("warn", "WARNING"),
+                                             ("CRITICAL", "CRITICAL"), ("critical", "CRITICAL"),
+                                             ("", "INFO")])
 def test_log_message_logs_at_a_known_level(monkeypatch, level, expected):
     lines = []
     monkeypatch.setattr(indigo.server, "log", lambda *a, **k: lines.append((a, k)),
@@ -204,3 +208,25 @@ def test_a_plugin_object_without_isrunning_is_judged_on_enabled(monkeypatch):
                              executeAction=lambda a, props=None: plugin.actions.append(a))
     out = _provider(monkeypatch, plugin).send_notification("t", "m")
     assert out["success"] is True and plugin.actions == ["send"]
+
+
+def test_archives_made_in_the_same_microsecond_get_a_counter(scripts, monkeypatch):
+    # Audit C14: with the clock frozen the timestamped name repeats, and only
+    # the counter keeps the copies apart.
+    from datetime import datetime as _real
+
+    class _Frozen(_real):
+        @classmethod
+        def now(cls, tz=None):
+            return _real(2026, 12, 7, 10, 0, 0, 123456)
+    monkeypatch.setattr(st, "datetime", _Frozen)
+    h = _handler()
+    for i in range(4):
+        (scripts / "Foo.py").write_text(f"v = {i}\n", encoding="utf-8")
+        assert h.delete_script("Foo")["success"] is True
+    archived = scripts / st.BACKUP_DIR_NAME / "_archived"
+    names = sorted(p.name for p in archived.iterdir())
+    assert names == ["Foo.20261207_100000_123456.py", "Foo.20261207_100000_123456_1.py",
+                     "Foo.20261207_100000_123456_2.py", "Foo.py"]
+    texts = sorted(p.read_text(encoding="utf-8") for p in archived.iterdir())
+    assert texts == [f"v = {i}\n" for i in range(4)]

@@ -40,6 +40,8 @@ def _call(h, name, args):
 @pytest.mark.parametrize("word, expected", [
     ("no", False), ("off", False), ("0", False), ("false", False), ("False", False),
     ("yes", True), ("on", True), ("1", True), ("true", True), (False, False), (0, False),
+    # audit C5: as before 3.12.4
+    ("", False), (1.0, True), (0.0, False),
 ])
 def test_a_boolean_word_is_read_by_the_one_rule(tmp_path, word, expected):
     h, seen = _handler_for(tmp_path, "plugin_refresh_deps")
@@ -48,7 +50,7 @@ def test_a_boolean_word_is_read_by_the_one_rule(tmp_path, word, expected):
     assert seen[0]["restart"] is expected
 
 
-@pytest.mark.parametrize("word", ["nope", "maybe", "", 2, 0.5])
+@pytest.mark.parametrize("word", ["nope", "maybe", 2, 0.5, 2.0])
 def test_an_unknown_boolean_word_is_refused_by_name(tmp_path, word):
     h, seen = _handler_for(tmp_path, "plugin_refresh_deps")
     reply = _call(h, "plugin_refresh_deps", {"plugin_name": "Example", "restart": word})
@@ -56,10 +58,8 @@ def test_an_unknown_boolean_word_is_refused_by_name(tmp_path, word):
     assert seen == []
 
 
-def test_the_handler_reads_restart_no_as_no(monkeypatch):
-    # In-process callers bypass the dispatcher; the handler reads the word too.
-    from mcp_server.toolsets._schema import coerce_bool
-    assert coerce_bool("no") is False and coerce_bool("off") is False
+# The handler's own reading of restart='no' is tested through the handler in
+# test_plugin_dev_checks.py (audit C14).
 
 
 # ── numbers (findings 67 and 131) ───────────────────────────────────────────
@@ -113,3 +113,20 @@ def test_whole_number_refuses_what_int_would_cut(value):
 def test_whole_number_keeps_a_whole_value(value, expected):
     from mcp_server.tools.extended_tools.extended_tools_handler import _whole_number
     assert _whole_number(value, "index") == expected
+
+
+# ── finding 179: a name or a fraction is refused plainly, not raised or truncated ──
+
+@pytest.mark.parametrize("tool,arg,reader", [
+    ("get_device_by_id", "device_id", "get_device"),
+    ("get_variable_by_id", "variable_id", "get_variable"),
+])
+@pytest.mark.parametrize("value", ["Porch Lamp", 52731904.5, True])
+def test_a_by_id_read_refuses_a_name_or_fraction_plainly(tmp_path, tool, arg, reader, value):
+    from unittest.mock import MagicMock
+    from conftest import dispatch_tool
+    provider = MagicMock()
+    reply = dispatch_tool(tmp_path, tool, {arg: value}, data_provider=provider)
+    assert reply.get("success") is False
+    assert "numeric id" in reply.get("error", "")
+    getattr(provider, reader).assert_not_called()

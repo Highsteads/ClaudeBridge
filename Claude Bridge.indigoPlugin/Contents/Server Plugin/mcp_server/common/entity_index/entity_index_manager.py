@@ -461,6 +461,10 @@ class EntityIndexManager:
         
         return stats
     
+    def is_ready(self) -> bool:
+        """True once a load of the index has succeeded since start-up."""
+        return self._gen_ok > 0
+
     @property
     def is_running(self) -> bool:
         """Check if the entity index manager is running."""

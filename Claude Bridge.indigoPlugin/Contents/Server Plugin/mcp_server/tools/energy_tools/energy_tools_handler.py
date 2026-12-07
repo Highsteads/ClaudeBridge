@@ -89,16 +89,34 @@ def summarise(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _today_so_far() -> Optional[Dict[str, Any]]:
     """Today's running totals from the inverter device, which daily_history.json
-    does not hold until midnight."""
+    does not hold until midnight.
+
+    SigenEnergyManager writes dailyFiguresDate in the same update as the daily
+    kWh states, and only when all of them were written. The figures are today's
+    only when that date is today: after midnight, before its first daily write,
+    or through a Modbus outage they are an earlier day's. Those come back under
+    their own date with stale true, never labelled as today."""
     states = {"pvDailyKwh": "pv_kwh", "gridDailyImportKwh": "import_kwh",
               "gridDailyExportKwh": "export_kwh", "homeDailyKwh": "home_kwh"}
     try:
         for dev in indigo.devices.iter(SIGEN_PLUGIN_ID):
             if dev.deviceTypeId == "sigenergyInverter":
-                out = {"date": datetime.now().date().isoformat()}
+                today = datetime.now().date().isoformat()
+                figures_date = str(dev.states.get("dailyFiguresDate") or "").strip() or None
+                out: Dict[str, Any] = {"date": figures_date}
                 for state, key in states.items():
                     val = dev.states.get(state)
                     out[key] = float(val) if isinstance(val, (int, float)) else None
+                if figures_date == today:
+                    return out
+                out["stale"] = True
+                if figures_date is None:
+                    out["note"] = ("SigenEnergyManager does not say which day these daily "
+                                   "figures belong to (no dailyFiguresDate), so they may "
+                                   "not be today's.")
+                else:
+                    out["note"] = (f"These daily figures are for {figures_date}, not today "
+                                   f"({today}). Today's have not been written yet.")
                 return out
     except Exception:
         return None

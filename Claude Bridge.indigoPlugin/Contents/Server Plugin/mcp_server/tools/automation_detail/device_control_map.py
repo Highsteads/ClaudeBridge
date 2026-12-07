@@ -359,6 +359,48 @@ def word_direction(text: str) -> Optional[str]:
     return None
 
 
+# Event-log text of a send that failed, which names the device without changing it.
+_FAILED = re.compile(r"\bno ack\b|\bfailed\b|\btime[d ]?out\b|\btimeout\b",
+                     re.IGNORECASE)
+
+_TRUE_WORDS = {"1", "true", "on", "yes"}
+_FALSE_WORDS = {"0", "false", "off", "no"}
+
+
+def _any_value(value: Any) -> bool:
+    return True
+
+
+def state_event_matcher(code: Any, wanted: Any) -> Callable[[Any], bool]:
+    """Which logged values of the watched state a device-state trigger fires
+    on: on/true, off/false, equal to its value, and so on (Indigo's
+    DeviceStateChange codes). An unrecognised code accepts any value."""
+    text = lambda v: str(v).strip().lower()          # noqa: E731
+
+    def number(v):
+        try:
+            return float(str(v).strip())
+        except (TypeError, ValueError):
+            return None
+
+    if code == 110:
+        return lambda v: text(v) in _TRUE_WORDS or (number(v) or 0) != 0
+    if code == 111:
+        return lambda v: text(v) in _FALSE_WORDS or number(v) == 0
+    if code == 112:
+        return lambda v: text(v) == text(wanted)
+    if code == 113:
+        return lambda v: text(v) != text(wanted)
+    if code in (114, 115):
+        limit = number(wanted)
+        if limit is None:
+            return _any_value
+        if code == 114:
+            return lambda v: number(v) is not None and number(v) > limit
+        return lambda v: number(v) is not None and number(v) < limit
+    return _any_value
+
+
 def _join(items: List[str]) -> str:
     if not items:
         return ""
@@ -472,11 +514,19 @@ class DeviceControlMap(BaseToolHandler):
                     "quoted name as text. A match means the id is there, not that the code "
                     "necessarily switches the device: read it before relying on it.")
 
+            structure = self.store.freshness()
+            checked = bool(structure.get("available"))
+            summary = self._summary(name, controls, scripts, pages,
+                                    plugin_held, plugin_prefs_hits, checked)
+            if not checked:
+                notes.insert(0, "Indigo's database file could not be read, so no trigger, "
+                                "schedule or action group was checked. An empty list of "
+                                "controls here does not mean nothing controls the device.")
             result = {
                 "success": True,
                 "device": {"id": device_id, "name": name},
-                "summary": self._summary(name, controls, scripts, pages,
-                                         plugin_held, plugin_prefs_hits),
+                "summary": summary,
+                "automations_checked": checked,
                 "controls": controls,
                 "upcoming": upcoming,
                 "control_pages": pages,
@@ -486,7 +536,7 @@ class DeviceControlMap(BaseToolHandler):
                 "reacts_to_it": reacts,
                 "checks_it": checks,
                 "notes": notes,
-                "structure_source": self.store.freshness(),
+                "structure_source": structure,
             }
             self.log_tool_outcome("who_controls", True,
                                   f"'{name}': {len(controls)} automations")
@@ -626,9 +676,10 @@ class DeviceControlMap(BaseToolHandler):
 
     # Scripts on disk, and the automations that run them --------------------
 
-    def _linked_script_runners(self) -> Dict[str, List[Tuple[str, int]]]:
-        """Script file name -> automations whose step runs that linked file."""
-        runners: Dict[str, List[Tuple[str, int]]] = {}
+    def _linked_script_runners(self) -> Dict[str, List[Tuple[str, int, str]]]:
+        """Script file name -> (kind, id, linked path in lower case) of each
+        automation whose step runs a linked file of that name."""
+        runners: Dict[str, List[Tuple[str, int, str]]] = {}
         for kind in ("trigger", "schedule", "action_group"):
             for cid, record in (self.store.get_all_structures(kind) or {}).items():
                 for step in _steps_of(record):
@@ -643,9 +694,10 @@ class DeviceControlMap(BaseToolHandler):
                     # (measured: ".../python scripts/kitchen_lights_on.py"
                     # for Kitchen_Lights_On.py), so file names compare
                     # without regard to case.
-                    base = os.path.basename(path).lower()
-                    if (kind, cid) not in runners.setdefault(base, []):
-                        runners[base].append((kind, cid))
+                    norm = os.path.normpath(path).lower()
+                    base = os.path.basename(norm)
+                    if (kind, cid, norm) not in runners.setdefault(base, []):
+                        runners[base].append((kind, cid, norm))
         return runners
 
     def _script_routes(self, device_id: int, name: str,
@@ -666,11 +718,21 @@ class DeviceControlMap(BaseToolHandler):
             return []
 
         runners = self._linked_script_runners() if hits else {}
+        scanned = {os.path.basename(os.path.normpath(d)).lower(): d for d in dirs}
         scripts: List[Dict[str, Any]] = []
         for hit in hits:
             base = hit["script"].split("/")[-1].lower()
+            hit_tail = hit["script"].lower()
             run_by = []
-            for kind, cid in runners.get(base, []):
+            for kind, cid, linked in runners.get(base, []):
+                # The linked file's own folder settles which file it runs: a
+                # runner of Scripts/X.py is not a runner of Python Scripts/X.py.
+                linked_tail = "/".join(linked.split(os.sep)[-2:])
+                by_name_only = False
+                if linked_tail != hit_tail:
+                    if linked.split(os.sep)[-2:-1] and linked.split(os.sep)[-2] in scanned:
+                        continue          # the same name in another searched folder
+                    by_name_only = True   # a file outside the folders searched
                 starts = [(kind, cid, [])]
                 if kind == "action_group":
                     for parent in self.store.find_references("action_group", cid):
@@ -690,10 +752,16 @@ class DeviceControlMap(BaseToolHandler):
                         "matched": f"lines {hit['lines'][:5]} of {hit['script']} "
                                    f"(by {' and '.join(hit['matched_by'])})",
                     }
-                    if chain or (s_kind, s_id) != (kind, cid):
+                    if by_name_only:
+                        entry["matched"] += (f"; the automation runs {linked}, outside the "
+                                             f"folders searched, so it is matched by file "
+                                             f"name only")
+                    if (s_kind, s_id) != (kind, cid):
+                        # The whole route, ending at the group that runs the file.
+                        route = chain + ([cid] if not chain or chain[-1] != cid else [])
                         entry["via_action_groups"] = [
                             {"id": ag, "name": self.detail._display_name("action_group", ag)}
-                            for ag in (chain or [cid])]
+                            for ag in route]
                     self._add_timing(entry, s_kind, s_id)
                     entry["conditions"] = self._route_conditions(
                         s_kind, s_id, [a["id"] for a in entry.get("via_action_groups", [])])
@@ -729,6 +797,7 @@ class DeviceControlMap(BaseToolHandler):
             return []
         found: List[Dict[str, Any]] = []
         unread = 0
+        groups = self._groups_acting_on(device_id)
         for page_id, page_name in pages:
             try:
                 elements, _note = self.page_reader(page_id)
@@ -738,7 +807,7 @@ class DeviceControlMap(BaseToolHandler):
                 unread += 1
                 continue
             for element in elements:
-                hit = self._element_acts_on(element, device_id)
+                hit = self._element_acts_on(element, device_id, groups)
                 if hit is None:
                     continue
                 found.append({"page_id": page_id, "page": page_name,
@@ -751,19 +820,48 @@ class DeviceControlMap(BaseToolHandler):
                          f"read, so a button on it would be missed.")
         return found
 
+    def _groups_acting_on(self, device_id: int) -> Dict[int, str]:
+        """Action groups whose steps act on the device, directly or through
+        groups they run: id -> name."""
+        groups: Dict[int, str] = {}
+        try:
+            refs = self.store.find_references("device", device_id)
+        except Exception:
+            return groups
+        for ref in refs:
+            if ref.get("role") != "acts_on":
+                continue
+            ids = [c["id"] if isinstance(c, dict) else c
+                   for c in (ref.get("via_action_groups") or [])]
+            if ref.get("entity_type") == "action_group":
+                ids.append(ref["id"])
+            for ag in ids:
+                if isinstance(ag, int) and ag not in groups:
+                    groups[ag] = self.detail._display_name("action_group", ag)
+        return groups
+
     @staticmethod
-    def _element_acts_on(element: Dict[str, Any], device_id: int) -> Optional[str]:
+    def _element_acts_on(element: Dict[str, Any], device_id: int,
+                         groups: Optional[Dict[int, str]] = None) -> Optional[str]:
+        groups = groups or {}
         actions = []
         for step in element.get("on_tap") or []:
             if step.get("device_id") == device_id:
                 actions.append(str(step.get("action") or step.get("action_class")
                                    or "acts on it").split(" (")[0])
+            elif step.get("action_group_id") in groups:
+                actions.append(f"run action group {groups[step['action_group_id']]}, "
+                               f"which acts on it")
         if actions:
             return "tapping it will " + _join(actions)
         target = element.get("target") or {}
         if target.get("id") == device_id and element.get("type") == "device" \
                 and str(element.get("action_class", "")).startswith("control"):
             return "tapping it controls the device directly"
+        if element.get("type") == "action_group" and target.get("id") in groups \
+                and str(element.get("action_class", "")) == "execute_group":
+            return (f"tapping it runs action group {groups[target['id']]}, "
+                    f"which acts on the device")
         return None
 
     # Plugins that hold the id ----------------------------------------------
@@ -813,7 +911,8 @@ class DeviceControlMap(BaseToolHandler):
     # Summary ----------------------------------------------------------------
 
     @staticmethod
-    def _summary(name, controls, scripts, pages, plugin_held, prefs) -> str:
+    def _summary(name, controls, scripts, pages, plugin_held, prefs,
+                 automations_checked: bool = True) -> str:
         kinds = {"schedule": 0, "trigger": 0, "action_group": 0}
         for c in controls:
             kinds[c["entity_type"]] = kinds.get(c["entity_type"], 0) + 1
@@ -833,11 +932,17 @@ class DeviceControlMap(BaseToolHandler):
                                 "other devices' settings"))
         if prefs:
             parts.append(_count(len(prefs), "plugin's settings", "plugins' settings"))
+        unchecked = ("" if automations_checked else
+                     " Indigo's automations were not checked: the database file could not "
+                     "be read.")
         if not parts:
+            if not automations_checked:
+                return (f"Nothing in the control pages, scripts or plugin settings refers to "
+                        f"{name}.{unchecked}")
             return (f"Nothing in Indigo's automations, control pages, scripts or plugin "
                     f"settings refers to {name}.")
         disabled = sum(1 for c in controls if c.get("enabled") is False)
-        text = f"{name} is referred to by {_join(parts)}."
+        text = f"{name} is referred to by {_join(parts)}.{unchecked}"
         if disabled:
             text += f" {_count(disabled, 'of the automations is', 'of the automations are')} disabled."
         return text
@@ -894,8 +999,15 @@ class DeviceControlMap(BaseToolHandler):
             if not isinstance(record, dict):
                 continue
             ids: List[int] = []
+            # Which state the trigger fires on, and on what value. A plugin
+            # event does not say, so the watched devices' on/off state stands
+            # in for it (a group of motion sensors, typically).
+            column, accept = "onoffstate", _any_value
             if record.get("Class") == 501 and isinstance(record.get("DeviceID"), int):
                 ids.append(record["DeviceID"])
+                column = str(record.get("DeviceStateSelector") or "onOffState").lower()
+                accept = state_event_matcher(record.get("DeviceStateChange"),
+                                             record.get("DeviceStateValue"))
             elif record.get("Class") == 598:
                 ids.extend(i for i in ids_in(record.get("MetaProps"))
                            if self.detail._lookup_name("device", i) is not None)
@@ -906,6 +1018,7 @@ class DeviceControlMap(BaseToolHandler):
                 out.append({"trigger_id": c["id"], "trigger": c["name"],
                             "device_id": wid,
                             "device": self.detail._display_name("device", wid),
+                            "column": column, "accept": accept,
                             "hidden": bool(record.get("Stealth")),
                             "direction": word_direction(
                                 f"{c['name']} {c.get('action', '')} {c.get('script', '')}")})
@@ -913,20 +1026,30 @@ class DeviceControlMap(BaseToolHandler):
                     return out
         return out
 
-    def _watched_times(self, watched_id: int, days: int,
-                       cache: Dict[int, List[datetime.datetime]]) -> List[datetime.datetime]:
-        """When a watched device changed, from SQL Logger history: every row
-        holding any value other than the time. Cached per call."""
-        if watched_id in cache:
-            return cache[watched_id]
+    def _watched_times(self, watched_id: int, days: int, cache: Dict[Any, Any],
+                       column: str = "onoffstate",
+                       accept: Optional[Callable[[Any], bool]] = None
+                       ) -> List[datetime.datetime]:
+        """When a watched device's state changed the way the trigger fires on,
+        from SQL Logger history: only rows where that one state was written
+        with a value the trigger's event accepts. A lux or battery report is
+        not the trigger's event. Cached per call."""
+        accept = accept or _any_value
+        key = (watched_id, column, accept)
+        if key in cache:
+            return cache[key]
         times: List[datetime.datetime] = []
         try:
-            reply = self.history_reader(watched_id, days * 24, None)
+            reply = self.history_reader(watched_id, days * 24, [column])
         except Exception:
             reply = None
         if isinstance(reply, dict) and reply.get("success"):
+            if reply.get("truncated"):
+                cache.setdefault("_truncated", set()).add(
+                    self.detail._display_name("device", watched_id))
             for row in reply.get("rows") or []:
-                if not any(v not in (None, "") for k, v in row.items() if k != "ts"):
+                value = row.get(column)
+                if value in (None, "") or not accept(value):
                     continue
                 try:
                     times.append(datetime.datetime.strptime(str(row["ts"])[:19],
@@ -934,7 +1057,7 @@ class DeviceControlMap(BaseToolHandler):
                 except (KeyError, TypeError, ValueError):
                     continue
         times.sort()
-        cache[watched_id] = times
+        cache[key] = times
         return times
 
     def _watch_match(self, ts, what, watchers, days, lookback_seconds, cache):
@@ -946,7 +1069,8 @@ class DeviceControlMap(BaseToolHandler):
         direction = change_direction(what)
         found = []
         for w in watchers:
-            times = self._watched_times(w["device_id"], days, cache)
+            times = self._watched_times(w["device_id"], days, cache,
+                                        w.get("column", "onoffstate"), w.get("accept"))
             lo = bisect.bisect_left(times, ts - datetime.timedelta(seconds=lookback_seconds))
             hi = bisect.bisect_right(times, ts + datetime.timedelta(seconds=2))
             if hi <= lo:
@@ -981,6 +1105,16 @@ class DeviceControlMap(BaseToolHandler):
         if ties:
             cause["or_possibly"] = sorted(set(ties))
         return cause
+
+    def _longer_names(self, name: str) -> List[str]:
+        """Other devices' names (lower case) that contain this one, longest first."""
+        lower = name.lower()
+        try:
+            names = {str(getattr(d, "name", "") or "").lower()
+                     for d in (self.devices_provider() or [])}
+        except Exception:
+            return []
+        return sorted((n for n in names if lower in n and n != lower), key=len, reverse=True)
 
     def _hidden_controllers(self, device_id: int,
                             controls: Optional[List[Dict[str, Any]]] = None
@@ -1035,10 +1169,20 @@ class DeviceControlMap(BaseToolHandler):
             wanted = (contains or "").strip().lower()
 
             name_lower = name.lower()
+            name_re = re.compile(r"(?<![\w])" + re.escape(name_lower) + r"(?![\w])")
+            # Longer device names that contain this one ("Hall Lamp Plug" for
+            # "Hall Lamp") are blanked out first, so a line about them is not
+            # read as a line about this device.
+            longer = self._longer_names(name)
 
             def _is_script_line(entry):
-                return (str(entry.get("TypeStr", "")).startswith("Script")
-                        and name_lower in str(entry.get("Message", "")).lower())
+                source = str(entry.get("TypeStr", ""))
+                if not source.startswith("Script") or "error" in source.lower():
+                    return False
+                text = str(entry.get("Message", "")).lower()
+                for other in longer:
+                    text = text.replace(other, " ")
+                return bool(name_re.search(text))
 
             def _useful(entry):
                 return (entry.get("TypeStr") in AUTOMATION_LOG_SOURCES
@@ -1064,10 +1208,10 @@ class DeviceControlMap(BaseToolHandler):
             controls = self._controllers(device_id)
             hidden = self._hidden_controllers(device_id, controls)
             watchers = self._watched_sources(controls, device_id)
-            watch_cache: Dict[int, List[datetime.datetime]] = {}
+            watch_cache: Dict[Any, Any] = {}
 
             changes: List[Tuple[datetime.datetime, Dict[str, Any]]] = []
-            last_ts = None
+            last_ts, last_direction = None, None
             for ts, e in stamped:
                 message = str(e.get("Message", ""))
                 if needle_lower not in message.lower() or _NOT_A_CHANGE.search(message):
@@ -1075,14 +1219,24 @@ class DeviceControlMap(BaseToolHandler):
                 if e.get("TypeStr") in AUTOMATION_LOG_SOURCES \
                         or str(e.get("TypeStr", "")).startswith("Script"):
                     continue
+                # A failed send or an error line names the device without
+                # changing it.
+                if "error" in str(e.get("TypeStr", "")).lower() or _FAILED.search(message):
+                    continue
                 if not in_window(ts, window):
                     continue
                 what = change_text(message, needle)
                 if wanted and wanted not in what.lower():
                     continue
-                if last_ts is not None and (ts - last_ts).total_seconds() <= SAME_CHANGE_SECONDS:
+                direction = change_direction(what)
+                # "sent on" then "received ... is on" is one change; on then
+                # off inside the same seconds is two.
+                if last_ts is not None \
+                        and (ts - last_ts).total_seconds() <= SAME_CHANGE_SECONDS \
+                        and (direction is None or last_direction is None
+                             or direction == last_direction):
                     continue
-                last_ts = ts
+                last_ts, last_direction = ts, direction
                 changes.append((ts, {"entry": e, "what": what}))
 
             change_source = "event log"
@@ -1107,9 +1261,10 @@ class DeviceControlMap(BaseToolHandler):
                 # the cause. Timing alone blamed a leak-sensor trigger for a
                 # kitchen light in the first live run.
                 likely = top is not None and top.get("relationship") is not None
+                # The nearest script line at or before the change.
                 s_lo = bisect.bisect_left(script_times,
                                           ts - datetime.timedelta(seconds=lookback_seconds))
-                s_hi = bisect.bisect_right(script_times, ts + datetime.timedelta(seconds=2))
+                s_hi = bisect.bisect_right(script_times, ts)
                 script_hit = script_lines[s_hi - 1] if s_hi > s_lo else None
                 # No logged automation: did something a controlling trigger
                 # fires on change at that moment? Measured case: a kitchen
@@ -1138,23 +1293,34 @@ class DeviceControlMap(BaseToolHandler):
                     event["likely_cause"] = watch_hit
                     key = ("trigger", watch_hit["id"])
                     label = f"trigger {watch_hit['name']}"
-                elif script_hit is not None:
+                elif script_hit is not None and hidden:
+                    # Named as the cause only where an automation that can
+                    # change the device is hidden from the event log, so its
+                    # run left nothing else: a script line alone may only
+                    # read the device.
                     s_ts, s_entry = script_hit
                     event["likely_cause"] = {
                         "entity_type": "script",
                         "script_line": str(s_entry.get("Message", ""))[:200],
                         "seconds_before_event": round((ts - s_ts).total_seconds(), 1),
                         "evidence": ["a script logged a line naming the device just "
-                                     "before the change"],
+                                     "before the change, and an automation that can change "
+                                     "it is hidden from the event log"],
+                        "confidence": "heuristic",
+                        "run_by_one_of": [h["name"] for h in hidden],
                     }
-                    if hidden:
-                        event["likely_cause"]["run_by_one_of"] = [h["name"] for h in hidden]
                     key = ("script", None)
-                    label = ("a script that logs the device by name"
-                             + (" (run by an automation hidden from the event log)"
-                                if hidden else ""))
+                    label = ("a script that logs the device by name (run by an automation "
+                             "hidden from the event log)")
                 else:
                     event["likely_cause"] = None
+                    if script_hit is not None:
+                        event["nearby_script_line"] = {
+                            "script_line": str(script_hit[1].get("Message", ""))[:200],
+                            "seconds_before_event": round(
+                                (ts - script_hit[0]).total_seconds(), 1),
+                            "note": ("a script named the device just before; nothing "
+                                     "hidden from the event log links a script to it")}
                     if top is not None:
                         event["nearest_activity"] = {
                             "name": top["name"], "entity_type": top["entity_type"],
@@ -1180,6 +1346,15 @@ class DeviceControlMap(BaseToolHandler):
                 group["days"] = group["days"][:20]
 
             notes: List[str] = []
+            if not self.store.freshness().get("available"):
+                notes.append("Indigo's database file could not be read, so no automation "
+                             "could be linked to a change: a change with no cause named here "
+                             "may still have been made by one.")
+            truncated = sorted(watch_cache.get("_truncated", ()))
+            if truncated:
+                notes.append(f"The SQL Logger history of {_join(truncated)} held more rows "
+                             f"than one read takes, so a trigger watching it can be matched "
+                             f"only against its newest rows.")
             if total > len(shown):
                 notes.append(f"{total} changes matched; the newest {len(shown)} are shown. "
                              f"Narrow it with between, contains or fewer days.")
@@ -1208,6 +1383,7 @@ class DeviceControlMap(BaseToolHandler):
                          "logging can lag its command by a few seconds.")
             result = {
                 "hidden_from_event_log": hidden,
+                "automations_checked": bool(self.store.freshness().get("available")),
                 "success": True,
                 "device": {"id": device_id, "name": name},
                 "window": {"days": days, "between": between, "contains": contains,

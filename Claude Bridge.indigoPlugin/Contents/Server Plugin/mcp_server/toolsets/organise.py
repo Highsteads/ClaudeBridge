@@ -35,7 +35,9 @@ _MOVE = {"device": "move_device_to_folder", "variable": "variable_move_to_folder
 
 
 @tool("move_to_folder", scope="write", invalidates={"device", "variable", "trigger"},
-      description="Move a device, variable or trigger to a different folder. folder_id=0 means root.",
+      description=("Move a device, variable or trigger to a different folder. folder_id=0 means "
+                   "root. A folder of another kind is refused, and the reply reads the "
+                   "object's folder back (success false if it did not move)."),
       properties={
           "kind": enum(list(_MOVE), "What to move"),
           "id": id_or_name("Numeric id of the object"),
@@ -66,7 +68,9 @@ def create_folder(ctx, kind, name):
       invalidates={"device", "variable"},
       description=("Delete a device or variable folder by id or name. Refuses a non-empty "
                    "folder unless delete_children=true, which deletes the devices or variables "
-                   "inside it — irreversible."),
+                   "inside it — irreversible. Indigo then also deletes the triggers, "
+                   "schedules and action groups that watch, test or act on those objects; "
+                   "the reply lists them in also_deleted."),
       properties={
           "kind": enum(["device", "variable"], "device or variable folder"),
           "folder": id_or_name("Folder id or name"),

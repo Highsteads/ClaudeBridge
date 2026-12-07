@@ -40,7 +40,8 @@ from typing import Any, Dict, List, Optional
 
 # Field types that carry no value — they are layout, not input. Reporting them
 # as accepted props would send a caller looking for a "separator" to fill in.
-_NON_INPUT_FIELD_TYPES = {"label", "separator"}
+# A button runs a callback in the dialog; it carries no value either.
+_NON_INPUT_FIELD_TYPES = {"label", "separator", "button"}
 
 # Relative path of a plugin's action definitions inside its bundle.
 ACTIONS_XML_RELPATH = os.path.join("Contents", "Server Plugin", "Actions.xml")
@@ -151,28 +152,39 @@ def device_filter_matches(device_filter: str, plugin_id: str,
                           device_plugin_id: str, device_type_id: str) -> Optional[bool]:
     """Does a device fit an action's deviceFilter?
 
-    True or False for the forms that can be judged from the device alone:
-    "self" (any device of this plugin) and "self.<typeId>" (that device type),
-    and a comma list of them. None for anything else (an Indigo class such as
-    "indigo.relay", or another plugin's id), which the caller reports as
-    unknown rather than guessing.
+    The filter is a comma list. A part is judged from the device alone where
+    it can be: "self" (any device of the action's plugin), "self.<typeId>"
+    (that device type), and another plugin's id, alone or with ".<typeId>"
+    (the device's own plugin and type, or plainly some other plugin's). An
+    Indigo class ("indigo.relay", "indigo.zwave") or a props test
+    ("props.SupportsOnState") cannot be judged here.
+
+    True when any part fits; else None when any part could not be judged
+    (the caller reports that as unknown rather than guessing); else False.
     """
     parts = [p.strip() for p in (device_filter or "").split(",") if p.strip()]
     if not parts:
         return None
-    judged = False
+    unknown = False
     for part in parts:
         if part == "self":
-            judged = True
             if device_plugin_id == plugin_id:
                 return True
         elif part.startswith("self."):
-            judged = True
             if device_plugin_id == plugin_id and part[5:] == device_type_id:
                 return True
-        else:
-            return None
-    return False if judged else None
+        elif part.startswith(("indigo.", "props.")) or "." not in part:
+            unknown = True
+        elif device_plugin_id and part in (device_plugin_id,
+                                           f"{device_plugin_id}.{device_type_id}"):
+            return True
+        elif device_plugin_id and part.startswith(device_plugin_id + "."):
+            # The device's own plugin, another of its types; or, rarely, a
+            # plugin whose id begins with this one's. Not judged.
+            unknown = True
+        # Otherwise the part names some other plugin, and a device that is
+        # not that plugin's (or no plugin's) does not fit it.
+    return None if unknown else False
 
 
 def read_plugin_actions(plugin_folder_path: str) -> Dict[str, Any]:

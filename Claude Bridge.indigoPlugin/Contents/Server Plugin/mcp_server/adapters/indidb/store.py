@@ -140,6 +140,26 @@ class IndiDbStructureStore:
                 f"{FRESHNESS_NOTE} WARNING: {snapshot.skipped_records} "
                 "automation record(s) were skipped during parsing "
                 "(missing/unparseable ID) — results may be incomplete.")
+        with self._lock:
+            failed_key, missing = self._failed_key, self._file_missing
+        if failed_key is not None:
+            # A newer database file exists and does not parse: what this
+            # reply rests on is the older copy.
+            try:
+                newer = datetime.datetime.fromtimestamp(failed_key[1]).isoformat()
+            except (TypeError, ValueError, OverflowError, OSError, IndexError):
+                newer = "an unknown time"
+            result["stale"] = True
+            result["newer_file_modified"] = newer
+            result["note"] = (
+                f"{result['note']} WARNING: the database file written {newer} could not "
+                f"be read, so this is from the copy written {result['file_modified']}; "
+                f"anything changed since then is missing.")
+        elif missing:
+            result["stale"] = True
+            result["note"] = (
+                f"{result['note']} WARNING: the database file cannot be found now, so "
+                f"this is from the copy written {result['file_modified']}.")
         return result
 
     # ── Cache management ─────────────────────────────────────────────────────

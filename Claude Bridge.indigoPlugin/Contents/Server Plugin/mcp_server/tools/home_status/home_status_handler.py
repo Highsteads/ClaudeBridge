@@ -30,20 +30,29 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common.battery import battery_pct as _battery_pct
+from ...common.battery import LOW_BATTERY_RULE_ENABLED, low_battery_devices
 from ...common import device_roles
 
 
 def _security_snapshot(devices) -> Dict[str, List[Dict[str, Any]]]:
     """Open contacts, unlocked locks, active motion and active alarms, judged
-    by what each device IS (common/device_roles.py), not by its name."""
+    by what each device IS (common/device_roles.py), not by its name.
+
+    A lock, contact or alarm that is disabled or has no on state goes in
+    "unread": nobody knows whether it is open, so an all-clear must not
+    cover it. Motion sensors are left out of that list, since an unread
+    motion sensor says nothing about whether the house is secure."""
     snap: Dict[str, List[Dict[str, Any]]] = {
-        "open_contacts": [], "unlocked_locks": [], "active_motion": [], "active_alerts": []}
+        "open_contacts": [], "unlocked_locks": [], "active_motion": [], "active_alerts": [],
+        "unread": []}
     for dev in devices:
-        if not getattr(dev, "enabled", True):
-            continue
-        on = device_roles.on_state(dev)
+        enabled = getattr(dev, "enabled", True)
+        on = device_roles.on_state(dev) if enabled else None
         if on is None:
+            if device_roles.is_lock(dev) or device_roles.sensor_role(dev) in ("contact",
+                                                                                 "alarm"):
+                snap["unread"].append({"id": dev.id, "name": dev.name,
+                                       "why": "disabled" if not enabled else "no state"})
             continue
         entry = {"id": dev.id, "name": dev.name}
         if device_roles.is_lock(dev):
@@ -165,28 +174,21 @@ class HomeStatusHandler(BaseToolHandler):
                 "other":     [],
             }
             errors   = []
-            low_batt = []
+            enabled_devs = []
 
             for did in indigo.devices:
                 dev = indigo.devices[did]
                 if not dev.enabled:
                     continue
+                enabled_devs.append(dev)
 
-                # Error / battery collection
+                # Error collection
                 try:
                     if dev.errorState:
                         errors.append({"id": dev.id, "name": dev.name,
                                        "error": str(dev.errorState)})
                 except AttributeError:
                     pass
-                batt = _battery_pct(dev)
-                if batt is not None:
-                    try:
-                        if int(batt) <= 20:
-                            low_batt.append({"id": dev.id, "name": dev.name,
-                                             "battery_pct": int(batt)})
-                    except (ValueError, TypeError):
-                        pass
 
                 # Grouping
                 # By device class, not plugin-id words: "shelly" put every
@@ -206,6 +208,12 @@ class HomeStatusHandler(BaseToolHandler):
                     groups["switches"].append(_dev_summary(dev))
                 else:
                     groups["other"].append(_dev_summary(dev))
+
+            # The one shared rule (common/battery.py); audit counts disabled
+            # devices too, and each reply names the rule it used.
+            low_batt = [{"id": dev.id, "name": dev.name, "battery_pct": pct}
+                        for dev, pct in low_battery_devices(enabled_devs, 20,
+                                                            include_disabled=False)]
 
             # ── Key variables ─────────────────────────────────────────────
             key_vars = []
@@ -233,7 +241,8 @@ class HomeStatusHandler(BaseToolHandler):
                 "timestamp": ts,
                 "alerts": {
                     "devices_in_error":  errors[:10],
-                    "low_battery":       sorted(low_batt, key=lambda x: x["battery_pct"])[:10],
+                    "low_battery":       low_batt[:10],
+                    "low_battery_rule":  LOW_BATTERY_RULE_ENABLED,
                 },
                 "devices": {
                     k: v for k, v in groups.items() if v
@@ -287,7 +296,6 @@ class HomeStatusHandler(BaseToolHandler):
             # ── Alerts section ─────────────────────────────────────────────
             if "alerts" in active:
                 errors   = []
-                low_batt = []
                 for dev in all_devices:
                     if not dev.enabled:
                         continue
@@ -296,13 +304,8 @@ class HomeStatusHandler(BaseToolHandler):
                             errors.append(dev.name)
                     except AttributeError:
                         pass
-                    batt = _battery_pct(dev)
-                    if batt is not None:
-                        try:
-                            if int(batt) <= 20:
-                                low_batt.append(f"{dev.name} ({batt}%)")
-                        except (ValueError, TypeError):
-                            pass
+                low_batt = [f"{dev.name} ({pct}%)" for dev, pct in
+                            low_battery_devices(all_devices, 20, include_disabled=False)]
                 lines.append("## Alerts")
                 if errors or low_batt:
                     if errors:
@@ -324,6 +327,8 @@ class HomeStatusHandler(BaseToolHandler):
                 snap        = self._sigen_snapshot()
                 energy_vars = snap.get("variables", {})
                 soc = solar_w = grid_w = decision = tariff = None
+                # Every power figure is held in watts. A variable whose name
+                # says kW (and not kWh) is converted as it is read.
 
                 for dev_key in snap:
                     if dev_key == "variables":
@@ -336,23 +341,38 @@ class HomeStatusHandler(BaseToolHandler):
                     # Zero is a reading, and often the interesting one.
                     if soc is None:
                         soc = _first(states, "batterySOC", "soc", "batterySoc")
+                    # SigenEnergyManager's names first (pvPowerWatts and
+                    # gridPowerWatts, + import / - export); the older names
+                    # stay as fallbacks for other energy plugins.
                     if solar_w is None:
-                        solar_w = _first(states, "pvPower", "solarPower", "pvWatts")
+                        solar_w = _first(states, "pvPowerWatts", "pvPower", "solarPower",
+                                         "pvWatts")
                     if grid_w is None:
-                        grid_w = _first(states, "gridPower", "gridWatts")
+                        grid_w = _first(states, "gridPowerWatts", "gridPower", "gridWatts")
+
+                def _var_watts(name_lower, value):
+                    """A power variable's reading in watts, or None. A name holding
+                    'kwh' is an energy total or forecast, never a power reading."""
+                    if "kwh" in name_lower:
+                        return None
+                    if not ("watt" in name_lower or "power" in name_lower
+                            or "kw" in name_lower):
+                        return None
+                    if "kw" in name_lower:
+                        try:
+                            return float(value) * 1000
+                        except (ValueError, TypeError):
+                            return None
+                    return value
 
                 for k, v in energy_vars.items():
                     kl = k.lower()
                     if soc is None and "soc" in kl:
                         soc = v
-                    if solar_w is None and ("pv" in kl or "solar" in kl) and (
-                        "watt" in kl or "power" in kl or "kw" in kl
-                    ):
-                        solar_w = v
-                    if grid_w is None and "grid" in kl and (
-                        "watt" in kl or "power" in kl or "kw" in kl
-                    ):
-                        grid_w = v
+                    if solar_w is None and ("pv" in kl or "solar" in kl):
+                        solar_w = _var_watts(kl, v)
+                    if grid_w is None and "grid" in kl:
+                        grid_w = _var_watts(kl, v)
                     if decision is None and "decision" in kl:
                         decision = v
                     if tariff is None and ("tariff" in kl or "rate" in kl or "octopus" in kl):
@@ -363,8 +383,9 @@ class HomeStatusHandler(BaseToolHandler):
                     energy_parts.append(f"the battery is at **{soc}% SOC**")
                 if solar_w is not None:
                     try:
-                        w = float(solar_w)
-                        kw = w / 1000 if w > 100 else w
+                        # Watts, always: the old 'over 100 means watts' test
+                        # showed 80 W of evening sun as 80 kW.
+                        kw = float(solar_w) / 1000
                         energy_parts.append(f"solar is generating **{kw:.2f} kW**")
                     except (ValueError, TypeError):
                         energy_parts.append(f"solar is at {solar_w}")
@@ -434,13 +455,20 @@ class HomeStatusHandler(BaseToolHandler):
                 unlocked      = [e["name"] for e in snap["unlocked_locks"]]
                 active_motion = [e["name"] for e in snap["active_motion"]]
                 active_alarms = [e["name"] for e in snap["active_alerts"]]
+                unread        = [e["name"] for e in snap["unread"]]
 
                 lines.append("## Security")
                 if not open_contacts and not unlocked and not active_motion and not active_alarms:
-                    lines.append(
-                        "All doors and windows are closed and every lock is locked. "
-                        "No motion or alarms detected."
-                    )
+                    if unread:
+                        lines.append(
+                            "Every door, window and lock that could be read is shut or "
+                            "locked. No motion or alarms detected."
+                        )
+                    else:
+                        lines.append(
+                            "All doors and windows are closed and every lock is locked. "
+                            "No motion or alarms detected."
+                        )
                 else:
                     if unlocked:
                         lines.append(f"**Unlocked**: {', '.join(unlocked)}.")
@@ -458,6 +486,12 @@ class HomeStatusHandler(BaseToolHandler):
                         lines.append(
                             f"⚠ **Active alarm(s)**: {', '.join(active_alarms)}."
                         )
+                if unread:
+                    lines.append(
+                        f"**{len(unread)} could not be read** (disabled or no state), so "
+                        f"they are not covered by the above: {', '.join(unread[:6])}"
+                        + ("…" if len(unread) > 6 else "") + "."
+                    )
                 lines.append("")
 
             # ── Devices section ────────────────────────────────────────────

@@ -56,8 +56,9 @@ def send_email(ctx, recipient, subject, body):
                    "that the user can see in the Indigo UI."),
       properties={
           "message": string("Message text to log"),
-          "level": enum(["INFO", "WARNING", "ERROR", "DEBUG"],
-                        "Log level (default INFO). Any other level is refused."),
+          "level": enum(["INFO", "WARNING", "ERROR", "DEBUG", "CRITICAL"],
+                        "Log level (default INFO), any case; WARN means WARNING. Any other "
+                        "level is refused."),
       },
       required=["message"])
 def log_message(ctx, message, level="INFO"):

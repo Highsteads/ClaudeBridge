@@ -181,8 +181,9 @@ trust with a terminal on that Mac.
 as Indigo runs a script file. A module the script imports stays loaded for later runs, so an edited
 helper module may not be read again until Claude Bridge restarts. After each run Claude Bridge puts
 back the module search path, the working folder and the default network timeout. Both tools capture
-only what their own code prints: output from a thread that code starts goes to the plugin's own
-output, and what other parts of the plugin print while a run is going never reaches the reply. A
+what their own code prints, including from threads that code starts while it runs. A thread still
+running after the run ends prints to the plugin's own output from then on, and what other parts of
+the plugin print while a run is going never reaches the reply. A
 run that goes on in the background belongs to the key that started it, and only that key can
 collect its result.
 
@@ -210,10 +211,13 @@ settings Indigo keeps on variables and action groups can hold passwords. Claude 
 each of those values with `********` before any reply leaves it, for every key, admin included. A
 value is hidden when its plugin marks the field `secure`, or when its name reads as a credential:
 words such as password, passkey, pincode, secret and token anywhere in the name, and the short ones
-(pass, pin, key, pwd, psk, pw, logins) only as a word of their own, so `apiKey` and `userPin` are
-hidden and `pingInterval`, `signalThreshold` and `gpioPin` are not. It looks inside dicts, lists of
-dicts and text holding JSON, so a list of camera logins loses each password and keeps each user
-name. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
+(pass, pin, key, pwd, psk, pw, logins, cookie, otp) only as a word of their own, so `apiKey` and
+`userPin` are hidden and `pingInterval`, `signalThreshold` and `gpioPin` are not. The same rule
+also hides a few ordinary names, such as `pinNumber`, `keyFobBattery` and `lastKeyPressed`. It looks
+inside nested settings (Indigo's own dictionaries and lists included), lists of them, and text
+holding JSON, whether stored as text or as bytes, so a list of camera logins loses each password
+and keeps each user name. In a web address such as `rtsp://user:pass@camera/stream` it hides the
+`user:pass` part and keeps the rest. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
 or a weather station's `passkey`, is hidden too. A value under some other name is not seen, and
 Python run with an admin key can still read anything.
 

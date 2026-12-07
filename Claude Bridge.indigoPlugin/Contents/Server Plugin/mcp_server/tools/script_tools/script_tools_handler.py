@@ -31,7 +31,8 @@ import sys
 import tempfile
 import traceback as _traceback
 from datetime import datetime
-from typing import Any, Dict, Optional
+from collections import Counter
+from typing import Any, Callable, Dict, Optional, Tuple
 
 try:
     import indigo
@@ -82,11 +83,87 @@ def _exit_failure(exc: SystemExit) -> Optional[str]:
 
 
 
-def _restore_host(saved_path: list, saved_cwd: str, saved_timeout: Any) -> None:
+class _RunPath(list):
+    """sys.path while one run_script run goes on. It notes what the run's own
+    threads add and remove, so that afterwards only those changes are undone:
+    an entry another part of the plugin host adds meanwhile stays (audit C12).
+    """
+
+    def __init__(self, items, is_run_thread: Callable[[], bool]):
+        super().__init__(items)
+        self._is_run_thread = is_run_thread
+        self.added: Counter = Counter()
+        self.removed: Counter = Counter()
+
+    def _note(self, before: list) -> None:
+        after = Counter(self)
+        was = Counter(before)
+        self.added.update(after - was)
+        self.removed.update(was - after)
+
+
+def _tracked(name: str):
+    plain = getattr(list, name)
+
+    def method(self, *args, **kwargs):
+        if not self._is_run_thread():
+            return plain(self, *args, **kwargs)
+        before = list(self)
+        out = plain(self, *args, **kwargs)
+        self._note(before)
+        return out
+
+    method.__name__ = name
+    return method
+
+
+for _name in ("append", "insert", "extend", "remove", "pop", "clear", "sort", "reverse",
+              "__setitem__", "__delitem__", "__iadd__"):
+    setattr(_RunPath, _name, _tracked(_name))
+
+
+def _watch_path(is_run_thread: Callable[[], bool]) -> Tuple[list, "_RunPath"]:
+    """Put a _RunPath in place of sys.path; returns (the original list, the watch)."""
+    original = sys.path
+    watch = _RunPath(original, is_run_thread)
+    sys.path = watch
+    return original, watch
+
+
+def _restore_path(original: list, watch: "_RunPath", saved_path: list) -> None:
+    """Undo only what the run added to or removed from sys.path, keeping
+    anything else changed meanwhile, and put the original list object back."""
+    if sys.path is not watch and isinstance(sys.path, list):
+        # The run replaced sys.path outright: everything it holds now that the
+        # run started without is the run's.
+        watch.added.update(Counter(sys.path) - Counter(saved_path))
+        watch.removed.update(Counter(saved_path) - Counter(sys.path))
+    result = list(watch)
+    net_added = watch.added - watch.removed
+    net_removed = watch.removed - watch.added
+    for entry, count in net_added.items():
+        for _ in range(count):
+            if entry in result:
+                result.remove(entry)
+    for entry, count in net_removed.items():
+        for _ in range(count):
+            if result.count(entry) >= saved_path.count(entry):
+                break
+            where = saved_path.index(entry) if entry in saved_path else len(result)
+            result.insert(min(where, len(result)), entry)
+    original[:] = result
+    sys.path = original
+
+
+def _restore_host(saved_path: list, saved_cwd: str, saved_timeout: Any,
+                  path_watch: Optional[Tuple[list, "_RunPath"]] = None) -> None:
     """Put back what a script run changed in the shared plugin host: the
-    module search path, the working folder and the default socket timeout.
-    Imported modules are left cached (see run_script's description)."""
-    if sys.path != saved_path:
+    module search path (only what the run itself changed), the working folder
+    and the default socket timeout. Imported modules are left cached (see
+    run_script's description)."""
+    if path_watch is not None:
+        _restore_path(path_watch[0], path_watch[1], saved_path)
+    elif sys.path != saved_path:
         sys.path[:] = saved_path
     try:
         if os.getcwd() != saved_cwd:
@@ -277,7 +354,10 @@ def _make_backup(script_path: str) -> Optional[str]:
     return dest
 
 
-_LOG_MESSAGE_LEVELS = ("INFO", "WARNING", "ERROR", "DEBUG")
+_LOG_MESSAGE_LEVELS = ("INFO", "WARNING", "ERROR", "DEBUG", "CRITICAL")
+# Other spellings read as one of those, in any case: "WARN" and an empty level
+# were honoured before 3.12.4 and still are.
+_LOG_MESSAGE_ALIASES = {"WARN": "WARNING", "": "INFO"}
 
 
 class ScriptToolsHandler(BaseToolHandler):
@@ -548,6 +628,8 @@ class ScriptToolsHandler(BaseToolHandler):
                 saved_path, saved_cwd = list(sys.path), os.getcwd()
                 saved_timeout = socket.getdefaulttimeout()
                 with exec_lock.captured_output() as (captured_out, captured_err):
+                    route = exec_lock.current_route()
+                    path_watch = _watch_path(lambda: exec_lock.current_route() is route)
                     try:
                         code = compile(source, path, "exec")
                         ns = {"__file__": path, "__name__": "__main__", "indigo": indigo}
@@ -565,7 +647,7 @@ class ScriptToolsHandler(BaseToolHandler):
                         error_msg = f"{type(exc).__name__}: {exc}"
                         tb_text = _traceback.format_exc()
                     finally:
-                        _restore_host(saved_path, saved_cwd, saved_timeout)
+                        _restore_host(saved_path, saved_cwd, saved_timeout, path_watch)
 
                 failed = error_msg is not None
                 result = {"success": not failed,
@@ -610,12 +692,15 @@ class ScriptToolsHandler(BaseToolHandler):
         # honoured, and a number raised (finding 87). Refuse both by name.
         if level is None:
             level = "INFO"
-        if not isinstance(level, str) or level.strip().upper() not in _LOG_MESSAGE_LEVELS:
+        name = level.strip().upper() if isinstance(level, str) else None
+        if name is not None:
+            name = _LOG_MESSAGE_ALIASES.get(name, name)
+        if name not in _LOG_MESSAGE_LEVELS:
             return {"success": False,
-                    "error": (f"level must be one of {', '.join(_LOG_MESSAGE_LEVELS)}, got "
-                              f"{level!r}. Nothing was logged.")}
+                    "error": (f"level must be one of {', '.join(_LOG_MESSAGE_LEVELS)} (or "
+                              f"WARN), got {level!r}. Nothing was logged.")}
         try:
-            level_upper = level.strip().upper()
+            level_upper = name
             # indigo.server.log(level=...) wants a Python logging INT. A STRING is
             # silently ignored and the line logs as plain Info — so passing
             # level_upper straight through meant every WARNING/DEBUG request was

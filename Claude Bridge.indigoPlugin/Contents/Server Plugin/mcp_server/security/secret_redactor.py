@@ -44,6 +44,8 @@ import re
 import threading
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
+from ..common.device_props import as_mapping, as_sequence
+
 MIN_SECRET_LENGTH = 6
 
 _CREDENTIAL_NAME = re.compile(
@@ -224,9 +226,13 @@ class SecretRedactor:
         """Redact every string inside a JSON-shaped object, keys included."""
         if isinstance(obj, str):
             return cls.redact_text(obj, values)
-        if isinstance(obj, dict):
+        # By behaviour, not type: indigo.Dict and indigo.List are not dict
+        # or list subclasses, and a reply can still hold one.
+        mapping = as_mapping(obj)
+        if mapping is not None:
             return {cls.redact_text(str(k), values): cls.redact_obj(v, values)
-                    for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [cls.redact_obj(v, values) for v in obj]
+                    for k, v in mapping.items()}
+        sequence = as_sequence(obj)
+        if sequence is not None:
+            return [cls.redact_obj(v, values) for v in sequence]
         return obj

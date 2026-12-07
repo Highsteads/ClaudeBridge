@@ -134,9 +134,10 @@ def test_results_do_not_leak_alias_text(store):
     results, _ = store.search("light", entity_types=["devices"], top_k=10, similarity_threshold=0.3)
     for r in results:
         assert "_search_aliases" not in r
-        # only the two documented underscore keys are injected
+        # only the three documented underscore keys are injected (the
+        # formatter pops all three before a reply leaves)
         underscore_keys = {k for k in r if k.startswith("_")}
-        assert underscore_keys == {"_similarity_score", "_entity_type"}
+        assert underscore_keys == {"_similarity_score", "_entity_type", "_match_kind"}
 
 
 # ── Curation sanity ─────────────────────────────────────────────────────────

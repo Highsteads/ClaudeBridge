@@ -153,6 +153,27 @@ def _variable_summary(rows, before, start_utc: datetime, now_utc: datetime) -> D
     return out
 
 
+def _summarise_variable(result: Dict[str, Any], rows, before, start_utc: datetime,
+                        now_utc: datetime) -> None:
+    """Fill a variable summary into `result`. `rows` are (ts, value) oldest
+    first, read newest first with one more than _SUMMARY_ROW_CAP. Past the cap
+    the newest _SUMMARY_ROW_CAP changes are counted, and what the variable held
+    between the window's start and the oldest of them is unknown, so it is not
+    credited to any value."""
+    capped = len(rows) > _SUMMARY_ROW_CAP
+    if not capped:
+        result.update(_variable_summary(rows, before, start_utc, now_utc))
+        return
+    rows = rows[-_SUMMARY_ROW_CAP:]
+    result.update(_variable_summary(rows, None, start_utc, now_utc))
+    result["changes_capped"] = True
+    result["note"] = (f"More than {_SUMMARY_ROW_CAP:,} changes in the window; the newest "
+                      f"{_SUMMARY_ROW_CAP:,} were counted, from {result['first_change']} on.")
+    result["unknown_note"] = (f"The window holds more changes than this summary reads, so "
+                              f"what the variable held before {result['first_change']} is "
+                              f"not counted, and unknown_seconds covers that part.")
+
+
 _DEFAULT_SQLITE_FILE = "indigo_history.sqlite"
 
 
@@ -231,17 +252,37 @@ def _history_source_refusal(db_type: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 def _coerce_window(hours: Any, limit: Any) -> Tuple[int, int, bool]:
-    """(hours, limit, hours_capped) from what the caller asked for."""
+    """(hours, limit, hours_capped) from what the caller asked for. Only a
+    missing value takes the default: 0 used to read as 'not given' and became
+    24 hours (or 500 rows); anything below 1 is now 1, and the public tools say
+    so in `window_note`."""
     try:
-        limit = max(1, min(int(limit or 500), 5000))
-    except (TypeError, ValueError):
+        limit = 500 if limit is None else max(1, min(int(float(limit)), 5000))
+    except (TypeError, ValueError, OverflowError):
         limit = 500
     try:
-        hours = max(1, int(hours or 24))
-    except (TypeError, ValueError):
+        hours = 24 if hours is None else max(1, int(float(hours)))
+    except (TypeError, ValueError, OverflowError):
         hours = 24
     capped = hours > _HISTORY_MAX_HOURS
     return min(hours, _HISTORY_MAX_HOURS), limit, capped
+
+
+def _note_window_floor(result: Dict[str, Any], hours: Any, limit: Any) -> Dict[str, Any]:
+    """Say so when hours or limit was below 1 and was read as 1."""
+    if not isinstance(result, dict) or not result.get("success"):
+        return result
+    raised = []
+    for label, value in (("hours", hours), ("limit", limit)):
+        try:
+            if value is not None and float(value) < 1:
+                raised.append(label)
+        except (TypeError, ValueError):
+            pass
+    if raised:
+        result["window_note"] = (f"{' and '.join(raised)} below 1 was read as 1, the "
+                                 f"smallest this tool reads.")
+    return result
 
 
 def _normalise_columns(columns: Any) -> Optional[List[str]]:
@@ -275,7 +316,10 @@ def _device_rows_reply(table: str, did: int, hours: int, hours_capped: bool, lim
     # `hours` describes the window ASKED FOR; `limit` caps rows from the newest
     # end. On a chatty device those disagree wildly: hours=24, limit=500 can
     # return the last ten minutes. Report the span actually covered and flag it.
-    truncated = len(rows) == limit
+    # The callers read limit + 1 rows, so a window holding exactly `limit` rows
+    # is not called truncated.
+    truncated = len(rows) > limit
+    rows = rows[:limit]
     ts_values = [r.get("ts") for r in rows if r.get("ts")]
     result = {
         "success":       True,
@@ -344,7 +388,9 @@ def _device_summary_reply(table: str, did: int, hours: int, hours_capped: bool,
 
 def _variable_rows_reply(result: Dict[str, Any], rows: List[Dict[str, Any]], limit: int,
                          hours: int, before: Any) -> Dict[str, Any]:
-    truncated = len(rows) == limit
+    # The callers read limit + 1 rows: truncated means an older one exists.
+    truncated = len(rows) > limit
+    rows = rows[:limit]
     result.update({
         "row_count": len(rows), "truncated": truncated,
         "ts_newest": rows[0]["ts"] if rows else None,
@@ -362,6 +408,13 @@ def _variable_rows_reply(result: Dict[str, Any], rows: List[Dict[str, Any]], lim
                              f"{result['value_before']['ts']}"
                              if before else "") + ".")
     return result
+
+
+def _window_start_unknown(table: str) -> Dict[str, Any]:
+    return {"success": False,
+            "error": (f"Could not find where the window starts in {table} (the database "
+                      f"was busy). Nothing was read, because without that start the rows "
+                      f"could be older than the window asked for. Try again in a moment.")}
 
 
 def _utc_dt_to_local(value: Any) -> Optional[str]:
@@ -545,6 +598,15 @@ def _resolve_source_repo(plugin_name: str) -> Optional[str]:
     return _contained(hit) if hit else None
 
 
+def _node_check_dir() -> str:
+    """Where plugin_node_check_html writes each script block for node to read:
+    the plugin's cache folder under the user's Library, created on first use."""
+    path = os.path.join(os.path.expanduser("~"), "Library", "Caches", "ClaudeBridge",
+                        "node-check")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def _file_hash(path: str) -> str:
     """SHA-256 of a file's contents, truncated to 12 hex chars for compact diffs."""
     h = hashlib.sha256()
@@ -581,7 +643,9 @@ class PluginDevToolsHandler(BaseToolHandler):
         """
         Compare a plugin's source repo bundle against the installed bundle.
         Surfaces drift that breaks stuff silently (e.g. static-asset rewrites
-        that didn't sync, gutted Packages dir, version-bump mismatches).
+        that didn't sync, version-bump mismatches). Contents/Packages is
+        skipped, so this cannot see a gutted Packages dir: the packages check
+        lists what is there.
         """
         self.log_incoming_request("plugin_diff_source_vs_installed",
                                   {"plugin_name": plugin_name})
@@ -677,8 +741,8 @@ class PluginDevToolsHandler(BaseToolHandler):
                             restart: bool = False) -> Dict[str, Any]:
         """
         Delete the 3.13-pip-install-log-success.txt marker so Indigo re-runs
-        requirements.txt on next plugin start. Optionally also delete the
-        Packages dir for a fully clean install (gutted-Packages recovery).
+        requirements.txt on next plugin start, and optionally restart the
+        plugin, only when it is enabled. The Packages dir itself is left alone.
         """
         self.log_incoming_request("plugin_refresh_deps",
                                   {"plugin_name": plugin_name, "restart": restart})
@@ -735,17 +799,27 @@ class PluginDevToolsHandler(BaseToolHandler):
                                         "Plugins → Claude Bridge → Reload to rebuild dependencies.")}
                 try:
                     plugin = indigo.server.getPlugin(bundle_id)
-                    if plugin is None:
-                        return {**result,
+                    # getPlugin answers for any id; an empty pluginFolderPath
+                    # means no such plugin is installed.
+                    if plugin is None or not getattr(plugin, "pluginFolderPath", ""):
+                        return {**result, "restarted": False,
                                 "restart_error": f"No plugin registered with id {bundle_id}"}
+                    if not plugin.isEnabled():
+                        result.update({"restarted": False, "bundle_id": bundle_id,
+                                       "message": (f"Removed {len(removed)} success marker(s). "
+                                                   f"Did not restart: the plugin is not "
+                                                   f"enabled. It re-installs its requirements "
+                                                   f"when it is next enabled.")})
+                        self.log_tool_outcome("plugin_refresh_deps", True, result["message"])
+                        return result
                     plugin.restart(waitUntilDone=False)
                     result["restarted"] = True
                     result["bundle_id"] = bundle_id
                 except Exception as e:
-                    return {**result, "restart_error": str(e)}
+                    return {**result, "restarted": False, "restart_error": str(e)}
 
             result["message"] = (f"Removed {len(removed)} success marker(s)"
-                                 + (" and restarted plugin" if restart else
+                                 + (" and asked the plugin to restart" if restart else
                                     " — plugin will re-install requirements on next restart"))
             self.log_tool_outcome("plugin_refresh_deps", True, result["message"])
             return result
@@ -983,7 +1057,10 @@ class PluginDevToolsHandler(BaseToolHandler):
                     continue
                 blocks = list(script_re.finditer(content))
                 for idx, m in enumerate(blocks):
-                    if total_blocks >= _NODE_CHECK_MAX_BLOCKS or time.time() > deadline:
+                    # Each run is given only what is left of the budget, so a
+                    # slow node cannot carry the sweep past it.
+                    remaining = deadline - time.time()
+                    if total_blocks >= _NODE_CHECK_MAX_BLOCKS or remaining < 1:
                         check_capped = True
                         break
                     attrs = m.group("attrs") or ""
@@ -998,6 +1075,7 @@ class PluginDevToolsHandler(BaseToolHandler):
                     if not body:
                         continue
                     total_blocks += 1
+                    run_timeout = max(1.0, min(10.0, remaining))
                     # Compute line number of <script> open
                     line_no = content.count("\n", 0, m.start()) + 1
                     # node rejects --check and -e together ("either --check or
@@ -1005,16 +1083,18 @@ class PluginDevToolsHandler(BaseToolHandler):
                     # temp .js file and --check that.
                     # A module block uses import/export, which node only accepts
                     # in an .mjs file.
+                    # In the plugin's own cache folder, never the default temp
+                    # folder: that is /tmp in a host with no TMPDIR.
                     with tempfile.NamedTemporaryFile(
                         "w", suffix=".mjs" if stype == "module" else ".js",
-                        delete=False, encoding="utf-8"
+                        delete=False, encoding="utf-8", dir=_node_check_dir()
                     ) as _tf:
                         _tf.write(body)
                         _tmp = _tf.name
                     try:
                         proc = subprocess.run(
                             [node_bin, "--check", _tmp],
-                            capture_output=True, text=True, timeout=10,
+                            capture_output=True, text=True, timeout=run_timeout,
                             # node's error quotes the page's own (UTF-8) source;
                             # the plugin host would decode it as ASCII (2.27.1).
                             encoding="utf-8", errors="replace",
@@ -1024,7 +1104,8 @@ class PluginDevToolsHandler(BaseToolHandler):
                         # discard every finding already collected.
                         findings.append({"file": rel, "block_num": idx + 1,
                                          "html_line": line_no,
-                                         "error": "node --check timed out after 10 s"})
+                                         "error": f"node --check timed out after "
+                                                  f"{run_timeout:.0f} s"})
                         continue
                     finally:
                         try:
@@ -1212,16 +1293,17 @@ class PluginDevToolsHandler(BaseToolHandler):
     # ════════════════════════════════════════════════════════════════════════
 
     @staticmethod
-    def _rowid_floor_for_ts(cur, table: str, cutoff: str) -> int:
+    def _rowid_floor_for_ts(cur, table: str, cutoff: str) -> Optional[int]:
         """Smallest `id` whose `ts` >= cutoff, by binary search on the PK.
 
         The SQL Logger appends chronologically so ts is monotone in the
         INTEGER PRIMARY KEY; each probe is a PK point-lookup (instant,
         microscopic lock) instead of the ts full-scan this replaces. Rowid
         gaps are fine — the returned bound is valid for `id >= ?` range use
-        even when it is not a real row id. Falls back to 0 (whole table) if
-        the table is empty or the probes fail, which only costs performance,
-        never correctness.
+        even when it is not a real row id. An empty table gives 0. A probe
+        that fails (a locked database, say) gives None: the row queries filter
+        on id alone, so reading from 0 would return rows of any age labelled
+        as the window asked for. The callers turn None into an error reply.
         """
         try:
             # Two scalar subqueries, never "SELECT MIN(id), MAX(id)": SQLite
@@ -1258,7 +1340,7 @@ class PluginDevToolsHandler(BaseToolHandler):
                     lo = mid
             return hi
         except sqlite3.OperationalError:
-            return 0
+            return None
 
     def _history_summary(self, cur, table: str, did: int, floor_id: int,
                          cols: List[str], hours: int, hours_capped: bool) -> Dict[str, Any]:
@@ -1337,12 +1419,13 @@ class PluginDevToolsHandler(BaseToolHandler):
         logger uses, else SQLite (with the date the file was last written)."""
         db_type = _sql_logger_type()
         if db_type and db_type.startswith("postgres"):
-            return self._device_history_pg(device_id, hours, limit, columns, summary)
+            return _note_window_floor(
+                self._device_history_pg(device_id, hours, limit, columns, summary), hours, limit)
         refusal = _history_source_refusal(db_type)
         if refusal:
             return refusal
         result = self._device_history_impl(device_id, hours, limit, columns, summary)
-        return _note_db_freshness(result, _sql_logger_db())
+        return _note_window_floor(_note_db_freshness(result, _sql_logger_db()), hours, limit)
 
     def _device_history_impl(self, device_id, hours: int = 24,
                        limit: int = 500,
@@ -1428,6 +1511,8 @@ class PluginDevToolsHandler(BaseToolHandler):
                 # boundary rowid for the cutoff (~30 instant point-probes),
                 # then range on `id`, which uses the PK index.
                 floor_id = self._rowid_floor_for_ts(cur, table, cutoff)
+                if floor_id is None:
+                    return _window_start_unknown(table)
 
                 if summary:
                     return self._history_summary(
@@ -1459,11 +1544,12 @@ class PluginDevToolsHandler(BaseToolHandler):
                     cur.execute(
                         f"SELECT {_select_list(wide)} FROM {table} "
                         f"WHERE id >= ? ORDER BY id DESC LIMIT ?",
-                        (floor_id, limit),
+                        (floor_id, limit + 1),
                     )
                     wide_rows = [dict(zip(wide, r)) for r in cur.fetchall()]
+                    shown = wide_rows[:limit]
                     cols = [c for c in wide
-                            if c == "ts" or any(r.get(c) is not None for r in wide_rows)]
+                            if c == "ts" or any(r.get(c) is not None for r in shown)]
                     if "ts" in cols:
                         cols = ["ts"] + [c for c in cols if c != "ts"]
                     rows = [{c: r.get(c) for c in cols} for r in wide_rows]
@@ -1471,7 +1557,7 @@ class PluginDevToolsHandler(BaseToolHandler):
                     cur.execute(
                         f"SELECT {_select_list(cols)} FROM {table} "
                         f"WHERE id >= ? ORDER BY id DESC LIMIT ?",
-                        (floor_id, limit),
+                        (floor_id, limit + 1),
                     )
                     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
 
@@ -1532,12 +1618,12 @@ class PluginDevToolsHandler(BaseToolHandler):
 
                 wide = [c for c in all_cols if c != "id"]
                 names = cols if columns else wide
-                got = pg.rows(table, names, floor_id, limit)
+                got = pg.rows(table, names, floor_id, limit + 1)
                 dicts = [{n: (_utc_dt_to_local(v) if n == "ts" else v)
                           for n, v in zip(names, r)} for r in got]
                 if not columns:
                     cols = [c for c in wide
-                            if c == "ts" or any(d.get(c) is not None for d in dicts)]
+                            if c == "ts" or any(d.get(c) is not None for d in dicts[:limit])]
                     cols = ["ts"] + [c for c in cols if c != "ts"]
                     dicts = [{c: d.get(c) for c in cols} for d in dicts]
                 return _note_pg_source(
@@ -1602,16 +1688,16 @@ class PluginDevToolsHandler(BaseToolHandler):
                 if name:
                     result["name"] = name
                 if summary:
-                    got = pg.variable_rows(table, floor_id, _SUMMARY_ROW_CAP + 1, newest_first=False)
-                    capped = len(got) > _SUMMARY_ROW_CAP
-                    got = got[-_SUMMARY_ROW_CAP:] if capped else got
-                    rows = [(ts.isoformat(sep=" "), value) for ts, value in got]
-                    result.update(_variable_summary(rows, before, start_utc, now_utc))
-                    if capped:
-                        result["note"] = (f"More than {_SUMMARY_ROW_CAP:,} changes in the window; "
-                                          f"the newest {_SUMMARY_ROW_CAP:,} were counted.")
+                    try:
+                        got = pg.variable_rows(table, floor_id, _SUMMARY_ROW_CAP + 1,
+                                               newest_first=True,
+                                               budget_seconds=_SUMMARY_TIME_BUDGET)
+                    except _pgh.BudgetExceeded:
+                        return self._pg_over_budget()
+                    rows = [(ts.isoformat(sep=" "), value) for ts, value in reversed(got)]
+                    _summarise_variable(result, rows, before, start_utc, now_utc)
                 else:
-                    got = pg.variable_rows(table, floor_id, limit, newest_first=True)
+                    got = pg.variable_rows(table, floor_id, limit + 1, newest_first=True)
                     rows = [{"ts": _utc_dt_to_local(ts), "value": value} for ts, value in got]
                     _variable_rows_reply(result, rows, limit, hours, before)
                 if hours_capped:
@@ -1633,12 +1719,13 @@ class PluginDevToolsHandler(BaseToolHandler):
         logger uses, else SQLite (with the date the file was last written)."""
         db_type = _sql_logger_type()
         if db_type and db_type.startswith("postgres"):
-            return self._variable_history_pg(variable_id, hours, limit, summary, name)
+            return _note_window_floor(
+                self._variable_history_pg(variable_id, hours, limit, summary, name), hours, limit)
         refusal = _history_source_refusal(db_type)
         if refusal:
             return refusal
         result = self._variable_history_impl(variable_id, hours, limit, summary, name)
-        return _note_db_freshness(result, _sql_logger_db())
+        return _note_window_floor(_note_db_freshness(result, _sql_logger_db()), hours, limit)
 
     def _variable_history_impl(self, variable_id, hours: int = 24, limit: int = 500,
                          summary: bool = False, name: Optional[str] = None) -> Dict[str, Any]:
@@ -1685,6 +1772,8 @@ class PluginDevToolsHandler(BaseToolHandler):
                             "error": f"No SQL Logger table '{table}': the SQL Logger has "
                                      f"never logged this variable, or the id is wrong"}
                 floor_id = self._rowid_floor_for_ts(cur, table, cutoff)
+                if floor_id is None:
+                    return _window_start_unknown(table)
 
                 # The value in force when the window opened: the newest row
                 # before it, found on the primary key.
@@ -1702,19 +1791,29 @@ class PluginDevToolsHandler(BaseToolHandler):
                     result["name"] = name
 
                 if summary:
-                    cur.execute(f"SELECT ts, value FROM {table} WHERE id >= ? "
-                                f"ORDER BY id LIMIT ?", (floor_id, _SUMMARY_ROW_CAP + 1))
-                    rows = cur.fetchall()
-                    capped = len(rows) > _SUMMARY_ROW_CAP
-                    rows = rows[-_SUMMARY_ROW_CAP:] if capped else rows
-                    result.update(_variable_summary(rows, before, start_utc, now_utc))
-                    if capped:
-                        result["note"] = (f"More than {_SUMMARY_ROW_CAP:,} changes in the window; "
-                                          f"the newest {_SUMMARY_ROW_CAP:,} were counted.")
+                    deadline = time.monotonic() + _SUMMARY_TIME_BUDGET
+                    conn.set_progress_handler(
+                        lambda: 1 if time.monotonic() > deadline else 0,
+                        _SUMMARY_PROGRESS_STEPS)
+                    try:
+                        cur.execute(f"SELECT ts, value FROM {table} WHERE id >= ? "
+                                    f"ORDER BY id DESC LIMIT ?", (floor_id, _SUMMARY_ROW_CAP + 1))
+                        rows = cur.fetchall()
+                    except sqlite3.OperationalError as exc:
+                        if "interrupt" not in str(exc).lower():
+                            raise
+                        return {"success": False,
+                                "error": (f"The summary of {table} took longer than "
+                                          f"{_SUMMARY_TIME_BUDGET:.0f} s and was stopped, because "
+                                          f"the web server waits for it. Ask for fewer hours.")}
+                    finally:
+                        conn.set_progress_handler(None, 0)
+                    rows.reverse()
+                    _summarise_variable(result, rows, before, start_utc, now_utc)
                 else:
                     cur.execute(
                         f"SELECT datetime(ts, 'localtime'), value FROM {table} "
-                        f"WHERE id >= ? ORDER BY id DESC LIMIT ?", (floor_id, limit))
+                        f"WHERE id >= ? ORDER BY id DESC LIMIT ?", (floor_id, limit + 1))
                     rows = [{"ts": r[0], "value": r[1]} for r in cur.fetchall()]
                     _variable_rows_reply(result, rows, limit, hours, before)
                 if hours_capped:
