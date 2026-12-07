@@ -106,7 +106,7 @@ What the plugin does with a mistake in the file:
 
 - **A key with no `scopes` list**, or an entry that is not written as `{"name": ..., "scopes": [...]}`, gets no permissions at all. The Event Log names the entry by its name or its place in the file, never by the key.
 - **An entry still holding a placeholder** such as `REPLACE_WITH_...` lets nothing in, and the Event Log says the starter file has not been filled in.
-- **A file it cannot read** (broken JSON, a `scopes` value that is not a list) is refused whole. Whatever was in force before stays in force, every key exactly as it was. If the plugin has just started and has nothing to fall back on, every key gets read only until the file is fixed.
+- **A file it cannot read** (broken JSON, a `scopes` value that is neither a list nor one scope name as a string) is refused whole. Whatever was in force before stays in force, every key exactly as it was. If the plugin has just started and has nothing to fall back on, every key gets read only until the file is fixed.
 - **A file that disappears** while the plugin is running changes nothing: the scopes loaded earlier stay in force and the Event Log shows an error. To go back to having no `scopes.json` on purpose, delete it and restart the plugin.
 - **A key with no permissions** sees nothing at all, not even the list of tools or the tool explorer page.
 
