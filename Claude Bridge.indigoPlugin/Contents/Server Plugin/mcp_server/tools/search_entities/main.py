@@ -13,6 +13,7 @@ from ...common.entity_index import EntityIndex
 from ...common.indigo_device_types import DeviceClassifier
 from ...common.state_filter import StateFilter
 from ..base_handler import BaseToolHandler
+from .automation_rows import LIVE_KINDS, read_live
 from .query_parser import QueryParser
 from .result_formatter import ResultFormatter
 
@@ -105,13 +106,20 @@ class SearchEntitiesHandler(BaseToolHandler):
             if top_k is not None:
                 search_params["top_k"] = max(1, int(top_k))
 
+            # Triggers, schedules and control pages are read from Indigo now,
+            # not from the index (see automation_rows).
+            live_kinds = [k for k in search_params["entity_types"] if k in LIVE_KINDS]
+            extra, unreadable = read_live(live_kinds) if live_kinds else ({}, [])
+
             # Text search works best with the original query — LLM expansion
             # turns "conservatory lamp" into long descriptions that break substring matching
+            index_args = {"extra": extra} if extra else {}
             raw_results, search_metadata = self.entity_index.search(
                 query=query,
                 entity_types=search_params["entity_types"],
                 top_k=search_params["top_k"],
-                similarity_threshold=search_params["threshold"]
+                similarity_threshold=search_params["threshold"],
+                **index_args,
             )
 
             # The index finds WHICH entities match; what they say now comes
@@ -154,7 +162,7 @@ class SearchEntitiesHandler(BaseToolHandler):
                 raw_results = self._filter_devices_by_type(raw_results, device_types)
 
             # Group results by entity type
-            grouped_results = self._group_results_by_type(raw_results)
+            grouped_results = self._group_results_by_type(raw_results, live_kinds)
 
             # Apply state filtering if specified
             if state_filter is not None and grouped_results.get("devices"):
@@ -181,8 +189,18 @@ class SearchEntitiesHandler(BaseToolHandler):
                                 and "devices" in search_params["entity_types"])
             )
 
+            if live_kinds:
+                # Read from Indigo for this search, and so never cached.
+                formatted_results["read_live"] = live_kinds
+            if unreadable:
+                formatted_results["unreadable"] = unreadable
+                formatted_results.pop("no_match", None)
+                formatted_results.pop("note", None)
+                formatted_results["unreadable_note"] = (
+                    f"Indigo's {', '.join(k.replace('_', ' ') for k in unreadable)} could not "
+                    f"be read, so they were not searched; a missing hit there proves nothing.")
             return formatted_results
-            
+
         except Exception as e:
             return self.handle_exception(e, f"searching for '{query}'")
     
@@ -221,7 +239,8 @@ class SearchEntitiesHandler(BaseToolHandler):
         return [r for r in raw_results
                 if str(r.get("name", "")).strip().lower() == q]
 
-    def _group_results_by_type(self, raw_results: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    def _group_results_by_type(self, raw_results: List[Dict[str, Any]],
+                               live_kinds: Optional[List[str]] = None) -> Dict[str, List[Dict[str, Any]]]:
         """
         Group search results by entity type.
         
@@ -236,6 +255,10 @@ class SearchEntitiesHandler(BaseToolHandler):
             "variables": [],
             "actions": []
         }
+        # The other kinds appear only when they were searched, so a reply to
+        # an ordinary search keeps its shape.
+        for kind in live_kinds or ():
+            grouped[kind] = []
         
         for result in raw_results:
             # Extract entity type from result
@@ -248,6 +271,8 @@ class SearchEntitiesHandler(BaseToolHandler):
                 grouped["variables"].append(result)
             elif entity_type == "action":
                 grouped["actions"].append(result)
+            elif f"{entity_type}s" in grouped and f"{entity_type}s" in LIVE_KINDS:
+                grouped[f"{entity_type}s"].append(result)
             else:
                 # Log unknown entity type but don't fail
                 self.warning_log(f"Unknown entity type: {entity_type}")

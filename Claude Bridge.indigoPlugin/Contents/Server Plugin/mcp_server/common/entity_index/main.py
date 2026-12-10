@@ -115,15 +115,23 @@ class EntityIndex:
         entity_types:         Optional[List[str]] = None,
         top_k:                int   = 10,
         similarity_threshold: float = 0.3,
+        extra:                Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
         Search entities using fuzzy text matching.
 
         Args:
             query:                Natural language search query
-            entity_types:         Entity types to search ('devices', 'variables', 'actions')
+            entity_types:         Entity types to search ('devices', 'variables',
+                                  'actions', and any key of `extra`)
             top_k:                Maximum results to return
             similarity_threshold: Minimum score (0-1) to include a result
+            extra:                Lists read fresh by the caller and scored the
+                                  same way as the stored ones ('triggers',
+                                  'schedules', 'control_pages'). They are not
+                                  kept: Indigo tells the plugin nothing when one
+                                  of them is renamed, so a stored copy could be
+                                  out of date.
 
         Returns:
             (results, metadata) — metadata carries total_found,
@@ -138,10 +146,15 @@ class EntityIndex:
         variants = variants_for_query(query)
 
         results = []
+        extra = extra or {}
         for et in entity_types:
-            if et not in self._store:
+            if et in extra:
+                pool = extra[et]
+            elif et in self._store:
+                pool = self._store[et]
+            else:
                 continue
-            for entity in self._store[et]:
+            for entity in pool:
                 score, kind = self._score_kind(query, entity)
                 for variant in variants:
                     if score >= 1.0:

@@ -123,6 +123,10 @@ are checked:
   when it checks the condition.
 - `fire_indigo_event`: when any Claude Event trigger it would run is held for one of those reasons.
   The reply names the triggers.
+- `duplicate`: copying a trigger, schedule or action group that would be held if it ran. A copied
+  trigger or schedule is switched off, but `set_enabled` (below) could switch it on with no check,
+  so the copy is checked when it is made. Copying a held device is held too, because the copy has a
+  new id that is not on your list: add it there if it should be held as well.
 - A tool from another plugin, when that plugin asks for the step in its manifest (see
   [Plugin providers](providers.md)).
 
@@ -159,8 +163,7 @@ it on purpose:
   what starts it, so that Indigo runs it later.
 - **Other changes.** `remove_delayed_actions` can cancel a delayed step, such as a lock that relocks
   itself after a few minutes. `zwave` changes a Z-Wave device's settings, which can include a
-  lock's. `duplicate` makes a copy of a device with a new id, and the copy is not on your list, so
-  it is not held although it may drive the same hardware.
+  lock's.
 - **Tools from other plugins** that do not ask for the step in their manifest.
 - **Recent edits in the Indigo client.** The steps are read from Indigo's database file, which the
   server writes a few minutes after a change, so for those minutes an automation is judged on its

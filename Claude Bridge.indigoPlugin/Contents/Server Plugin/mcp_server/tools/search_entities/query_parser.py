@@ -56,8 +56,11 @@ class QueryParser:
             # Convert singular entity types to the plural keys the entity index uses
             plural_mapping = {
                 "device": "devices",
-                "variable": "variables", 
-                "action": "actions"
+                "variable": "variables",
+                "action": "actions",
+                "trigger": "triggers",
+                "schedule": "schedules",
+                "control_page": "control_pages",
             }
             params["entity_types"] = [plural_mapping.get(et, et) for et in entity_types]
         # Finally, parse from query if no explicit parameters

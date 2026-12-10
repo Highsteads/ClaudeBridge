@@ -360,7 +360,7 @@ def test_remove_delayed_actions_routes_and_refuses(monkeypatch):
 
 # ── organising ───────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("kind", ["device", "schedule", "action_group"])
+@pytest.mark.parametrize("kind", ["device", "trigger", "schedule", "action_group"])
 def test_duplicate_routes(kind):
     ctx = _ctx()
     call_tool(ctx, "duplicate", kind=kind, id=2, new_name="Copy")
@@ -387,7 +387,7 @@ def test_folders_route(kind):
 
 @pytest.mark.parametrize("tool,args", [
     ("duplicate", {"kind": "variable", "id": 1}),
-    ("move_to_folder", {"kind": "schedule", "id": 1, "folder_id": 0}),
+    ("move_to_folder", {"kind": "control_page", "id": 1, "folder_id": 0}),
     ("create_folder", {"kind": "trigger", "name": "x"}),
     ("delete_folder", {"kind": "trigger", "folder": "x"}),
 ])

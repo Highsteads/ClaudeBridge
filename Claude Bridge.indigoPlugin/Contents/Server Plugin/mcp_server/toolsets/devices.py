@@ -281,10 +281,13 @@ def _resolve_types(device_types) -> Tuple[Optional[List[str]], Optional[Dict[str
 # ── Reading ──────────────────────────────────────────────────────────────────
 
 @tool("search_entities", scope="read", cacheable=True,
-      reads={"device", "variable", "action_group"},
+      reads={"device", "variable", "action_group", "trigger", "schedule"},
       description=("Search for Indigo entities using natural language. Results are slim by "
                    "default (id, name, state, lastChanged). Use detail='full' only when you "
                    "need complete device properties such as Z-Wave config or plugin props. "
+                   "Triggers, schedules and control pages are searched by name and "
+                   "description when entity_types names them; they are read from Indigo for "
+                   "each search and that reply is never cached. "
                    "A hit that shares only some of the query's words is marked "
                    "partial_match; when every hit is partial, or none came back, the reply "
                    "carries no_match: true, so treat those as near misses, not answers."),
@@ -293,10 +296,13 @@ def _resolve_types(device_types) -> Tuple[Optional[List[str]], Optional[Dict[str
           "device_types": {"type": "array", "items": {"type": "string"},
                            "description": "Optional device types to filter. " + _DEVICE_TYPES_HELP},
           "entity_types": {"type": "array",
-                           "items": {"type": "string", "enum": ["device", "variable", "action"]},
+                           "items": {"type": "string",
+                                     "enum": ["device", "variable", "action", "trigger",
+                                              "schedule", "control_page"]},
                            "description": ("Optional entity types to search: device, variable, "
-                                           "action (singular; 'action' means action groups). "
-                                           "Omit to search all three.")},
+                                           "action ('action' means action groups), trigger, "
+                                           "schedule, control_page. Omit to search devices, "
+                                           "variables and action groups.")},
           "state_filter": {"type": "object",
                            "description": "Optional state conditions to filter results. " +
                                           _REGEX_HELP},
@@ -504,7 +510,9 @@ def get_device_by_name(ctx, name, detail=None):
       description=("Read recent SQL Logger history for one device, from the SQLite SQL Logger "
                    "database, or the PostgreSQL one when that is what the SQL Logger uses. Returns timestamp + "
                    "non-null state columns. Column names are stored LOWERCASE (batterysoc, not "
-                   "batterySoc). An unknown name is an error listing the valid columns. Rows are "
+                   "batterySoc); list_columns (or columns='?') lists them. An unknown name is an "
+                   "error listing the valid columns. bucket_minutes gives a mean, min, max and "
+                   "last per time bucket instead of rows. Rows are "
                    "sparse — only changed values are written, so forward-fill before deriving "
                    "trends. `limit` caps rows from the NEWEST end, so on a chatty device it can "
                    "cut the window far shorter than `hours` — check `truncated` and the "
@@ -520,12 +528,29 @@ def get_device_by_name(ctx, name, detail=None):
                              "carry a value (how often that state was written) with its "
                              "min and max, busiest first. limit does not apply; the newest "
                              "250,000 rows at most are counted (default false)"),
+          "bucket_minutes": number("Instead of rows: time buckets of this many minutes "
+                                   "(5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or "
+                                   "1440), lined up with the local clock, at most 500 "
+                                   "buckets and 1,500 figures (buckets times columns) per "
+                                   "reply. Needs columns (up to 6). For each bucket and "
+                                   "column: mean (weighted by how long each value was held; "
+                                   "for an on/off column the share of time it was on), min, "
+                                   "max, last and writes. A text column whose every value is a "
+                                   "number is read as a number. limit does not apply"),
+          "list_columns": boolean("Instead of rows: the device's logged columns, each with "
+                                  "the kind the database stores it as (number, on_off, text, "
+                                  "time, or unknown), without reading any rows "
+                                  "(default false). columns='?' does the same"),
       },
       required=["device_id"])
-def device_history(ctx, device_id, hours=24, limit=500, columns=None, summary=False):
+def device_history(ctx, device_id, hours=24, limit=500, columns=None, summary=False,
+                   bucket_minutes=None, list_columns=False):
+    if columns == "?" or columns == ["?"]:
+        columns, list_columns = None, True
     return ctx.plugin_dev_tools_handler.device_history(
         device_id, hours=hours, limit=limit, columns=columns,
-        summary=coerce_bool(summary))
+        summary=coerce_bool(summary), bucket_minutes=bucket_minutes,
+        list_columns=coerce_bool(list_columns))
 
 
 # ── Control ──────────────────────────────────────────────────────────────────

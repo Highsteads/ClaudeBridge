@@ -147,6 +147,8 @@ class ResultFormatter:
                 formatted_entry.update(self._format_variable_fields(entity))
             elif entity_type == "actions":
                 formatted_entry.update(self._format_action_fields(entity))
+            elif entity_type in ("triggers", "schedules", "control_pages"):
+                formatted_entry.update(self._format_automation_fields(entity))
             
             if kind == "fuzzy":
                 formatted_entry["_fuzzy"] = True
@@ -174,6 +176,20 @@ class ResultFormatter:
             "read_only": variable.get("readOnly", False)
         }
     
+    @staticmethod
+    def _format_automation_fields(row: Dict[str, Any]) -> Dict[str, Any]:
+        """A trigger, schedule or control page: its folder and description,
+        plus whatever else automation_rows read (enabled, trigger type, next
+        run), under snake_case names."""
+        out = {"folder_id": row.get("folderId", 0),
+               "description": row.get("description", "")}
+        for key, name in (("enabled", "enabled"), ("trigger_type", "trigger_type"),
+                          ("pluginId", "plugin_id"), ("pluginTypeId", "plugin_type_id"),
+                          ("next_execution", "next_execution")):
+            if key in row and row[key] is not None:
+                out[name] = row[key]
+        return out
+
     def _format_action_fields(self, action: Dict[str, Any]) -> Dict[str, Any]:
         """Format action-specific fields."""
         return {

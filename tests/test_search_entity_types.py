@@ -23,21 +23,24 @@ from mcp_server.mcp_handler import MCPHandler
     ("device", "device"), ("devices", "device"), ("Devices ", "device"),
     ("variable", "variable"), ("variables", "variable"), ("vars", "variable"),
     ("action", "action"), ("actions", "action"), ("action_groups", "action"),
-    ("actionGroups", "action"),
+    ("actionGroups", "action"), ("triggers", "trigger"), ("Schedules", "schedule"),
+    ("control_pages", "control_page"), ("control page", "control_page"),
+    ("controlPages", "control_page"),
 ])
 def test_normalise_maps_plurals_and_aliases(given, expected):
     assert IndigoEntityType.normalise(given) == expected
 
 
 def test_unknown_type_passes_through_for_validation_to_name():
-    assert IndigoEntityType.normalise("trigger") == "trigger"
-    assert not IndigoEntityType.is_valid_type(IndigoEntityType.normalise("trigger"))
+    assert IndigoEntityType.normalise("thermostat") == "thermostat"
+    assert not IndigoEntityType.is_valid_type(IndigoEntityType.normalise("thermostat"))
 
 
 def test_enum_has_no_stray_members():
     # A dict declared inside a str Enum becomes a member; the alias table must
     # live outside it.
-    assert IndigoEntityType.get_all_types() == ["device", "variable", "action"]
+    assert IndigoEntityType.get_all_types() == ["device", "variable", "action", "trigger",
+                                                "schedule", "control_page"]
 
 
 def _handler():
@@ -64,9 +67,9 @@ def test_a_bare_string_is_accepted_as_one_type():
 
 def test_invalid_type_error_lists_the_valid_ones():
     h = _handler()
-    out = call_tool(h, "search_entities", query="x", entity_types=["triggers"])
-    assert "triggers" in out["error"]
-    for valid in ("device", "variable", "action"):
+    out = call_tool(h, "search_entities", query="x", entity_types=["folders"])
+    assert "folders" in out["error"]
+    for valid in ("device", "variable", "action", "trigger", "schedule", "control_page"):
         assert valid in out["error"]
     h.search_handler.search.assert_not_called()
 

@@ -10,17 +10,24 @@
 from ..registry import tool
 from ._schema import FOLDER_ID, bad_choice, boolean, coerce_bool, enum, id_or_name, string
 
-_DUPLICATE = {"device": "duplicate_device", "schedule": "duplicate_schedule",
-              "action_group": "duplicate_action_group"}
+_DUPLICATE = {"device": "duplicate_device", "trigger": "duplicate_trigger",
+              "schedule": "duplicate_schedule", "action_group": "duplicate_action_group"}
 
 
-@tool("duplicate", scope="write", refresh_search=True,
-      invalidates={"device", "schedule", "action_group"},
-      description=("Duplicate a device, schedule or action group. new_name is optional — "
-                   "Indigo defaults to 'Copy of <name>'."),
+@tool("duplicate", scope="write", refresh_search=True, actuates="automation",
+      invalidates={"device", "trigger", "schedule", "action_group"},
+      description=("Make a copy of a device, trigger, schedule or action group. new_name is "
+                   "optional; Indigo's default is 'Copy of <name>'. A copied trigger or "
+                   "schedule is switched off, so it does not run alongside the original; the "
+                   "reply says so, or says it could not be. A trigger copy watches the same "
+                   "event until update_automation points it elsewhere; set_enabled switches "
+                   "it on. A trigger, schedule or action group may be given by its exact name. "
+                   "A copy of a trigger, schedule or action group that reaches a lock, door "
+                   "or listed device, or of such a device, goes through the confirm step."),
       properties={
           "kind": enum(list(_DUPLICATE), "What to duplicate"),
-          "id": id_or_name("Numeric id of the source"),
+          "id": id_or_name("Id of the source (a trigger, schedule or action group may be "
+                           "given by its exact name)"),
           "new_name": string("Optional name for the copy"),
       },
       required=["kind", "id"])
@@ -31,16 +38,21 @@ def duplicate(ctx, kind, id, new_name=None):
 
 
 _MOVE = {"device": "move_device_to_folder", "variable": "variable_move_to_folder",
-         "trigger": "move_trigger_to_folder"}
+         "trigger": "move_trigger_to_folder", "schedule": "move_schedule_to_folder",
+         "action_group": "move_action_group_to_folder"}
 
 
-@tool("move_to_folder", scope="write", invalidates={"device", "variable", "trigger"},
-      description=("Move a device, variable or trigger to a different folder. folder_id=0 means "
-                   "root. A folder of another kind is refused, and the reply reads the "
-                   "object's folder back (success false if it did not move)."),
+@tool("move_to_folder", scope="write",
+      invalidates={"device", "variable", "trigger", "schedule", "action_group"},
+      description=("Move a device, variable, trigger, schedule or action group to a different "
+                   "folder of its own kind. folder_id=0 means the top level. A folder of "
+                   "another kind is refused, and the reply reads the object's folder back "
+                   "(success false if it did not move). A trigger, schedule or action group "
+                   "may be given by its exact name."),
       properties={
           "kind": enum(list(_MOVE), "What to move"),
-          "id": id_or_name("Numeric id of the object"),
+          "id": id_or_name("Id of the object (a trigger, schedule or action group may be "
+                           "given by its exact name)"),
           "folder_id": FOLDER_ID,
       },
       required=["kind", "id", "folder_id"])

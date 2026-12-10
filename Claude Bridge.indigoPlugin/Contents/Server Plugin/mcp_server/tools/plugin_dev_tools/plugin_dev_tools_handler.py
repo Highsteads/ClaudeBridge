@@ -38,6 +38,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler, CallerError
+from . import history_buckets as _hb
 from . import history_postgres as _pgh
 from typing import TYPE_CHECKING
 
@@ -309,6 +310,90 @@ def _choose_columns(table: str, columns: Optional[List[str]],
     if "ts" not in cols:
         cols = ["ts"] + cols
     return cols, None
+
+
+def _now_utc() -> datetime:
+    """Now, as naive UTC (one place, so a test can hold the clock still)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _history_mode_refusal(summary: bool, bucket_minutes: Any,
+                          list_columns: bool) -> Optional[Dict[str, Any]]:
+    """summary, bucket_minutes and list_columns each give a different reply,
+    so asking for two is refused rather than one silently winning."""
+    chosen = [name for name, on in (("summary", summary),
+                                    ("bucket_minutes", bucket_minutes is not None),
+                                    ("list_columns", list_columns)) if on]
+    if len(chosen) > 1:
+        return {"success": False,
+                "error": (f"{' and '.join(chosen)} each give a different reply; ask for one "
+                          f"at a time.")}
+    return None
+
+
+def _columns_listing(table: str, did: int, typed: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """The logged columns of a device's table, each with its kind. Reads the
+    table's definition only, no rows."""
+    cols = [{"name": name, "kind": _hb.declared_kind(kind)}
+            for name, kind in typed if name not in ("id", "ts")]
+    return {"success": True, "table": table, "device_id": did, "column_count": len(cols),
+            "columns": cols,
+            "note": ("Each column is one device state, named in lower case (batterysoc, not "
+                     "batterySoc). Pass names from here as columns.")}
+
+
+def _bucket_columns_refusal(table: str, columns: Optional[List[str]], all_cols: List[str],
+                            hours: int, minutes: int) -> Optional[Dict[str, Any]]:
+    """Buckets need the columns named: a whole wide table would be a large
+    read and a larger reply. Unknown names are refused by _choose_columns."""
+    states = [c for c in all_cols if c not in ("id", "ts")]
+    if not columns:
+        return {"success": False,
+                "error": (f"bucket_minutes needs columns: name up to {_hb.MAX_COLUMNS} of "
+                          f"{table}'s columns (stored lower case): {', '.join(states)}")}
+    wanted = [c for c in columns if c not in ("id", "ts")]
+    if not wanted:
+        return {"success": False,
+                "error": f"columns names no state column of {table}; choose from: "
+                         f"{', '.join(states)}"}
+    if len(set(wanted)) > _hb.MAX_COLUMNS:
+        return {"success": False,
+                "error": (f"bucket_minutes takes at most {_hb.MAX_COLUMNS} columns at a time, "
+                          f"got {len(set(wanted))}.")}
+    too_big = _hb.cells_refusal(hours, minutes, len(set(wanted)))
+    if too_big:
+        return {"success": False, "error": too_big}
+    return None
+
+
+def _bucket_states(columns: List[str]) -> List[str]:
+    """The state columns asked for, in order, once each."""
+    out: List[str] = []
+    for c in columns:
+        if c not in ("id", "ts") and c not in out:
+            out.append(c)
+    return out
+
+
+def _bucket_reply(table: str, did: int, hours: int, hours_capped: bool, minutes: int,
+                  states: List[str], declared: Dict[str, Any], got: List[Tuple[Any, ...]],
+                  carried: Dict[str, Any], start_utc: datetime,
+                  now_utc: datetime) -> Dict[str, Any]:
+    """The bucketed reply from rows read newest first as (id, ts, *values),
+    ts as UTC text (SQLite) or a naive UTC datetime (PostgreSQL)."""
+    truncated = len(got) > _hb.ROW_CAP
+    rows = []
+    for record in reversed(got[:_hb.ROW_CAP]):
+        ts = record[1] if isinstance(record[1], datetime) else _parse_utc_text(record[1])
+        if ts is None:
+            continue
+        rows.append((ts, dict(zip(states, record[2:]))))
+    reply = _hb.build_reply(table, did, hours, hours_capped, minutes, states, declared,
+                            rows, carried, start_utc, now_utc, truncated)
+    if hours_capped:
+        reply["hours_note"] = (f"hours was capped to {_HISTORY_MAX_HOURS} "
+                               f"({_HISTORY_MAX_HOURS // 24} days).")
+    return reply
 
 
 def _device_rows_reply(table: str, did: int, hours: int, hours_capped: bool, limit: int,
@@ -1411,26 +1496,85 @@ class PluginDevToolsHandler(BaseToolHandler):
             _local(agg[1] if agg else None), _local(agg[2] if agg else None),
             per_day, per_column, states)
 
+    def _history_buckets_sqlite(self, cur, table: str, did: int, floor_id: int,
+                                states: List[str], declared: Dict[str, Any], hours: int,
+                                hours_capped: bool, minutes: int, start_utc: datetime,
+                                now_utc: datetime) -> Dict[str, Any]:
+        """Buckets from SQLite, read over primary-key ranges only: the rows in
+        the window that carry a value in one of the columns, newest first and
+        at most ROW_CAP + 1 of them, then each column's value at the start
+        from a bounded look back. The same budget as a summary stops a slow
+        read."""
+        quoted = [_quote_ident(c) for c in states]
+        any_value = " OR ".join(f"{q} IS NOT NULL" for q in quoted)
+        deadline = time.monotonic() + _SUMMARY_TIME_BUDGET
+        conn = cur.connection
+        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0,
+                                 _SUMMARY_PROGRESS_STEPS)
+        try:
+            cur.execute(f"SELECT id, ts, {', '.join(quoted)} FROM {table} "
+                        f"WHERE id >= ? AND ({any_value}) ORDER BY id DESC LIMIT ?",
+                        (floor_id, _hb.ROW_CAP + 1))
+            got = cur.fetchall()
+            # Truncated: the value held just before the oldest row kept.
+            below = got[_hb.ROW_CAP - 1][0] if len(got) > _hb.ROW_CAP else floor_id
+            carried: Dict[str, Any] = {}
+            for name, q in zip(states, quoted):
+                cur.execute(f"SELECT {q} FROM {table} WHERE id < ? AND id >= ? "
+                            f"AND {q} IS NOT NULL ORDER BY id DESC LIMIT 1",
+                            (below, below - _hb.LOOKBACK_ROWS))
+                row = cur.fetchone()
+                if row is not None:
+                    carried[name] = row[0]
+        except sqlite3.OperationalError as exc:
+            if "interrupt" not in str(exc).lower():
+                raise
+            return {"success": False,
+                    "error": (f"The read of {table} in buckets took longer than "
+                              f"{_SUMMARY_TIME_BUDGET:.0f} s and was stopped, because the web "
+                              f"server waits for it. Ask for fewer hours; a second try is "
+                              f"often faster.")}
+        finally:
+            conn.set_progress_handler(None, 0)
+        return _bucket_reply(table, did, hours, hours_capped, minutes, states, declared,
+                             got, carried, start_utc, now_utc)
+
     def device_history(self, device_id, hours: int = 24,
                        limit: int = 500,
                        columns: Optional[List[str]] = None,
-                       summary: bool = False) -> Dict[str, Any]:
+                       summary: bool = False,
+                       bucket_minutes: Any = None,
+                       list_columns: bool = False) -> Dict[str, Any]:
         """Device history from the SQL Logger: PostgreSQL when that is what the
-        logger uses, else SQLite (with the date the file was last written)."""
+        logger uses, else SQLite (with the date the file was last written).
+        bucket_minutes gives time buckets instead of rows; list_columns gives
+        the table's columns and nothing else."""
+        refusal = _history_mode_refusal(summary, bucket_minutes, list_columns)
+        if refusal:
+            return refusal
+        minutes = None
+        if bucket_minutes is not None:
+            window_hours = _coerce_window(hours, limit)[0]
+            minutes, why = _hb.bucket_minutes_refusal(bucket_minutes, window_hours)
+            if why:
+                return {"success": False, "error": why}
+        mode = {"summary": summary, "bucket_minutes": minutes, "list_columns": list_columns}
         db_type = _sql_logger_type()
         if db_type and db_type.startswith("postgres"):
             return _note_window_floor(
-                self._device_history_pg(device_id, hours, limit, columns, summary), hours, limit)
+                self._device_history_pg(device_id, hours, limit, columns, **mode), hours, limit)
         refusal = _history_source_refusal(db_type)
         if refusal:
             return refusal
-        result = self._device_history_impl(device_id, hours, limit, columns, summary)
+        result = self._device_history_impl(device_id, hours, limit, columns, **mode)
         return _note_window_floor(_note_db_freshness(result, _sql_logger_db()), hours, limit)
 
     def _device_history_impl(self, device_id, hours: int = 24,
                        limit: int = 500,
                        columns: Optional[List[str]] = None,
-                       summary: bool = False) -> Dict[str, Any]:
+                       summary: bool = False,
+                       bucket_minutes: Optional[int] = None,
+                       list_columns: bool = False) -> Dict[str, Any]:
         """
         Read recent history rows for a single device from the SQL Logger
         sqlite database. Returns timestamp + non-null state columns.
@@ -1461,8 +1605,9 @@ class PluginDevToolsHandler(BaseToolHandler):
             hours, limit, hours_capped = _coerce_window(hours, limit)
 
             # Compute the window cutoff once (used by both column branches below).
-            cutoff = (datetime.now(timezone.utc).replace(tzinfo=None)
-                      - timedelta(hours=hours)).isoformat(sep=" ")
+            now_utc = _now_utc()
+            start_utc = now_utc - timedelta(hours=hours)
+            cutoff = start_utc.isoformat(sep=" ")
 
             db_path = _sql_logger_db()
             if not os.path.isfile(db_path):
@@ -1489,9 +1634,12 @@ class PluginDevToolsHandler(BaseToolHandler):
 
                 # Get all columns
                 cur.execute(f"PRAGMA table_info({table})")
-                all_cols = [r[1] for r in cur.fetchall()]
+                typed = [(r[1], r[2]) for r in cur.fetchall()]
+                all_cols = [name for name, _ in typed]
                 if not all_cols:
                     return {"success": False, "error": f"Could not read columns of {table}"}
+                if list_columns:
+                    return _columns_listing(table, did, typed)
 
                 # Pick columns to return. Unknown names are a hard error
                 # naming the valid set — silently dropping them used to
@@ -1519,6 +1667,15 @@ class PluginDevToolsHandler(BaseToolHandler):
                         cur, table, did, floor_id,
                         cols if columns else [c for c in all_cols if c != "id"],
                         hours, hours_capped)
+
+                if bucket_minutes is not None:
+                    bad = _bucket_columns_refusal(table, columns, all_cols, hours,
+                                                  bucket_minutes)
+                    if bad:
+                        return bad
+                    return self._history_buckets_sqlite(
+                        cur, table, did, floor_id, _bucket_states(cols), dict(typed),
+                        hours, hours_capped, bucket_minutes, start_utc, now_utc)
 
                 # SQL Logger stores ts in UTC. Convert it to LOCAL time on the
                 # way out so returned timestamps match device.lastChanged /
@@ -1576,13 +1733,14 @@ class PluginDevToolsHandler(BaseToolHandler):
         return {"success": False, "sql_logger_type": "postgresql", "error": str(exc)}
 
     @staticmethod
-    def _pg_over_budget() -> Dict[str, Any]:
+    def _pg_over_budget(what: str = "summary") -> Dict[str, Any]:
         return {"success": False,
-                "error": (f"The summary took longer than {_SUMMARY_TIME_BUDGET:.0f} s and was "
+                "error": (f"The {what} took longer than {_SUMMARY_TIME_BUDGET:.0f} s and was "
                           f"stopped, because the web server waits for it. Ask for fewer hours; "
                           f"a second try is often faster.")}
 
-    def _device_history_pg(self, device_id, hours, limit, columns, summary) -> Dict[str, Any]:
+    def _device_history_pg(self, device_id, hours, limit, columns, summary,
+                           bucket_minutes=None, list_columns=False) -> Dict[str, Any]:
         self.log_incoming_request("device_history",
                                   {"device_id": device_id, "hours": hours, "limit": limit})
         try:
@@ -1605,11 +1763,30 @@ class PluginDevToolsHandler(BaseToolHandler):
                 all_cols = [name for name, _ in typed]
                 if not all_cols:
                     return {"success": False, "error": f"Could not read columns of {table}"}
+                if list_columns:
+                    return _note_pg_source(_columns_listing(table, did, typed), pg)
                 columns = _normalise_columns(columns)
                 cols, bad = _choose_columns(table, columns, all_cols)
                 if bad:
                     return bad
+                if bucket_minutes is not None:
+                    bad = _bucket_columns_refusal(table, columns, all_cols, hours,
+                                                  bucket_minutes)
+                    if bad:
+                        return bad
+                now_utc = _now_utc()
                 floor_id = pg.floor_id(table, hours)
+
+                if bucket_minutes is not None:
+                    states = _bucket_states(cols)
+                    try:
+                        got, carried = pg.bucket_read(table, states, floor_id, _hb.ROW_CAP,
+                                                      _hb.LOOKBACK_ROWS, _SUMMARY_TIME_BUDGET)
+                    except _pgh.BudgetExceeded:
+                        return self._pg_over_budget(f"read of {table} in buckets")
+                    return _note_pg_source(_bucket_reply(
+                        table, did, hours, hours_capped, bucket_minutes, states, dict(typed),
+                        got, carried, now_utc - timedelta(hours=hours), now_utc), pg)
 
                 if summary:
                     return _note_pg_source(self._pg_device_summary(

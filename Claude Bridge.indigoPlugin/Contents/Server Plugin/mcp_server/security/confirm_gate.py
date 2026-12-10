@@ -99,7 +99,6 @@ NOT_COVERED: Dict[str, str] = {
     "variable_update": "a trigger that watches the variable may fire",
     "set_enabled": "enables a trigger or schedule, which may then fire on its own",
     "update_automation": "can change what starts a trigger or schedule",
-    "duplicate": "the copy of a listed device has a new id, which is not on the list",
     "remove_delayed_actions": "can cancel a delayed step, such as a lock that relocks later",
     "zwave": "changes a Z-Wave device's settings, which can include a lock's",
 }
@@ -437,6 +436,7 @@ _TARGETS: Dict[str, Tuple[Optional[str], str]] = {
     "fire_trigger":          ("trigger_id", "trigger"),
     "execute_schedule_now":  ("schedule_id", "schedule"),
     "fire_indigo_event":     (None, "claude_event"),
+    "duplicate":             ("id", "duplicate"),
 }
 
 _COLLECTIONS = {"action_group": ("actionGroups", "action group"),
@@ -506,6 +506,8 @@ def resolve_target(ctx: Any, tool_name: str, args: Dict[str, Any]) -> Target:
     if arg is None:
         return Target(args=out)
     value = args.get(arg)
+    if how == "duplicate":
+        return _resolve_copy_source(out, arg, value)
     if how == "device":
         from ..toolsets.devices import resolve_device
         device_id, match, refusal = resolve_device(ctx, value)
@@ -529,6 +531,33 @@ def resolve_target(ctx: Any, tool_name: str, args: Dict[str, Any]) -> Target:
         return Target(args=out, refusal=_refusal(why))
     out[arg] = obj.id
     return Target(args=out, obj=obj)
+
+
+def _resolve_copy_source(out: Dict[str, Any], arg: str, value: Any) -> Target:
+    """duplicate's source, found as duplicate finds it: a device by id only
+    (duplicate_device takes no name), a trigger, schedule or action group by
+    id or exact name with resolve_automation. A kind duplicate does not take
+    is left for the tool to refuse."""
+    kind = out.get("kind")
+    if kind == "device":
+        did = _whole_floats_as_ints(value)
+        if isinstance(did, str) and did.strip().isascii() and did.strip().isdigit():
+            did = int(did.strip())
+        if isinstance(did, bool) or not isinstance(did, int):
+            return Target(args=out, refusal=_refusal(
+                f"duplicate takes a device's numeric id, got {value!r}"))
+        if did not in indigo.devices:
+            return Target(args=out, refusal=_refusal(f"No device has id {did}"))
+        out[arg] = did
+        return Target(args=out, obj=indigo.devices[did])
+    if kind in _COLLECTIONS:
+        attr, noun = _COLLECTIONS[kind]
+        obj, why = resolve_automation(getattr(indigo, attr), value, noun)
+        if obj is None:
+            return Target(args=out, refusal=_refusal(why))
+        out[arg] = obj.id
+        return Target(args=out, obj=obj)
+    return Target(args=out)
 
 
 # ── Which calls are held ────────────────────────────────────────────────────
@@ -609,6 +638,18 @@ def check(tool_name: str, args: Dict[str, Any], target: Optional[Target],
         return {"reason": "Claude Bridge does not know how to check this tool",
                 "action": tool_name}
 
+    if how == "duplicate" and args.get("kind") == "device":
+        device = target.obj
+        why = device_reason(device, listed) if device is not None else None
+        if not why:
+            return None
+        return {"reason": (f"{why}; the copy will have a new id, which is not on the list "
+                           f"in Configure"),
+                "object": getattr(device, "name", None),
+                "object_id": getattr(device, "id", None), "action": "copy device"}
+    if how == "duplicate" and args.get("kind") not in _COLLECTIONS:
+        return None                          # the tool refuses the kind itself
+
     action_groups = getattr(indigo, "actionGroups", None)
 
     def lookup_device(ref):
@@ -644,7 +685,11 @@ def check(tool_name: str, args: Dict[str, Any], target: Optional[Target],
                 "object": "Claude Event triggers", "action": "fire Claude Event triggers",
                 "triggers": _capped(held)}
 
-    kind = how
+    # A copy does what its original does once it is switched on or run, and
+    # switching a trigger or schedule on (set_enabled) is not checked, so the
+    # copy is judged here as running the original would be.
+    kind = args.get("kind") if how == "duplicate" else how
+    verb = "copy" if how == "duplicate" else "run"
     obj = target.obj
     why = automation_reason(kind, obj.id, read_structure, lookup_device, is_action_group,
                             listed)
@@ -653,7 +698,7 @@ def check(tool_name: str, args: Dict[str, Any], target: Optional[Target],
     if not why:
         return None
     return {"reason": why, "object": obj.name, "object_id": obj.id,
-            "action": f"run {kind.replace('_', ' ')}",
+            "action": f"{verb} {kind.replace('_', ' ')}",
             "acts_on": automation_targets(kind, obj.id, read_structure, lookup_device,
                                           is_action_group)}
 

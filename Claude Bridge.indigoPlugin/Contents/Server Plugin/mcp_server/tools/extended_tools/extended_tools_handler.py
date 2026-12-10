@@ -67,9 +67,10 @@ def _folder_refusal(collection, fid: int, kind: str) -> Optional[Dict[str, Any]]
         return None          # cannot list them: let the move and the read-back decide
     if fid in known:
         return None
+    a = "an" if kind[:1] in "aeiou" else "a"
     return {"success": False,
-            "error": (f"Folder {fid} is not a {kind} folder, so nothing was moved. Use "
-                      f"folder_id 0 for the top level, or a {kind} folder's id.")}
+            "error": (f"Folder {fid} is not {a} {kind} folder, so nothing was moved. Use "
+                      f"folder_id 0 for the top level, or {a} {kind} folder's id.")}
 
 
 def _moved_reply(collection, oid: int, fid: int, kind: str, name: str) -> Dict[str, Any]:
@@ -528,19 +529,73 @@ class ExtendedToolsHandler(BaseToolHandler):
             return self.handle_exception(exc, "delete_schedule")
 
     def duplicate_schedule(self, schedule_id, new_name: Optional[str] = None) -> Dict[str, Any]:
-        """Duplicate a schedule. If new_name omitted, Indigo uses 'Copy of <name>'."""
-        self.log_incoming_request("duplicate_schedule",
-                                  {"schedule_id": schedule_id, "new_name": new_name})
+        """Duplicate a schedule. The copy is switched off (see _duplicate_disabled)."""
+        return self._duplicate_disabled("schedule", schedule_id, new_name)
+
+    def duplicate_trigger(self, trigger_id, new_name: Optional[str] = None) -> Dict[str, Any]:
+        """Duplicate a trigger. The copy is switched off (see _duplicate_disabled)."""
+        return self._duplicate_disabled("trigger", trigger_id, new_name)
+
+    # kind -> (IOM namespace, collection, noun)
+    _SWITCHABLE = {"trigger": ("trigger", "triggers", "trigger"),
+                   "schedule": ("schedule", "schedules", "schedule")}
+
+    def _duplicate_disabled(self, kind: str, source, new_name: Optional[str]) -> Dict[str, Any]:
+        """Duplicate a trigger or schedule and switch the copy off.
+
+        A copy watches the same event or runs at the same time as its source,
+        so a copy left on would run every step twice (two Pushover messages,
+        a door told to lock twice). Indigo's documents do not say whether
+        duplicate() keeps the source's enabled flag, so the copy is always
+        switched off and read back. The source is found by id or exact name
+        with the same resolver the confirm step uses, so a name picks one
+        object or is refused with the ids of all it could mean."""
+        tool = f"duplicate_{kind}"
+        self.log_incoming_request(tool, {"id": source, "new_name": new_name})
         try:
-            sid = _coerce_id(schedule_id)
-            kwargs = {"duplicateName": new_name} if new_name else {}
-            new_sched = indigo.schedule.duplicate(sid, **kwargs)
-            msg = f"Duplicated schedule {sid} → '{new_sched.name}' (ID {new_sched.id})"
-            self.log_tool_outcome("duplicate_schedule", True, msg)
-            return {"success": True, "source_id": sid,
-                    "new_schedule_id": new_sched.id, "name": new_sched.name, "message": msg}
+            namespace_name, collection_name, noun = self._SWITCHABLE[kind]
+            namespace = getattr(indigo, namespace_name)
+            collection = getattr(indigo, collection_name)
+            from ...security.confirm_gate import resolve_automation
+            original, why = resolve_automation(collection, source, noun)
+            if original is None:
+                return {"success": False, "error": why}
+            oid = int(original.id)
+            name = (new_name or "").strip() if isinstance(new_name, str) else new_name
+            kwargs = {"duplicateName": name} if name else {}
+            copy = namespace.duplicate(oid, **kwargs)
+            new_id = int(copy.id)
+            id_key = f"new_{kind}_id"
+            try:
+                namespace.enable(new_id, value=False)
+            except Exception as exc:
+                self.logger.warning(f"{tool}: could not switch off copy {new_id}: {exc}")
+            enabled, off = _readback(collection, new_id, "enabled", False)
+            try:
+                copy_name = collection[new_id].name
+            except Exception:
+                copy_name = getattr(copy, "name", None)
+            if not off:
+                msg = (f"Indigo made the copy '{copy_name}' (ID {new_id}) of {noun} "
+                       f"'{original.name}', but it could not be switched off: the server "
+                       f"reads enabled={enabled!r}. While it is on it runs alongside the "
+                       f"original. Switch it off with set_enabled, or delete it.")
+                self.logger.warning(msg)
+                self.log_tool_outcome(tool, False, msg)
+                return {"success": False, "source_id": oid, id_key: new_id,
+                        "name": copy_name, "enabled": enabled, "error": msg}
+            msg = (f"Duplicated {noun} '{original.name}' (ID {oid}) as '{copy_name}' "
+                   f"(ID {new_id}). The copy is switched off.")
+            self.log_tool_outcome(tool, True, msg)
+            note = ("The copy watches the same event as the original. update_automation can "
+                    "point it at another device state or variable; then set_enabled switches "
+                    "it on." if kind == "trigger" else
+                    "The copy runs at the same time as the original, and a schedule's timing "
+                    "can only be changed in the Indigo client; set_enabled switches it on.")
+            return {"success": True, "source_id": oid, id_key: new_id, "name": copy_name,
+                    "enabled": False, "message": msg, "note": note}
         except Exception as exc:
-            return self.handle_exception(exc, "duplicate_schedule")
+            return self.handle_exception(exc, tool)
 
     def execute_schedule_now(self, schedule_id, ignore_conditions: bool = False) -> Dict[str, Any]:
         """Execute a schedule immediately. ignore_conditions=True bypasses its conditions."""
@@ -608,23 +663,48 @@ class ExtendedToolsHandler(BaseToolHandler):
 
     def move_trigger_to_folder(self, trigger_id, folder_id) -> Dict[str, Any]:
         """Move a trigger to a different folder. folder_id=0 means root."""
-        self.log_incoming_request("move_trigger_to_folder",
-                                  {"trigger_id": trigger_id, "folder_id": folder_id})
+        return self._move_automation("trigger", trigger_id, folder_id)
+
+    def move_schedule_to_folder(self, schedule_id, folder_id) -> Dict[str, Any]:
+        """Move a schedule to a different schedule folder. folder_id=0 means root."""
+        return self._move_automation("schedule", schedule_id, folder_id)
+
+    def move_action_group_to_folder(self, action_group_id, folder_id) -> Dict[str, Any]:
+        """Move an action group to a different action group folder. 0 means root."""
+        return self._move_automation("action_group", action_group_id, folder_id)
+
+    # kind -> (IOM namespace, collection, noun)
+    _AUTOMATION_KINDS = {"trigger": ("trigger", "triggers", "trigger"),
+                         "schedule": ("schedule", "schedules", "schedule"),
+                         "action_group": ("actionGroup", "actionGroups", "action group")}
+
+    def _move_automation(self, kind: str, source, folder_id) -> Dict[str, Any]:
+        """Move a trigger, schedule or action group into one of its own
+        collection's folders and read the folder back. The object is found by
+        id or exact name with the confirm step's resolver; a name several
+        objects share is refused with their ids."""
+        tool = f"move_{kind}_to_folder"
+        self.log_incoming_request(tool, {"id": source, "folder_id": folder_id})
         try:
-            tid = _coerce_id(trigger_id)
+            namespace_name, collection_name, noun = self._AUTOMATION_KINDS[kind]
+            collection = getattr(indigo, collection_name)
             fid = _coerce_id(folder_id)
-            trig = indigo.triggers[tid]
-            refusal = _folder_refusal(indigo.triggers, fid, "trigger")
+            from ...security.confirm_gate import resolve_automation
+            obj, why = resolve_automation(collection, source, noun)
+            if obj is None:
+                return {"success": False, "error": why}
+            oid = int(obj.id)
+            refusal = _folder_refusal(collection, fid, noun)
             if refusal:
                 return refusal
-            indigo.trigger.moveToFolder(tid, value=fid)
-            reply = _moved_reply(indigo.triggers, tid, fid, "trigger", trig.name)
-            reply["trigger_id"] = tid
-            self.log_tool_outcome("move_trigger_to_folder", reply["success"], reply.get("message")
+            getattr(indigo, namespace_name).moveToFolder(oid, value=fid)
+            reply = _moved_reply(collection, oid, fid, noun, obj.name)
+            reply[f"{kind}_id"] = oid
+            self.log_tool_outcome(tool, reply["success"], reply.get("message")
                                   or reply.get("error", ""))
             return reply
         except Exception as exc:
-            return self.handle_exception(exc, "move_trigger_to_folder")
+            return self.handle_exception(exc, tool)
 
     # ════════════════════════════════════════════════════════════════════════
     # Action Group CRUD
@@ -650,8 +730,14 @@ class ExtendedToolsHandler(BaseToolHandler):
         self.log_incoming_request("duplicate_action_group",
                                   {"action_group_id": action_group_id, "new_name": new_name})
         try:
-            aid = _coerce_id(action_group_id)
-            kwargs = {"duplicateName": new_name} if new_name else {}
+            from ...security.confirm_gate import resolve_automation
+            source, why = resolve_automation(indigo.actionGroups, action_group_id,
+                                             "action group")
+            if source is None:
+                return {"success": False, "error": why}
+            aid = int(source.id)
+            name = new_name.strip() if isinstance(new_name, str) else new_name
+            kwargs = {"duplicateName": name} if name else {}
             new_ag = indigo.actionGroup.duplicate(aid, **kwargs)
             msg = f"Duplicated action group {aid} → '{new_ag.name}' (ID {new_ag.id})"
             self.log_tool_outcome("duplicate_action_group", True, msg)

@@ -10,6 +10,17 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.13.0 (2026-12-10)
+Five things that other Indigo AI tools offered and Claude Bridge did not.
+
+- **Copy a trigger.** `duplicate` now copies triggers as well as devices, schedules and action groups. A copied trigger or schedule is switched off the moment it is made, and the reply reads that back, so the copy does not run alongside its original. If the server will not switch it off, the reply says so and gives the copy's id. A trigger copy watches the same event until `update_automation` points it somewhere else.
+- **A copy that reaches a door asks first.** `duplicate` now goes through the confirm step. Copying a trigger, schedule or action group that would be held if it ran (because it reaches a lock, a door or a device on your list) is held, and so is copying a held device, because the copy has a new id that is not on your list. It was listed as not covered before.
+- **File schedules and action groups.** `move_to_folder` now moves schedules and action groups too, refuses a folder of another kind, and reads the folder back. Triggers, schedules and action groups can be named by their exact name in `duplicate` and `move_to_folder`; a name two of them share is refused with both ids.
+- **Search triggers, schedules and control pages.** `search_entities` takes `trigger`, `schedule` and `control_page` in `entity_types` and finds them by name and description, read from Indigo for each search and never cached, so a rename shows at once. A search that does not ask for them works as before.
+- **Device history by the hour or the day.** `device_history` takes `bucket_minutes` (5 minutes up to a day, lined up with the clock; at most 500 buckets and 1,500 figures a reply) and gives, for up to six columns, the average, lowest, highest and last value in each bucket, and how many times it was written. The average is weighted by how long each value was held, and for an on/off column it is the share of the time it was on. Time before a column's first known value, or under a value that is not a number, counts as unknown, not guessed. A text state whose every value is a number is read as a number. `list_columns` (or `columns="?"`) lists a device's columns and their kind without reading any rows. Both work the same way on SQLite and PostgreSQL, and read only by row number, as the other history reads do.
+
+Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new arguments.
+
 ### 3.12.13 (2026-12-07)
 Found by driving another plugin, Simon's Majordomo, through Claude Bridge on a real Indigo 2025.2 server.
 

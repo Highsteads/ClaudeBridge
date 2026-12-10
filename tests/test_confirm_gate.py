@@ -1131,3 +1131,69 @@ def test_a_device_named_by_name_reports_its_match_and_time_taken(tmp_path):
     body = _payload(_call(h, "device_control", {"device": "hall lamp", "action": "on"}))
     assert body["matched_device"] == "Hall Lamp"
     assert isinstance(body["elapsed_ms"], int) and body["elapsed_ms"] >= 0
+
+
+# ── duplicate: a copy is judged as running the original would be ─────────────
+# A copied trigger or schedule is switched off, but set_enabled (not checked)
+# could switch it on, so the copy is checked when it is made (wave 3, 3.13.0).
+
+@pytest.mark.parametrize("kind,form,oid,method", [
+    ("trigger", 100000301, 100000301, "duplicate_trigger"),
+    ("trigger", "Arrive Home", 100000301, "duplicate_trigger"),
+    ("trigger", "100000301", 100000301, "duplicate_trigger"),
+    ("schedule", "morning garage", 100000401, "duplicate_schedule"),
+    ("action_group", 100000201.0, 100000201, "duplicate_action_group"),
+    ("action_group", "Goodnight", 100000203, "duplicate_action_group"),
+])
+def test_a_copy_of_an_automation_that_reaches_a_door_is_held(tmp_path, kind, form, oid,
+                                                             method):
+    h = _handler(tmp_path)
+    resp = _call(h, "duplicate", {"kind": kind, "id": form, "new_name": "Spare"})
+    assert _held(resp), resp
+    body = _payload(resp)
+    assert body["object_id"] == oid and body["action"] == f"copy {kind.replace('_', ' ')}"
+    assert body["arguments"]["id"] == oid
+    assert h.calls == []
+    done = _call(h, "confirm", {"token": body["token"]})
+    assert done["result"]["isError"] is False
+    assert h.calls == [(method, (oid,), {"new_name": "Spare"})]
+
+
+@pytest.mark.parametrize("kind,oid", [("trigger", 100000302), ("schedule", 100000402),
+                                      ("action_group", 100000202)])
+def test_a_copy_of_an_automation_that_reaches_nothing_held_runs(tmp_path, kind, oid):
+    h = _handler(tmp_path)
+    resp = _call(h, "duplicate", {"kind": kind, "id": oid})
+    assert not _held(resp), resp
+    assert h.calls and h.calls[0][1] == (oid,)
+
+
+def test_a_copy_of_a_held_device_is_held_and_says_the_copy_is_not_listed(tmp_path):
+    h = _handler(tmp_path)
+    body = _payload(_call(h, "duplicate", {"kind": "device", "id": "100000103"}))
+    assert body["confirmationRequired"] is True
+    assert "not on the list" in body["reason"] and body["action"] == "copy device"
+    assert body["arguments"]["id"] == 100000103
+    assert not _held(_call(h, "duplicate", {"kind": "device", "id": 100000104}))
+    assert h.calls == [("duplicate_device", (100000104,), {"new_name": None})]
+
+
+@pytest.mark.parametrize("args,words", [
+    ({"kind": "device", "id": "Front Door Lock"}, "numeric id"),
+    ({"kind": "device", "id": 999}, "No device has id 999"),
+    ({"kind": "action_group", "id": "Twin"}, "2 action groups are called 'Twin'"),
+    ({"kind": "trigger", "id": "Nobody"}, "No trigger is called 'Nobody'"),
+])
+def test_a_copy_whose_source_names_nothing_or_too_much_is_refused(tmp_path, args, words):
+    h = _handler(tmp_path)
+    resp = _call(h, "duplicate", args)
+    assert resp["result"]["isError"] is True
+    assert words in _payload(resp)["error"]
+    assert h.calls == []
+
+
+def test_a_copy_of_a_kind_duplicate_does_not_take_is_refused_by_the_tool(tmp_path):
+    h = _handler(tmp_path)
+    resp = _call(h, "duplicate", {"kind": "variable", "id": 1})
+    assert not _held(resp)
+    assert "kind must be one of" in _payload(resp)["error"]

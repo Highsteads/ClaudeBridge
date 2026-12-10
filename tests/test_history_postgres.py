@@ -42,7 +42,7 @@ class FakePg:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
 
     def columns(self, table):
-        kinds = {"REAL": "real", "TEXT": "text", "INTEGER": "integer",
+        kinds = {"REAL": "real", "TEXT": "text", "INTEGER": "integer", "BOOL": "boolean",
                  "TIMESTAMP": "timestamp without time zone"}
         return [(r[1], kinds.get(r[2].upper(), "text"))
                 for r in self.conn.execute(f"PRAGMA table_info({table})")]
@@ -80,6 +80,29 @@ class FakePg:
         return {"truncated": low_id > floor_id, "agg": agg,
                 "per_hour": [(datetime.strptime(h, "%Y-%m-%d %H"), n) for h, n in hours]}
 
+    def bucket_read(self, table, names, floor_id, row_cap, lookback, budget_seconds):
+        # As the real server: ts comes back as a datetime and a boolean column
+        # as True/False (SQLite holds 1/0).
+        bools = {n for n, k in self.columns(table) if k == "boolean"}
+
+        def val(n, v):
+            return bool(v) if (n in bools and v is not None) else v
+        sel = ", ".join(f'"{n}"' for n in names)
+        any_value = " OR ".join(f'"{n}" IS NOT NULL' for n in names)
+        rows = [(r[0], self._dt(r[1])) + tuple(val(n, v) for n, v in zip(names, r[2:]))
+                for r in self.conn.execute(
+                    f"SELECT id, ts, {sel} FROM {table} WHERE id >= ? AND ({any_value}) "
+                    f"ORDER BY id DESC LIMIT ?", (floor_id, row_cap + 1))]
+        below = rows[row_cap - 1][0] if len(rows) > row_cap else floor_id
+        carried = {}
+        for n in names:
+            r = self.conn.execute(f'SELECT "{n}" FROM {table} WHERE id < ? AND id >= ? AND '
+                                  f'"{n}" IS NOT NULL ORDER BY id DESC LIMIT 1',
+                                  (below, below - lookback)).fetchone()
+            if r:
+                carried[n] = val(n, r[0])
+        return rows, carried
+
     def variable_before(self, table, floor_id):
         r = self.conn.execute(f"SELECT ts, value FROM {table} WHERE id < ? "
                               f"ORDER BY id DESC LIMIT 1", (floor_id,)).fetchone()
@@ -101,7 +124,18 @@ def world(tmp_path, monkeypatch):
     conn.execute('CREATE TABLE device_history_9 (id INTEGER PRIMARY KEY, ts TIMESTAMP, '
                  'watts REAL, name TEXT, "order" TEXT, neverset REAL)')
     conn.execute("CREATE TABLE variable_history_5 (id INTEGER PRIMARY KEY, ts TIMESTAMP, value TEXT)")
+    # A switch with a power reading: on/off held as 1/0, as the SQL Logger does.
+    conn.execute('CREATE TABLE device_history_10 (id INTEGER PRIMARY KEY, ts TIMESTAMP, '
+                 'onoffstate BOOL, watts REAL, mode TEXT)')
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    conn.executemany(
+        "INSERT INTO device_history_10 VALUES (?,?,?,?,?)",
+        [(1, (now - timedelta(hours=30)).isoformat(sep=" "), 1, 40.0, "auto"),
+         (2, (now - timedelta(hours=5, minutes=30)).isoformat(sep=" "), 0, None, None),
+         (3, (now - timedelta(hours=4, minutes=15)).isoformat(sep=" "), None, 12.5, None),
+         (4, (now - timedelta(hours=3)).isoformat(sep=" "), 1, 100.0, "boost"),
+         (5, (now - timedelta(hours=2, minutes=40)).isoformat(sep=" "), None, 80.0, None),
+         (6, (now - timedelta(minutes=50)).isoformat(sep=" "), 0, 0.0, "auto")])
     conn.executemany(
         "INSERT INTO device_history_9 VALUES (?,?,?,?,?,?)",
         [(i + 1, (now - timedelta(minutes=300 - 3 * i)).isoformat(sep=" "),
@@ -122,7 +156,7 @@ def world(tmp_path, monkeypatch):
         pass
 
     w = World()
-    w.mod, w.path = mod, path
+    w.mod, w.path, w.now = mod, path, now
     w.handler = mod.PluginDevToolsHandler(data_provider=None)
     w.fakes = []
 
@@ -190,6 +224,41 @@ def test_postgresql_replies_match_the_sqlite_replies(world, call):
         _same(via_sqlite, via_pg)
     else:
         assert via_pg == via_sqlite
+
+
+@pytest.mark.parametrize("call", [
+    lambda h: h.device_history(10, hours=6, bucket_minutes=60,
+                               columns=["onoffstate", "watts", "mode"]),
+    lambda h: h.device_history(10, hours=6, bucket_minutes="30", columns=["watts"]),
+    lambda h: h.device_history(10, hours=48, bucket_minutes=1440, columns=["onoffstate"]),
+    lambda h: h.device_history(9, hours=6, bucket_minutes=15, columns=["watts", "name"]),
+    lambda h: h.device_history(10, list_columns=True),
+    lambda h: h.device_history(9, list_columns=True),
+    lambda h: h.device_history(10, bucket_minutes=60),
+    lambda h: h.device_history(10, bucket_minutes=7, columns=["watts"]),
+    lambda h: h.device_history(10, bucket_minutes=60, columns=["nope"]),
+    lambda h: h.device_history(10, bucket_minutes=60, summary=True, columns=["watts"]),
+    lambda h: h.device_history(404, bucket_minutes=60, columns=["watts"]),
+    lambda h: h.device_history(404, list_columns=True),
+])
+def test_bucket_and_column_replies_match_across_databases(world, monkeypatch, call):
+    monkeypatch.setattr(world.mod, "_now_utc", lambda: world.now)
+    via_sqlite, via_pg = _both(world, call)
+    if via_sqlite.get("success"):
+        _same(via_sqlite, via_pg)
+    else:
+        assert via_pg == via_sqlite
+
+
+def test_a_bucket_read_cut_off_by_the_server_says_so(world, monkeypatch):
+    world.postgres_mode()
+
+    def slow(self, *a, **k):
+        raise world.mod._pgh.BudgetExceeded()
+    monkeypatch.setattr(FakePg, "bucket_read", slow)
+    reply = world.handler.device_history(10, bucket_minutes=60, columns=["watts"])
+    assert reply["success"] is False and "took longer" in reply["error"]
+    assert world.fakes and all(f.closed for f in world.fakes)
 
 
 def test_the_postgresql_connection_is_always_closed(world):
@@ -436,3 +505,76 @@ def test_a_cancelled_statement_becomes_a_budget_error_and_the_timeout_is_restore
     with pytest.raises(pgh.BudgetExceeded):
         pg.summary("device_history_9", [("watts", "real")], 1, 250_000, 5.0)
     assert f"SET statement_timeout = {pgh.QUERY_TIMEOUT_MS}" == conn.executed[-1]
+
+
+# ── The real reader's bucket SQL, against a recording connection ────────────
+
+class _RecordingConn:
+    """Answers PostgresHistory's prepare()/execute() from canned replies and
+    keeps every statement, so the SQL itself can be checked."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.sql = []
+        self.params = []
+        self.timeouts = []
+
+    def execute(self, sql):
+        self.sql.append(sql)
+        if sql.startswith("SET statement_timeout"):
+            self.timeouts.append(int(sql.rsplit("=", 1)[1]))
+
+    def prepare(self, sql):
+        def run(*params):
+            self.sql.append(sql)
+            self.params.append(params)
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        return run
+
+
+def _ts(minutes):
+    return datetime(2026, 12, 10, 12, 0) - timedelta(minutes=minutes)
+
+
+def test_bucket_read_uses_id_ranges_and_carries_from_just_before_the_rows_kept(pgh):
+    from decimal import Decimal
+    rows = [(9, _ts(10), Decimal("1.5"), None), (8, _ts(20), None, True),
+            (7, _ts(30), Decimal("2.5"), False)]
+    conn = _RecordingConn([rows, [(Decimal("4.0"),)], [(True,)]])
+    pg = pgh.PostgresHistory(conn, "test")
+    got, carried = pg.bucket_read("device_history_9", ["watts", "onoffstate"], floor_id=3,
+                                  row_cap=2, lookback=1000, budget_seconds=5.0)
+    # Three read (one more than kept), so the cap was reached: the carried
+    # values come from below id 8, the oldest row kept, not from below id 7.
+    assert conn.params[0] == (3, 3)
+    assert conn.params[1] == (8, 8 - 1000) and conn.params[2] == (8, 8 - 1000)
+    assert carried == {"watts": 4.0, "onoffstate": True}
+    assert got[0] == (9, _ts(10), 1.5, None)                   # Decimal made a float
+    reads = [s for s in conn.sql if s.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 3
+    for sql in reads:
+        assert "WHERE id" in sql and "ts >" not in sql and "ts <" not in sql
+    # Each statement gets what is left of the one budget; the default comes back.
+    assert all(0 < t <= 5000 for t in conn.timeouts[:-1])
+    assert conn.timeouts[-1] == pgh.QUERY_TIMEOUT_MS
+
+
+def test_bucket_read_below_the_cap_carries_from_before_the_window(pgh):
+    conn = _RecordingConn([[(5, _ts(10), 1.0)], []])
+    pg = pgh.PostgresHistory(conn, "test")
+    got, carried = pg.bucket_read("device_history_9", ["watts"], floor_id=4, row_cap=10,
+                                  lookback=50, budget_seconds=5.0)
+    assert conn.params[1] == (4, 4 - 50) and carried == {}
+
+
+def test_bucket_read_past_its_budget_raises_and_restores_the_timeout(pgh):
+    class Cancelled(Exception):
+        code = "57014"
+    conn = _RecordingConn([Cancelled("canceling statement due to statement timeout")])
+    pg = pgh.PostgresHistory(conn, "test")
+    with pytest.raises(pgh.BudgetExceeded):
+        pg.bucket_read("device_history_9", ["watts"], 1, 10, 50, 5.0)
+    assert conn.timeouts[-1] == pgh.QUERY_TIMEOUT_MS

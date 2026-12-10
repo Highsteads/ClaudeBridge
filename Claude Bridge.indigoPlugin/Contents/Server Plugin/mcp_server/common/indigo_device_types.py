@@ -42,6 +42,10 @@ _ENTITY_TYPE_ALIASES = {
     "vars": "variable", "actions": "action", "action_group": "action",
     "action_groups": "action", "actiongroup": "action",
     "actiongroups": "action",
+    "triggers": "trigger", "schedules": "schedule",
+    "control_pages": "control_page", "controlpage": "control_page",
+    "controlpages": "control_page", "control page": "control_page",
+    "control pages": "control_page", "page": "control_page", "pages": "control_page",
 }
 
 
@@ -50,6 +54,9 @@ class IndigoEntityType(str, Enum):
     DEVICE = "device"
     VARIABLE = "variable"
     ACTION = "action"
+    TRIGGER = "trigger"
+    SCHEDULE = "schedule"
+    CONTROL_PAGE = "control_page"
     
     @classmethod
     def get_all_types(cls) -> List[str]:

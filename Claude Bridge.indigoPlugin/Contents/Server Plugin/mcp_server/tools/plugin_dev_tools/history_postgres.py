@@ -327,6 +327,55 @@ class PostgresHistory:
                 "agg": tuple(_plain(v) if not isinstance(v, datetime) else v for v in (agg[0] if agg else ())),
                 "per_hour": [(h, int(n)) for h, n in per_hour]}
 
+    def bucket_read(self, table: str, names: List[str], floor_id: int, row_cap: int,
+                    lookback: int, budget_seconds: float
+                    ) -> Tuple[List[Tuple[Any, ...]], Dict[str, Any]]:
+        """For device_history's buckets: (rows, carried). rows are newest
+        first as (id, ts as naive UTC, *values), only those in the window that
+        carry a value in one of `names`, at most row_cap + 1 of them (one more
+        than is kept, to show the cap was reached). carried maps a column to
+        the newest value it had before the oldest row kept, looked for
+        in the `lookback` ids below them. Primary-key ranges only; the whole
+        read shares one budget and raises BudgetExceeded past it."""
+        q = _qi(table)
+        quoted = [_qi(n) for n in names]
+        any_value = " OR ".join(f"{c} IS NOT NULL" for c in quoted)
+        deadline = time.monotonic() + budget_seconds
+        try:
+            self._set_timeout(deadline)
+            got = self._run(f"SELECT id, {_to_utc('ts')}, {', '.join(quoted)} FROM {q} "
+                            f"WHERE id >= $1 AND ({any_value}) ORDER BY id DESC LIMIT $2",
+                            int(floor_id), int(row_cap) + 1)
+            rows = [(int(r[0]), r[1]) + tuple(_plain(v) for v in r[2:]) for r in got]
+            below = rows[row_cap - 1][0] if len(rows) > row_cap else int(floor_id)
+            carried: Dict[str, Any] = {}
+            for name, col in zip(names, quoted):
+                self._set_timeout(deadline)
+                found = self._run(f"SELECT {col} FROM {q} WHERE id < $1 AND id >= $2 "
+                                  f"AND {col} IS NOT NULL ORDER BY id DESC LIMIT 1",
+                                  below, below - int(lookback))
+                if found:
+                    carried[name] = _plain(found[0][0])
+        except BudgetExceeded:
+            raise
+        except Exception as exc:
+            if getattr(exc, "code", None) == "57014" or "statement timeout" in str(exc).lower():
+                raise BudgetExceeded() from exc
+            raise
+        finally:
+            try:
+                self._conn.execute(f"SET statement_timeout = {QUERY_TIMEOUT_MS}")
+            except Exception:
+                pass
+        return rows, carried
+
+    def _set_timeout(self, deadline: float) -> None:
+        """Give the next statement what is left of the budget."""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise BudgetExceeded()
+        self._conn.execute(f"SET statement_timeout = {max(1, int(left * 1000))}")
+
     # -- variables ---------------------------------------------------------
 
     def variable_before(self, table: str, floor_id: int) -> Optional[Tuple[Any, Any]]:

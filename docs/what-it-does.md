@@ -36,8 +36,9 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 ## Variables, action groups, triggers and schedules
 
 - **Variables** — list, read, create and change them, and organise them into folders.
-- **Action groups** — list them, read every step, and run them.
-- **Triggers and schedules** — list them, read every detail including conditions and steps, and switch them on or off, if you like for a set time ("silence the hall motion trigger for half an hour"). Claude can run a schedule or trigger straight away, and change an automation's name and description, and what a device or variable trigger watches.
+- **Action groups** — list them, read every step, run them, copy them and move them to another folder.
+- **Triggers and schedules** — list them, read every detail including conditions and steps, and switch them on or off, if you like for a set time ("silence the hall motion trigger for half an hour"). Claude can run a schedule or trigger straight away, and change an automation's name and description, and what a device or variable trigger watches. Claude can copy a trigger or schedule, which arrives switched off so it does not run beside the original, and move either to another folder.
+- **Find an automation by name** — search triggers, schedules and control pages by their names and descriptions, as well as devices, variables and action groups.
 - **What uses what** — for any device, variable or action group, every trigger, schedule and action group that refers to it, so you know what you would break before you change or delete it.
 - **What caused that?** — for a device that changed, Claude looks at the event log and the automations that ran around that time and says which most likely did it, with the evidence.
 
@@ -57,7 +58,7 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 ## The event log and history
 
 - **Search the event log** by words, by plugin, by errors or warnings, or by time — including entries older than the Indigo window shows, because it reads the log files themselves.
-- **A device's history**, and **a variable's history**, from Indigo's SQL Logger, whether it uses SQLite (its standard database) or PostgreSQL. For a variable Claude can say how long each value held, which answers questions such as "how long was the heating on today".
+- **A device's history**, and **a variable's history**, from Indigo's SQL Logger, whether it uses SQLite (its standard database) or PostgreSQL. For a variable Claude can say how long each value held, which answers questions such as "how long was the heating on today". For a device Claude can ask for hourly or daily figures (the average, lowest, highest and last reading in each hour or day, and for a switch the share of the time it was on) instead of every row, and can list which states the SQL Logger keeps for it.
 
 ## Checking the system
 

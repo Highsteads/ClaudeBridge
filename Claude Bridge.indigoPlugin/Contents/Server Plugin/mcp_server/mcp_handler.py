@@ -1632,7 +1632,7 @@ class MCPHandler:
             try:
                 result, cache_hit = self.tool_cache.get_or_compute(
                     tool_name, tool_args, _compute, no_cache=no_cache,
-                    cache_ok=self._result_ok,
+                    cache_ok=self._storable,
                 )
             finally:
                 exec_lock.reset_caller(caller_token)
@@ -1848,6 +1848,22 @@ class MCPHandler:
                 },
             },
         }
+
+    @classmethod
+    def _storable(cls, result: Any) -> bool:
+        """May this result be kept in the read cache? Not an error, and not a
+        reply that says it was read live from Indigo (`read_live`): triggers,
+        schedules and control pages tell the plugin nothing when they change,
+        so a stored copy of such a search could be out of date."""
+        if not cls._result_ok(result):
+            return False
+        if isinstance(result, str) and '"read_live"' in result:
+            try:
+                obj = json.loads(result)
+            except (ValueError, TypeError):
+                return True
+            return not (isinstance(obj, dict) and obj.get("read_live"))
+        return True
 
     @staticmethod
     def _result_ok(result: Any) -> bool:
