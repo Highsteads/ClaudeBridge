@@ -59,17 +59,30 @@ CONDITION_TYPES: Dict[int, str] = {
 # Type 4 condition whose script has been emptied, which would otherwise read as
 # "unknown (type 4)".
 
-# VarState codes inside a Type 3 condition.
+# VarState codes inside a Type 3 condition, and DevComp codes inside a Type 7
+# condition. Both run in the order of the trigger change codes above (110-115):
+# true, false, equal, not equal, greater, less. 0 and 1 are seen in real
+# databases for both. DevComp 5 was seen once (12-12-2026), on a car battery
+# monitor's rule "voltage ... 12.3" that runs a low-battery warning, which only
+# "is less than" fits; it was labelled "numeric comparison against value"
+# before, and codes 2-4 read "unknown". 2-4, and 2-5 for a variable, follow
+# the order but have not been seen yet, so they say so.
 VAR_STATE_CODES: Dict[int, str] = {
     0: "variable is true",
     1: "variable is false",
+    2: "variable is equal to value (unverified)",
+    3: "variable is not equal to value (unverified)",
+    4: "variable is greater than value (unverified)",
+    5: "variable is less than value (unverified)",
 }
 
-# DevComp codes inside a Type 7 condition.
 DEV_COMP_CODES: Dict[int, str] = {
     0: "is on/true",
     1: "is off/false",
-    5: "numeric comparison against value",
+    2: "is equal to value (unverified)",
+    3: "is not equal to value (unverified)",
+    4: "is greater than value (unverified)",
+    5: "is less than value",
 }
 
 # TimeDateCompareOperator codes inside a Type 5 condition.

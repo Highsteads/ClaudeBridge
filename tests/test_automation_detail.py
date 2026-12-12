@@ -341,3 +341,30 @@ def test_only_a_schedule_is_looked_up_by_name(handler, monkeypatch):
     _eid, _record, why = handler._resolve_structure("trigger", 754025948)
     assert seen == [] and "may not be flushed yet" in why
 
+
+
+def test_rule_comparison_codes_are_named():
+    """Every device-state and variable rule code 0-5 has a name (12-12-2026: code 2,
+    is equal to, read "unknown", and code 5 read "numeric comparison against value")."""
+    for code in range(6):
+        dev = detail_renderer.render_condition(
+            {"Type": 7, "DevID": 0, "DevState": "voltage", "DevComp": code,
+             "DevValue": "12.3"}, _name_lookup, True)
+        var = detail_renderer.render_condition(
+            {"Type": 3, "VarID": 0, "VarState": code, "VarValue": "home"},
+            _name_lookup, True)
+        assert not dev["comparison"].startswith("unknown"), dev
+        assert not var["comparison"].startswith("unknown"), var
+        assert dev["comparison"].endswith(f"(code {code})")
+    less = detail_renderer.render_condition(
+        {"Type": 7, "DevID": 0, "DevState": "voltage", "DevComp": 5, "DevValue": "12.3"},
+        _name_lookup, True)
+    assert less["comparison"] == "is less than value (code 5)"
+    assert less["value"] == "12.3"
+    equal = detail_renderer.render_condition(
+        {"Type": 7, "DevID": 0, "DevState": "timerStatus", "DevComp": 2,
+         "DevValue": "inactive"}, _name_lookup, True)
+    assert equal["comparison"] == "is equal to value (unverified) (code 2)"
+    assert detail_renderer.render_condition(
+        {"Type": 7, "DevID": 0, "DevComp": 6}, _name_lookup, True)["comparison"] \
+        == "unknown (code 6)"
