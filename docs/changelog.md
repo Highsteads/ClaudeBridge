@@ -10,6 +10,10 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.13.2 (2026-12-13)
+- **Webhooks no longer send infinity.** A device state holding infinity or "not a number" went into the webhook body as a word JSON does not have, so a receiver could refuse the whole event. Those values are now sent as empty (`null`).
+- **A reading stuck at "not a number" no longer fires a webhook on every update.** It counted as changed each time, because such a value never equals itself.
+
 ### 3.13.1 (2026-12-12)
 - **Every rule comparison has a name.** `get_automation` read a device-state rule's "is equal to" as `unknown (code 2)` and called "is less than" a `numeric comparison against value`. Device-state and variable rules now name all six comparisons: is true, is false, is equal to, is not equal to, is greater than and is less than. Only true, false and (for a device) less than have been seen in a real database, so the other names say "(unverified)". The code number is still given beside each name.
 

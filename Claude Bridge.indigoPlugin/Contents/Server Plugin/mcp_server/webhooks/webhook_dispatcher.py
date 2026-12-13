@@ -43,6 +43,7 @@ import hmac
 import http.client
 import json
 import logging
+import math
 import queue
 import socket
 import ssl
@@ -73,6 +74,18 @@ def _blank_credential_keys(value: Any) -> Any:
                 for k, v in value.items()}
     if isinstance(value, list):
         return [_blank_credential_keys(v) for v in value]
+    return value
+
+
+def _finite_only(value: Any) -> Any:
+    """A copy with every infinity or NaN replaced by None. JSON has no word for
+    either, so a receiver that is not Python refuses the whole event."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite_only(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_only(v) for v in value]
     return value
 
 
@@ -371,7 +384,7 @@ class WebhookDispatcher:
         payload["state"] = _blank_credential_keys(payload.get("state") or {})
         if self._redact is not None:
             payload = self._redact(payload)
-        return payload
+        return _finite_only(payload)
 
     def _fail(self, sub: Any, error: str, http_status: Optional[int] = None) -> None:
         """Record one failed event and say so in the event log: a WARNING for

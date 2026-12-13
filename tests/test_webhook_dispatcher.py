@@ -195,3 +195,28 @@ def test_the_addresses_share_one_delivery_deadline(monkeypatch):
     assert [ip for ip, _ in tried] == ["192.0.2.1"]
     assert tried[0][1] <= 0.3                     # the connect had only the time left
     assert time.monotonic() - started < 1.0
+
+
+def test_infinity_and_nan_are_sent_as_null(capture_server):
+    captured, port = capture_server
+    allow = Allowlist.from_entries(["127.0.0.1/32"], http_entries=["127.0.0.1"])
+    d = WebhookDispatcher(allowlist_provider=lambda: allow)
+    d.start()
+    try:
+        sub = Subscription(webhook_url=f"http://127.0.0.1:{port}/hook",
+                           entity_type="device", entity_id=3)
+        ev = Event(event_type="device.state_changed", entity={"id": 3, "name": "W"},
+                   state={"changed": ["rain"], "old": {"rain": 1.5},
+                          "new": {"rain": float("inf"), "low": float("-inf"),
+                                  "list": [float("nan"), 2.0], "text": "inf", "on": True}})
+        d.dispatch(sub, ev)
+        assert _wait_for(lambda: "body" in captured), "event was not delivered"
+
+        def refuse(token):
+            raise AssertionError(f"body carries {token}, which is not JSON")
+        sent = json.loads(captured["body"], parse_constant=refuse)
+        assert sent["state"]["new"] == {"rain": None, "low": None, "list": [None, 2.0],
+                                        "text": "inf", "on": True}
+        assert sent["state"]["old"] == {"rain": 1.5}
+    finally:
+        d.stop()

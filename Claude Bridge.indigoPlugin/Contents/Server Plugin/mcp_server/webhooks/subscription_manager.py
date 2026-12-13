@@ -29,6 +29,14 @@ from .subscription_store import SubscriptionStore
 from .dwell_timer import DwellTimerQueue
 
 
+def _differs(old: Any, new: Any) -> bool:
+    """old != new, except that two NaN readings are the same reading. NaN never
+    equals itself, so such a state counted as changed on every device update."""
+    if old != old and new != new:
+        return False
+    return old != new
+
+
 class SubscriptionManager:
     """Thread-safe store + transition-detecting evaluator for subscriptions."""
 
@@ -351,9 +359,12 @@ class SubscriptionManager:
     @staticmethod
     def _device_changed(orig: Dict[str, Any], new: Dict[str, Any]) -> bool:
         for key in ("onState", "onOffState", "brightness", "brightnessLevel"):
-            if orig.get(key) != new.get(key):
+            if _differs(orig.get(key), new.get(key)):
                 return True
-        return orig.get("states", {}) != new.get("states", {})
+        o_states = orig.get("states", {}) or {}
+        n_states = new.get("states", {}) or {}
+        return (set(o_states) != set(n_states)
+                or any(_differs(o_states[k], n_states[k]) for k in o_states))
 
     @staticmethod
     def _changed_keys(orig: Dict[str, Any], new: Dict[str, Any],
@@ -361,12 +372,12 @@ class SubscriptionManager:
         changed = []
         for key in ("onState", "onOffState", "brightness", "brightnessLevel", "value",
                     *(extra or [])):
-            if key in new and key not in changed and orig.get(key) != new.get(key):
+            if key in new and key not in changed and _differs(orig.get(key), new.get(key)):
                 changed.append(key)
         o_states = orig.get("states", {}) or {}
         n_states = new.get("states", {}) or {}
         for key in set(o_states) | set(n_states):
-            if o_states.get(key) != n_states.get(key):
+            if _differs(o_states.get(key), n_states.get(key)):
                 changed.append(f"states.{key}")
         return changed
 
