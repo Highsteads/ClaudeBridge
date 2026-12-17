@@ -22,6 +22,7 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
 from ...common import plugin_actions
 from ...common.exec_lock import MAX_WAIT_SECONDS
 from ...common.indigo_plain import to_plain
+from ...external_tools.discovery import runs_provider_tools
 from ..base_handler import BaseToolHandler
 from .plugin_scanner import PluginScanner
 
@@ -291,6 +292,15 @@ class PluginControlHandler(BaseToolHandler):
                               f"source='{display_name}'.")
         return out
 
+    @staticmethod
+    def _is_a_tool(action_type_id: str, tools: List[str]) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "error": (f"'{action_type_id}' is how that plugin's own tools are run. "
+                      f"Call the tool itself, so its own checks apply."),
+            "tools": tools[:50],
+        }
+
     def execute_device_action(
         self,
         action_type_id: str,
@@ -366,12 +376,7 @@ class PluginControlHandler(BaseToolHandler):
             # would pass by the admin key and the confirm step those tools ask for.
             behind = self.provider_tools(plugin_id, action_type_id)
             if behind:
-                return {
-                    "success": False,
-                    "error": (f"'{action_type_id}' is how that plugin's own tools are run. "
-                              f"Call the tool itself, so its own checks apply."),
-                    "tools": behind[:50],
-                }
+                return self._is_a_tool(action_type_id, behind)
 
             # An earlier action to this plugin that overran its deadline may
             # still be blocked inside it; each retry would leave one more
@@ -403,6 +408,9 @@ class PluginControlHandler(BaseToolHandler):
                               f"id — a typo here looks identical to a stopped plugin."),
                     "suggestion": "Use list_plugins to see installed plugin ids",
                 }
+
+            if runs_provider_tools(plugin.pluginFolderPath, action_type_id):
+                return self._is_a_tool(action_type_id, [])
 
             if not plugin.isRunning():
                 return {

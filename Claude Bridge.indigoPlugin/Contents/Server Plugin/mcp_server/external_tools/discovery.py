@@ -15,11 +15,18 @@
 # Date:        07-12-2026
 # Version:     1.1
 
+import json
 import logging
 import os
 from typing import Iterable, List, Optional, Tuple
 
-from .manifest import MANIFEST_FILENAME, ManifestError, ProviderManifest, parse_manifest
+from .manifest import (
+    DEFAULT_INVOKE_ACTION_ID,
+    MANIFEST_FILENAME,
+    ManifestError,
+    ProviderManifest,
+    parse_manifest,
+)
 
 try:
     import indigo
@@ -101,6 +108,28 @@ def manifest_fingerprint(self_plugin_id: str = "", plugin_list=None) -> Tuple[Tu
             continue
         rows.append((path, int(st.st_mtime_ns), int(st.st_size)))
     return tuple(sorted(rows))
+
+
+def runs_provider_tools(plugin_folder_path: str, action_id: str) -> bool:
+    """Does this plugin's own manifest file name the action as how its tools are
+    run? Read from the bundle each time, accepted or not: a manifest refused at
+    the last scan, or newer than it, still says which action that is."""
+    path = manifest_path_for(str(plugin_folder_path or ""))
+    if not os.path.isfile(path):
+        return False
+    wanted = str(action_id or "").strip().casefold()
+    names = {DEFAULT_INVOKE_ACTION_ID.casefold()}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.loads(f.read(MAX_MANIFEST_BYTES))
+        tools = data.get("tools")
+        declared = [data.get("invoke_action_id")]
+        declared += [t.get("action_id") for t in (tools if isinstance(tools, list) else [])
+                     if isinstance(t, dict)]
+        names |= {a.strip().casefold() for a in declared if isinstance(a, str) and a.strip()}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass                                    # unreadable: the usual name is still refused
+    return wanted in names
 
 
 def provider_ids(manifests: Iterable[ProviderManifest]) -> List[str]:

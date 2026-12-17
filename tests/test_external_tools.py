@@ -415,8 +415,7 @@ def test_the_action_behind_a_tool_is_known_by_plugin_and_whatever_its_case(tmp_p
     bundle = _bundle(tmp_path, PID, _text())
     try:
         h.refresh_external_tools(plugin_list=[bundle])
-        behind = h.plugin_control_handler.provider_tools if hasattr(
-            h, "plugin_control_handler") else h._tools_behind_action
+        behind = h._tools_behind_action
         action = h.external_tools.manifests[0].tools[0].action_id
         assert "widgets_get_status" in behind(PID, action)
         assert "widgets_get_status" in behind(PID, f" {action.upper()} ")

@@ -103,3 +103,26 @@ def test_the_action_behind_a_plugins_own_tools_is_refused(rig, args):
     out = rig.call(action_type_id=" run_tool ", **args)
     assert out["success"] is False and out["tools"] == ["timers_start"]
     assert rig.calls == []
+
+
+@pytest.mark.parametrize("manifest, action, refused", [
+    ("{not json", "MCP_tool_invoke ", True),            # a manifest no scan would accept
+    ('{"invoke_action_id": "setTimer", "tools": 5}', "setTimer", True),
+    ('{"tools": [5, {"action_id": "setTimer"}]}', "setTimer", True),
+    ('{"tools": []}', "setTimer", False),
+])
+def test_a_manifest_no_scan_accepted_still_names_the_action(rig, manifest, action, refused):
+    folder = rig.xml.parent.parent / "Resources"
+    folder.mkdir()
+    (folder / "mcp-manifest.json").write_text(manifest, encoding="utf-8")
+    out = rig.call(action_type_id=action, device_id=482916031)
+    assert out["success"] is not refused and bool(rig.calls) is not refused
+
+
+def test_a_real_handler_knows_which_actions_carry_tools(tmp_path):
+    from mcp_server.mcp_handler import MCPHandler
+    h = MCPHandler(data_provider=MagicMock(), scopes_file=str(tmp_path / "scopes.json"))
+    try:
+        assert h.plugin_control_handler.provider_tools == h._tools_behind_action
+    finally:
+        h.stop()
