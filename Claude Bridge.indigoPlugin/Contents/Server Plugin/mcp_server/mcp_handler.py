@@ -275,7 +275,8 @@ class MCPHandler:
         )
         self.plugin_control_handler = PluginControlHandler(
             data_provider=self.data_provider,
-            logger=self.logger
+            logger=self.logger,
+            provider_tools=self._tools_behind_action
         )
         self.system_tools_handler = SystemToolsHandler(
             data_provider=self.data_provider,
@@ -2180,6 +2181,11 @@ class MCPHandler:
         }
 
     # ── Plugin-provided tools (v2.26.0) ─────────────────────────────────
+
+    def _tools_behind_action(self, plugin_id: str, action_id: str) -> list:
+        """The plugin-provided tools an action carries (see the manager)."""
+        manager = getattr(self, "external_tools", None)
+        return manager.tools_behind(plugin_id, action_id) if manager is not None else []
 
     def _external_writes_allowed(self) -> bool:
         """The Configure checkbox, read at every write call so a save applies

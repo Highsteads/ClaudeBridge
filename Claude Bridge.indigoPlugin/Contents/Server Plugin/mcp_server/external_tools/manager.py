@@ -122,6 +122,14 @@ class ExternalToolManager:
                 }
         return entries
 
+    def tools_behind(self, plugin_id: str, action_id: str) -> List[str]:
+        """The tool names that run through this action of this plugin, so that
+        running the action directly can be refused: it would pass by the admin
+        key and the confirm step its tools ask for."""
+        wanted = str(action_id or "").strip().casefold()
+        return [m.exposed_name(t) for m in self.manifests if m.plugin_id == plugin_id
+                for t in m.tools if t.action_id.strip().casefold() == wanted]
+
     def provider_ids(self) -> List[str]:
         return [m.plugin_id for m in self.manifests]
 

@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import indigo
@@ -92,7 +92,8 @@ class PluginControlHandler(BaseToolHandler):
     def __init__(
         self,
         data_provider: "IndigoDataProvider",
-        logger: Optional[logging.Logger] = None
+        logger: Optional[logging.Logger] = None,
+        provider_tools: Optional[Callable[[str, str], List[str]]] = None
     ):
         """
         Initialize the plugin control handler.
@@ -100,9 +101,12 @@ class PluginControlHandler(BaseToolHandler):
         Args:
             data_provider: Data provider instance
             logger: Logger instance
+            provider_tools: (plugin id, action id) -> the plugin-provided tools
+                that run through that action
         """
         super().__init__(tool_name="plugin_control", logger=logger)
         self.data_provider = data_provider
+        self.provider_tools = provider_tools or (lambda plugin_id, action_id: [])
         self.scanner = PluginScanner(logger or self.logger)
         self._plugin_cache = {}  # {cache_key: (timestamp, data)}
         # plugin id -> the overrun action still blocked inside that plugin
@@ -356,6 +360,17 @@ class PluginControlHandler(BaseToolHandler):
                     "error": ("execute_device_action refuses Claude Bridge's own actions: "
                               "they would run inside the plugin answering this request, "
                               "which then waits on itself. Use the matching tool instead."),
+                }
+
+            # The action a plugin's own MCP tools run through, run from here,
+            # would pass by the admin key and the confirm step those tools ask for.
+            behind = self.provider_tools(plugin_id, action_type_id)
+            if behind:
+                return {
+                    "success": False,
+                    "error": (f"'{action_type_id}' is how that plugin's own tools are run. "
+                              f"Call the tool itself, so its own checks apply."),
+                    "tools": behind[:50],
                 }
 
             # An earlier action to this plugin that overran its deadline may

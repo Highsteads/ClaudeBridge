@@ -55,6 +55,7 @@ The three most recent releases, word for word. Every release before these is in
 
 ### 3.14.0 (2026-12-17)
 - **Another plugin's tool can ask for an admin key.** A plugin that gives Claude its own tools could only ask for a read or a write key. With `"admin": true` in its manifest a tool is now offered to, and run for, an admin key alone, whether it reads or writes. Tools that do not ask are as they were. See [Letting your plugin add tools](https://highsteads.github.io/ClaudeBridge/providers.html).
+- **A plugin's tools can only be run as tools.** `execute_device_action` could run the hidden action behind another plugin's tools directly, which went round the confirm step those tools ask for. It now refuses that action and names the tools to call instead.
 
 ### 3.13.2 (2026-12-13)
 - **Webhooks no longer send infinity.** A device state holding infinity or "not a number" went into the webhook body as a word JSON does not have, so a receiver could refuse the whole event. Those values are now sent as empty (`null`).

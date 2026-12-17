@@ -410,6 +410,21 @@ def test_a_tool_that_asks_for_an_admin_key_is_for_an_admin_key_alone(tmp_path):
         h.refresh_external_tools(plugin_list=[])
 
 
+def test_the_action_behind_a_tool_is_known_by_plugin_and_whatever_its_case(tmp_path):
+    h = _handler(tmp_path)
+    bundle = _bundle(tmp_path, PID, _text())
+    try:
+        h.refresh_external_tools(plugin_list=[bundle])
+        behind = h.plugin_control_handler.provider_tools if hasattr(
+            h, "plugin_control_handler") else h._tools_behind_action
+        action = h.external_tools.manifests[0].tools[0].action_id
+        assert "widgets_get_status" in behind(PID, action)
+        assert "widgets_get_status" in behind(PID, f" {action.upper()} ")
+        assert behind(PID, "somethingElse") == [] and behind("com.other", action) == []
+    finally:
+        h.refresh_external_tools(plugin_list=[])
+
+
 def test_admin_must_be_true_or_false():
     text = json.loads(_text())
     text["tools"][0]["admin"] = "yes"

@@ -56,7 +56,9 @@ def rig(tmp_path, monkeypatch):
     fake.devices.__iter__ = lambda self: iter(devices.values())
     fake.server.getPlugin.side_effect = lambda pid: plugin
     monkeypatch.setattr(pch, "indigo", fake)
-    handler = PluginControlHandler(data_provider=MagicMock(), logger=logging.getLogger("t"))
+    handler = PluginControlHandler(
+        data_provider=MagicMock(), logger=logging.getLogger("t"),
+        provider_tools=lambda pid, aid: ["timers_start"] if (pid, aid) == (PID, "run_tool") else [])
 
     def call(**args):
         return dispatch_tool(tmp_path, "execute_device_action", args,
@@ -92,4 +94,12 @@ def test_an_unchecked_call_is_marked_unverified(rig):
 def test_an_unowned_device_without_plugin_id_is_pointed_at_plugin_id(rig):
     out = rig.call(action_type_id="anyRelay", device_id=482916033)
     assert out["success"] is False and "plugin_id" in out["error"]
+    assert rig.calls == []
+
+
+@pytest.mark.parametrize("args", [{"plugin_id": PID}, {"device_id": 482916031}])
+def test_the_action_behind_a_plugins_own_tools_is_refused(rig, args):
+    """Run directly it would pass by the admin key and the confirm step they ask for."""
+    out = rig.call(action_type_id=" run_tool ", **args)
+    assert out["success"] is False and out["tools"] == ["timers_start"]
     assert rig.calls == []
