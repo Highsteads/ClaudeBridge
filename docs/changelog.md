@@ -10,6 +10,9 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.14.0 (2026-12-17)
+- **Another plugin's tool can ask for an admin key.** A plugin that gives Claude its own tools could only ask for a read or a write key. With `"admin": true` in its manifest a tool is now offered to, and run for, an admin key alone, whether it reads or writes. Tools that do not ask are as they were. See [Letting your plugin add tools](https://highsteads.github.io/ClaudeBridge/providers.html).
+
 ### 3.13.2 (2026-12-13)
 - **Webhooks no longer send infinity.** A device state holding infinity or "not a number" went into the webhook body as a word JSON does not have, so a receiver could refuse the whole event. Those values are now sent as empty (`null`).
 - **A reading stuck at "not a number" no longer fires a webhook on every update.** It counted as changed each time, because such a value never equals itself.

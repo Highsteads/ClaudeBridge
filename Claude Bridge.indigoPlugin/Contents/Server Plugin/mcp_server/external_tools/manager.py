@@ -118,6 +118,7 @@ class ExternalToolManager:
                     "write":             tool.write,
                     "confirm":           tool.confirm,
                     "destructive":       tool.destructive,
+                    "admin":             tool.admin,
                 }
         return entries
 
@@ -132,6 +133,8 @@ class ExternalToolManager:
                          f"{len(m.tools)} tool(s), manifest {m.path}")
             for t in m.tools:
                 kind = "write, destructive" if t.destructive else ("write" if t.write else "read")
+                if t.admin:
+                    kind += ", admin key"
                 lines.append(f"    {m.exposed_name(t)}  [{kind}, "
                              f"{t.timeout_seconds}s]")
         for pid in self.rejected:

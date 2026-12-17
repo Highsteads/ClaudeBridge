@@ -53,6 +53,9 @@ class ExternalTool:
     # delete gate (confirm=true AND the delete setting), as a built-in
     # delete does. Only a write tool can be destructive.
     destructive: bool = False
+    # The provider asks that only an admin key may call it, for a tool that can
+    # change what the house does by itself, or show what may hold a password.
+    admin: bool = False
 
 
 @dataclass
@@ -178,6 +181,9 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
         destructive = raw.get("destructive", False)
         if not isinstance(destructive, bool):
             raise ManifestError(f"tools[{i}].destructive must be true or false")
+        admin = raw.get("admin", False)
+        if not isinstance(admin, bool):
+            raise ManifestError(f"tools[{i}].admin must be true or false")
         if destructive and not write:
             raise ManifestError(f"tools[{i}] is destructive, so it must also be a write tool "
                                 f"(write: true)")
@@ -203,6 +209,7 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
             action_id=action_id,
             confirm=confirm,
             destructive=destructive,
+            admin=admin,
         ))
 
     return ProviderManifest(plugin_id=plugin_id, display_name=display_name,

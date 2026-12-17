@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 # Filename:    plugin.py
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
-# Author:      CliveS & Claude Opus 5.5
-# Date:        13-12-2026
-# Version:     3.13.2
+# Author:      CliveS & Claude Fable 5.2
+# Date:        17-12-2026
+# Version:     3.14.0
 
 try:
     import indigo

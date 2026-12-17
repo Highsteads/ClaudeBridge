@@ -2200,7 +2200,8 @@ class MCPHandler:
             delete_gate.unregister_dynamic_destructive(old_names)
             new_tools = {n: t for n, t in self._tools.items() if not t.get("external_provider")}
             for name, entry in entries.items():
-                register_dynamic_scope(name, "write" if entry.get("write") else "read")
+                register_dynamic_scope(name, "admin" if entry.get("admin") else
+                                       "write" if entry.get("write") else "read")
                 if entry.get("destructive"):
                     delete_gate.register_dynamic_destructive(name)
                 new_tools[name] = entry

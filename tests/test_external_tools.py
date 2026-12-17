@@ -212,8 +212,8 @@ def test_entries_are_prefixed_shaped_like_builtins_and_credited(tmp_path):
     assert set(entries) == {"widgets_get_status", "widgets_set_mode"}
     e = entries["widgets_get_status"]
     assert set(e) == {"description", "inputSchema", "function", "external_provider", "write",
-                      "confirm", "destructive"}
-    assert e["confirm"] is False
+                      "confirm", "destructive", "admin"}
+    assert e["confirm"] is False and e["admin"] is False
     assert e["description"].endswith("[provided by the Widgets plugin]")
     assert e["inputSchema"] == MANIFEST["tools"][0]["inputSchema"]
     assert e["external_provider"] == PID and e["write"] is False
@@ -381,6 +381,40 @@ def _handler(tmp_path, plugin_obj=None, get_plugin=None):
     h._external_fingerprint = None
     h._external_checked_at  = 0.0
     return h
+
+
+def test_a_tool_that_asks_for_an_admin_key_is_for_an_admin_key_alone(tmp_path):
+    """Read or write, and refused before the plugin hears of it."""
+    plugin = FakePlugin(reply=json.dumps({"status": "ok", "result": {}}))
+    h = _handler(tmp_path, get_plugin=lambda pid: plugin)
+    scopes = tmp_path / "scopes.json"
+    scopes.write_text(json.dumps({"tokens": {
+        "r": {"name": "reader", "scopes": ["read"]},
+        "w": {"name": "writer", "scopes": ["read", "write"]},
+        "a": {"name": "admin", "scopes": ["read", "write", "admin"]}}}), encoding="utf-8")
+    h.scope_manager = ScopeManager(scopes_file=str(scopes), logger=_LOGGER)
+    text = json.loads(_text())
+    text["tools"][0]["admin"] = text["tools"][1]["admin"] = True
+    bundle = _bundle(tmp_path, PID, json.dumps(text))
+    try:
+        h.refresh_external_tools(plugin_list=[bundle])
+        assert [sm.required_scope_for(n) for n in ("widgets_get_status", "widgets_set_mode")] == [
+            "admin", "admin"]
+        for key, allowed in (("r", False), ("w", False), ("a", True)):
+            plugin.calls.clear()
+            reply = h._handle_tools_call(1, {"name": "widgets_get_status", "arguments": {}},
+                                         headers={"authorization": f"Bearer {key}"})
+            assert bool(plugin.calls) is allowed, (key, reply)
+        assert any("[write, admin key" in line for line in h.external_tools.summary())
+    finally:
+        h.refresh_external_tools(plugin_list=[])
+
+
+def test_admin_must_be_true_or_false():
+    text = json.loads(_text())
+    text["tools"][0]["admin"] = "yes"
+    with pytest.raises(ManifestError, match="admin must be true or false"):
+        parse_manifest(json.dumps(text), PID)
 
 
 def test_refresh_registers_lists_dispatches_and_forgets(tmp_path):

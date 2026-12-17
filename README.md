@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.13.2
+**Version:** 3.14.0
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,23 +53,15 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.14.0 (2026-12-17)
+- **Another plugin's tool can ask for an admin key.** A plugin that gives Claude its own tools could only ask for a read or a write key. With `"admin": true` in its manifest a tool is now offered to, and run for, an admin key alone, whether it reads or writes. Tools that do not ask are as they were. See [Letting your plugin add tools](https://highsteads.github.io/ClaudeBridge/providers.html).
+
 ### 3.13.2 (2026-12-13)
 - **Webhooks no longer send infinity.** A device state holding infinity or "not a number" went into the webhook body as a word JSON does not have, so a receiver could refuse the whole event. Those values are now sent as empty (`null`).
 - **A reading stuck at "not a number" no longer fires a webhook on every update.** It counted as changed each time, because such a value never equals itself.
 
 ### 3.13.1 (2026-12-12)
 - **Every rule comparison has a name.** `get_automation` read a device-state rule's "is equal to" as `unknown (code 2)` and called "is less than" a `numeric comparison against value`. Device-state and variable rules now name all six comparisons: is true, is false, is equal to, is not equal to, is greater than and is less than. Only true, false and (for a device) less than have been seen in a real database, so the other names say "(unverified)". The code number is still given beside each name.
-
-### 3.13.0 (2026-12-10)
-Five things that other Indigo AI tools offered and Claude Bridge did not.
-
-- **Copy a trigger.** `duplicate` now copies triggers as well as devices, schedules and action groups. A copied trigger or schedule is switched off the moment it is made, and the reply reads that back, so the copy does not run alongside its original. If the server will not switch it off, the reply says so and gives the copy's id. A trigger copy watches the same event until `update_automation` points it somewhere else.
-- **A copy that reaches a door asks first.** `duplicate` now goes through the confirm step. Copying a trigger, schedule or action group that would be held if it ran (because it reaches a lock, a door or a device on your list) is held, and so is copying a held device, because the copy has a new id that is not on your list. It was listed as not covered before.
-- **File schedules and action groups.** `move_to_folder` now moves schedules and action groups too, refuses a folder of another kind, and reads the folder back. Triggers, schedules and action groups can be named by their exact name in `duplicate` and `move_to_folder`; a name two of them share is refused with both ids.
-- **Search triggers, schedules and control pages.** `search_entities` takes `trigger`, `schedule` and `control_page` in `entity_types` and finds them by name and description, read from Indigo for each search and never cached, so a rename shows at once. A search that does not ask for them works as before.
-- **Device history by the hour or the day.** `device_history` takes `bucket_minutes` (5 minutes up to a day, lined up with the clock; at most 500 buckets and 1,500 figures a reply) and gives, for up to six columns, the average, lowest, highest and last value in each bucket, and how many times it was written. The average is weighted by how long each value was held, and for an on/off column it is the share of the time it was on. Time before a column's first known value, or under a value that is not a number, counts as unknown, not guessed. A text state whose every value is a number is read as a number. `list_columns` (or `columns="?"`) lists a device's columns and their kind without reading any rows. Both work the same way on SQLite and PostgreSQL, and read only by row number, as the other history reads do.
-
-Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new arguments.
 
 ## Authors & licence
 
