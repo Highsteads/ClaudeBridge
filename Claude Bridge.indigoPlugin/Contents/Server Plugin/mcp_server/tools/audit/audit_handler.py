@@ -44,7 +44,7 @@ def _safe_len(collection) -> Optional[int]:
 def _exists_directly(iid: int) -> bool:
     """True when Indigo has a device or variable with this id, asked directly.
     Iterating indigo.devices skips a device whose config was never saved
-    (measured under Indigo 26-08-2026, unverified under Woad), so a script
+    (measured on Indigo 2025.2, 26-08-2026), so a script
     naming one was reported as an orphaned reference."""
     for coll in (indigo.devices, indigo.variables):
         try:

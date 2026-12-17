@@ -8,7 +8,7 @@
 #              08/09-10-2026 by the Conformance probes). The delete tools list
 #              the watching triggers before the gate lets the delete through,
 #              and read back afterwards which automations really went.
-#              Whether Woad does the same is not measured, which is why the
+#              Whether later versions do the same is not measured, which is why the
 #              reply reports what is gone rather than what should be.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
