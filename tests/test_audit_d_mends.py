@@ -97,7 +97,7 @@ def test_a_url_password_is_masked_whole(url, masked):
 
 
 @pytest.mark.parametrize("url", [
-    "https://maps.example.com/@54.88,-1.81,15z", "https://medium.com/@user:abc/post",
+    "https://maps.example.com/@51.48,0.00,15z", "https://medium.com/@user:abc/post",
     "mailto:someone@example.com", "mqtt://broker.local:1883",
     "http://host:8080/path?email=a@example.com", "http://[::1]:8080/@x",
 ])
