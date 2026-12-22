@@ -278,7 +278,8 @@ class MCPHandler:
         self.plugin_control_handler = PluginControlHandler(
             data_provider=self.data_provider,
             logger=self.logger,
-            provider_tools=self._tools_behind_action
+            provider_tools=self._tools_behind_action,
+            late_outcome_listener=self._on_external_call_finished,
         )
         self.system_tools_handler = SystemToolsHandler(
             data_provider=self.data_provider,
@@ -314,7 +315,8 @@ class MCPHandler:
         )
         self.plugin_dev_tools_handler = PluginDevToolsHandler(
             data_provider=self.data_provider,
-            logger=self.logger
+            logger=self.logger,
+            restarter=self.plugin_control_handler.restart_plugin,
         )
         # Read-only view of the .indiDb for action steps / conditions the
         # IOM never exposes. The lambda defers getDbFilePath() to first use
@@ -335,9 +337,11 @@ class MCPHandler:
             detail_handler=self.automation_detail_handler,
             structure_store=self.indidb_store,
             page_reader=self.extended_tools_handler._control_page_elements,
-            history_reader=lambda did, hours, columns: (
-                self.plugin_dev_tools_handler.device_history(
-                    did, hours=hours, limit=5000, columns=columns)),
+            history_reader=lambda did, hours, columns, seconds=None: (
+                self.plugin_dev_tools_handler.history_rows(did, hours, columns, seconds)),
+            column_reader=lambda did: self.plugin_dev_tools_handler.device_history(
+                did, list_columns=True),
+            change_log_reader=getattr(getattr(self, "change_log", None), "read", None),
             logger=self.logger,
         )
 
@@ -380,7 +384,8 @@ class MCPHandler:
 
     def _on_external_call_finished(self, *, tool: str, call_id: str, ok: bool,
                                    error: Optional[str], seconds: float) -> None:
-        """A plugin-provided tool call whose reply went back as "running" has
+        """A plugin-provided tool call, or a plugin action run by
+        execute_device_action, whose reply went back as "running" has
         landed: drop cached reads (it may have changed something) and record
         its end in the change log, as for a background job."""
         try:
@@ -1647,14 +1652,18 @@ class MCPHandler:
             # "hit" for the full TTL). cache_ok gates storage on a healthy result.
             # The key making the call, so a background job it starts belongs
             # to it, and only it can collect the job's result.
-            from .common import exec_lock
+            from .common import exec_lock, text_filter
             caller_token = exec_lock.set_caller(bearer)
+            # What a text search must hide from this key (none for admin).
+            hide_token = text_filter.set_secrets(
+                None if "admin" in scopes else lambda: self._get_secret_redactor().load())
             try:
                 result, cache_hit = self.tool_cache.get_or_compute(
                     tool_name, tool_args, _compute, no_cache=no_cache,
                     cache_ok=self._storable,
                 )
             finally:
+                text_filter.reset_secrets(hide_token)
                 exec_lock.reset_caller(caller_token)
             if target is not None and target.match:
                 note = dict(target.match)

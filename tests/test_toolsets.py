@@ -436,7 +436,8 @@ def test_energy_history_routes_and_refuses():
 
 def test_server_info_assembles_one_reply_and_guards_a_missing_reflector():
     st = Recorder({
-        "get_indigo_paths": {"success": True, "paths": {"install_folder": "/x"}},
+        "get_indigo_paths": {"success": True, "paths": {"install_folder": "/x"},
+                             "errors": {"history_db": "none there"}},
         "get_reflector_url": {"success": True, "configured": False, "url": ""},
         "get_reflector_status": {"success": False, "error": "no reflector"},
     })
@@ -452,7 +453,8 @@ def test_server_info_assembles_one_reply_and_guards_a_missing_reflector():
     assert out["paths"] == {"install_folder": "/x"}
     assert out["web_server_url"] == "http://localhost:8176"
     assert out["reflector"] == {"url": None, "status": None}
-    assert out["errors"] == {"reflector_status": "no reflector"}
+    assert out["errors"] == {"reflector_status": "no reflector",
+                             "paths.history_db": "none there"}
     assert out["location"] == {"latitude": 54.9, "longitude": -1.8}
     assert out["sun"]["sunrise"].startswith("2026-09-23T06")
     assert ("calculate_sunrise", ("2026-09-23",), {}) in ext.calls
@@ -555,7 +557,7 @@ def test_get_plugin_status_reports_running_from_the_real_handler(monkeypatch):
     """get_plugin_status absorbed get_plugin_by_id: it must still say `running`."""
     from mcp_server.tools.plugin_control import plugin_control_handler as pch
     handler = pch.PluginControlHandler(data_provider=None, logger=logging.getLogger("t"))
-    handler._get_cached_plugins = lambda include_disabled: [
+    handler._scan_plugins = lambda include_disabled: [
         {"id": "com.example.widgets", "name": "Widgets", "version": "1.2", "path": "/p"}]
     fake = SimpleNamespace(isEnabled=lambda: True, isRunning=lambda: False,
                            pluginDisplayName="Widgets")

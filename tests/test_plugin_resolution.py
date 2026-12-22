@@ -17,7 +17,6 @@ import pytest
 
 from mcp_server.tools.audit import audit_handler as ah
 from mcp_server.tools.base_handler import BaseToolHandler, CallerError
-from mcp_server.tools.plugin_control import plugin_control_handler as pch
 from mcp_server.tools.plugin_control.plugin_scanner import PluginScanner
 from mcp_server.tools.plugin_dev_tools import plugin_dev_tools_handler as pdt
 
@@ -69,12 +68,6 @@ def test_outcome_levels(caplog):
         h.log_tool_outcome("refused", False)
         h.log_tool_outcome("caller code", False, level=logging.DEBUG)
     assert [r.levelname for r in caplog.records] == ["DEBUG", "WARNING", "DEBUG"]
-
-
-@pytest.mark.parametrize("key, secret", [("userPin", True), ("code", True), ("password", True),
-                                         ("apiKey", True), ("brightness", False), ("zone", False)])
-def test_secret_props_are_masked(key, secret):
-    assert pch._is_secret_prop(key) is secret
 
 
 @pytest.mark.parametrize("attrs, stype", [('', ''), (' type="module"', 'module'),

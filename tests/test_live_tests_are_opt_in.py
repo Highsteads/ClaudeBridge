@@ -98,7 +98,7 @@ _PROBE = "CB_HOUSE_GUARD_PROBE"
 _MISSING = "cb-house-guard-probe-does-not-exist"
 
 
-@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite"])
+@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite", "sqlite address"])
 def test_house_guard_probe(how):
     """Run only inside the child pytest below, where it must FAIL."""
     if os.environ.get(_PROBE) != how:
@@ -113,14 +113,18 @@ def test_house_guard_probe(how):
         elif how == "glob":
             import glob
             glob.glob(os.path.join(target, "*.indiDb"))
-        else:
+        elif how == "sqlite":
             import sqlite3
             sqlite3.connect(f"file:{target}?mode=ro", uri=True).close()
+        else:
+            import pathlib
+            import sqlite3
+            sqlite3.connect(pathlib.Path(target).as_uri() + "?mode=ro", uri=True).close()
     except Exception:
         pass
 
 
-@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite"])
+@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite", "sqlite address"])
 def test_a_test_that_reads_the_house_fails(how):
     env = _env_without_switch()
     env[_PROBE] = how

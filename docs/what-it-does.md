@@ -23,15 +23,15 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 
 ## Heating
 
-- **Every thermostat and radiator valve at a glance**, with setpoints, temperatures and modes.
+- **Every thermostat and radiator valve at a glance**, with its mode, setpoints, temperatures and whether it is heating, in the units Indigo shows.
 - **Change a thermostat** — set a temperature, step it up or down, and change the heating, cooling and fan modes, in any combination in one request. It works with any Indigo thermostat, including Evohome, RAMSES and Z-Wave ones.
 
 ## The whole house
 
-- **A summary of the house** — every device grouped by type, key variables, alerts such as errors and low batteries, and how many automations you have.
-- **What is open and moving** — open doors and windows, active motion, and leak, smoke and carbon monoxide alarms.
+- **A summary of the house** — alarms, errors and low batteries first, then what is open, unlocked or left on, key variables, and how many devices and automations you have. It names only the devices worth a mention, and says how many it left out. Ask for every device and you get the full list.
+- **What is open, unlocked and moving** — doors, windows, locks, motion, presence, and leak, smoke and carbon monoxide alarms, with how many of each were looked at. A sensor that is disabled, in error or not answering is named as not known, never counted as shut. A garage door that reports its own state speaks for the sensors it uses, and the door of a washing machine or dishwasher is left out. If a sensor reads "on" when shut, list it in the [settings](configuration.md).
 - **A written report** of the house, which Claude can show you as it stands, covering energy, heating, security, devices, alerts and automations.
-- **Energy**, if you use my Sigenergy Energy Manager plugin — the battery, solar and grid right now, day-by-day totals, and one period compared with another.
+- **Energy**, if you use my Sigenergy Energy Manager plugin — the battery, solar and grid right now (or the last known figures and their time, when the inverter is not answering), day-by-day totals, and one period compared with another. Without that plugin Claude can still read a meter's or smart plug's own figures from the device's history.
 
 ## Variables, action groups, triggers and schedules
 
@@ -58,7 +58,7 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 ## The event log and history
 
 - **Search the event log** by words, by plugin, by errors or warnings, or by time — including entries older than the Indigo window shows, because it reads the log files themselves.
-- **A device's history**, and **a variable's history**, from Indigo's SQL Logger, whether it uses SQLite (its standard database) or PostgreSQL. For a variable Claude can say how long each value held, which answers questions such as "how long was the heating on today". For a device Claude can ask for hourly or daily figures (the average, lowest, highest and last reading in each hour or day, and for a switch the share of the time it was on) instead of every row, and can list which states the SQL Logger keeps for it.
+- **A device's history**, and **a variable's history**, from Indigo's SQL Logger, whether it uses SQLite (its standard database) or PostgreSQL. For a variable Claude can say how long each value held, which answers questions such as "how long was the heating on today". For a device Claude can ask for hourly or daily figures (the average, lowest, highest and last reading in each hour or day, and for a switch the share of the time it was on) instead of every row, and can list which states the SQL Logger keeps for it. Either can be read for a stretch you choose, such as Tuesday from 6pm to 9pm, and when nothing changed in it Claude is told what the value was beforehand. One question covers at most 31 days.
 
 ## Checking the system
 

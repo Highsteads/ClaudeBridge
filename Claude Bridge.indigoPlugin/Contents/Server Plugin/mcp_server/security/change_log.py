@@ -367,24 +367,33 @@ class ChangeLog:
 
     def read(self, *, limit: int = 20, since: Optional[str] = None,
              tool: Optional[str] = None, key: Optional[str] = None,
-             outcome: Optional[str] = None) -> Dict[str, Any]:
+             outcome: Optional[str] = None, until: Optional[str] = None,
+             keep: Optional[Callable[[Dict[str, Any]], bool]] = None) -> Dict[str, Any]:
         """One page of the log (see _search), and under files_not_read the
         names of any other changes-*.jsonl files in the folder."""
-        found = self._search(limit=limit, since=since, tool=tool, key=key, outcome=outcome)
+        found = self._search(limit=limit, since=since, tool=tool, key=key, outcome=outcome,
+                             until=until, keep=keep)
         others = self.files_passed_over()
         if others:
             found["files_not_read"] = others
         return found
 
     def _search(self, *, limit: int, since: Optional[str], tool: Optional[str],
-                key: Optional[str], outcome: Optional[str]) -> Dict[str, Any]:
+                key: Optional[str], outcome: Optional[str], until: Optional[str],
+                keep: Optional[Callable[[Dict[str, Any]], bool]]) -> Dict[str, Any]:
         """Newest first. `since` is a date or date-time in ISO form; the
         filters match exactly, ignoring case. Reads files newest first and
         stops as soon as it has `limit` matches, or after MAX_LINES_SCANNED
         lines or MAX_FILES_SCANNED files, when `scan_limit_reached` is set:
-        it runs on the web server's request thread."""
-        limit = max(1, min(int(limit), 500))
+        it runs on the web server's request thread. `read_back_to` then gives the
+        time of the oldest entry it reached.
+
+        until and keep are for this plugin's own use, by the search for what
+        changed a device: leave out entries newer than `until`, and those that
+        `keep` turns down, so that one read covers a busy stretch of time."""
+        limit = max(1, min(int(limit), MAX_LINES_SCANNED if keep else 500))
         since_dt = _parse_since(since)
+        until_dt = _parse_since(until)
         # Files are named by LOCAL month, so compare in local time: an
         # offset ahead of local time would otherwise skip last month's file.
         since_month = None
@@ -397,10 +406,12 @@ class ChangeLog:
         found: List[Dict[str, Any]] = []
         skipped = 0
         scanned = 0
+        reached = None
 
         def _stop() -> Dict[str, Any]:
             return {"entries": found, "more": False, "unreadable_lines": skipped,
-                    "scan_limit_reached": True, "lines_scanned": scanned}
+                    "scan_limit_reached": True, "lines_scanned": scanned,
+                    "read_back_to": reached}
 
         for files_read, path in enumerate(reversed(self.files())):
             if since_month is not None and _month_of(path) < since_month:
@@ -413,6 +424,9 @@ class ChangeLog:
                 scanned += 1
                 if entry is None:
                     skipped += 1
+                    continue
+                reached = entry.get("time") or reached
+                if until_dt is not None and _entry_time(entry) > until_dt:
                     continue
                 if since_dt is not None and _entry_time(entry) < since_dt:
                     # Entries are written in close to time order and read
@@ -433,6 +447,8 @@ class ChangeLog:
                 if want_key and str(entry.get("key", "")).lower() != want_key:
                     continue
                 if want_outcome and str(entry.get("outcome", "")).lower() != want_outcome:
+                    continue
+                if keep is not None and not keep(entry):
                     continue
                 if len(found) == limit:         # one past the page: there is more
                     return {"entries": found, "more": True, "unreadable_lines": skipped}

@@ -36,7 +36,7 @@ with no live server.
 
 import os
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 # Field types that carry no value — they are layout, not input. Reporting them
 # as accepted props would send a caller looking for a "separator" to fill in.
@@ -61,7 +61,7 @@ def actions_xml_path(plugin_folder_path: str) -> str:
     return os.path.join(plugin_folder_path, ACTIONS_XML_RELPATH)
 
 
-def parse_actions_xml(xml_text: str) -> Dict[str, Dict[str, Any]]:
+def parse_actions_xml(xml_text: Union[str, bytes]) -> Dict[str, Dict[str, Any]]:
     """Return {action_id: {name, device_action, fields, callback, ui_path}}.
 
     `device_action` is True when the <Action> carries a `deviceFilter`, which
@@ -202,11 +202,12 @@ def read_plugin_actions(plugin_folder_path: str) -> Dict[str, Any]:
         return {"available": False, "actions": {}, "path": path,
                 "reason": "the plugin declares no Actions.xml"}
     try:
-        # Indigo's embedded Python defaults open() to ASCII — be explicit, or a
-        # plugin whose action names carry an accent raises UnicodeDecodeError.
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-        return {"available": True, "actions": parse_actions_xml(text), "path": path,
+        # Bytes, not text: the parser then reads the file in the encoding its
+        # own first line declares. Decoding it as UTF-8 here made an older
+        # plugin's ISO-8859-1 file unreadable, and its actions went unchecked.
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        return {"available": True, "actions": parse_actions_xml(raw), "path": path,
                 "reason": ""}
     except ET.ParseError as exc:
         return {"available": False, "actions": {}, "path": path,

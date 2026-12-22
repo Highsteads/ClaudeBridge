@@ -10,6 +10,7 @@
 # Date:        22-12-2026
 # Version:     1.0
 
+import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -177,6 +178,29 @@ def test_the_plugins_own_actions_that_only_write_states_are_not_held(
     structure(LAMP_GROUP, {"Class": 999, "PluginID": plugin_id or VIRTUAL,
                            "TypeIdPlugin": action, "DeviceID": FRONT})
     assert _held(_call(h, "action_execute_group", {"action_group_id": LAMP_GROUP})) is held
+
+
+@pytest.mark.parametrize("said,held", [
+    ("Virtual Devices", False), ("virtual devices", False), ("Example", True)])
+def test_a_plugin_given_by_name_is_judged_by_its_id(tmp_path, add, said, held):
+    """The confirm step and the tool must mean the same plugin, or a name
+    would be judged as one plugin and sent to another."""
+    add(FRONT, "Virtual", onActionGroup=str(GARAGE_GROUP), deviceList=[LOCK])
+    h = _handler(tmp_path)
+    assert _held(_plugin_action(h, FRONT, "setVirtualDeviceState", said)) is held
+    if not held:
+        name, args, kwargs = h.calls[-1]
+        assert name == "execute_device_action" and VIRTUAL in (*args, *kwargs.values())
+
+
+def test_a_plugin_name_that_two_share_is_refused_before_the_confirm_step(tmp_path, monkeypatch):
+    h = _handler(tmp_path)
+    monkeypatch.setattr(type(h.plugin_control_handler), "_scan_plugins", staticmethod(
+        lambda include_disabled: [{"id": "com.example.a", "name": "Gate"},
+                                  {"id": "com.example.b", "name": "gate"}]))
+    body = _payload(_call(h, "execute_device_action", {"plugin_id": "GATE", "action_type_id": "go"}))
+    assert body["success"] is False and "confirmationRequired" not in body
+    assert "com.example.a" in body["error"] and "com.example.b" in body["error"]
 
 
 def test_a_listed_virtual_device_is_held_for_a_state_only_action_too(tmp_path, add):
@@ -763,11 +787,21 @@ def test_other_devices_and_plugin_files_holding_json_or_keys_are_found(tmp_path)
 # ── explain_device_changes' watched devices ──────────────────────────────────
 
 def _watch(cmap, monkeypatch, props):
-    monkeypatch.setattr(cmap, "_record", lambda kind, eid: {"Class": 598, "MetaProps": props})
+    """The devices compared with the changes for one hidden trigger, on an
+    event with these settings, and what was said about them."""
+    from mcp_server.tools.automation_detail import change_engine
+    lookup = cmap.detail._lookup_name
+    monkeypatch.setattr(cmap, "_controllers", lambda did, unreadable=None: [
+        {"entity_type": "trigger", "id": 1, "name": "T", "how": "plugin action setting",
+         "enabled": True}])
+    monkeypatch.setattr(cmap, "_record", lambda kind, eid: {
+        "Class": 598, "MetaProps": props, "Stealth": True})
     monkeypatch.setattr(cmap.detail, "_lookup_name", lambda kind, eid: f"S{eid}")
-    notes = []
-    out = cmap._watched_sources([{"entity_type": "trigger", "id": 1, "name": "T"}], 9, notes)
-    return [w["device_id"] for w in out], notes
+    inquiry = change_engine.DeviceInquiry(
+        cmap, 9, "Nine", datetime.datetime.now() - datetime.timedelta(hours=1))
+    monkeypatch.setattr(cmap.detail, "_lookup_name", lookup)
+    return ([w["device_id"] for w in inquiry.watchers],
+            [n for n in inquiry.notes if "watch" in n])
 
 
 def test_a_quoted_device_is_not_watched_and_the_limit_is_said(rig, monkeypatch):
@@ -778,7 +812,8 @@ def test_a_quoted_device_is_not_watched_and_the_limit_is_said(rig, monkeypatch):
     ids, notes = _watch(cmap, monkeypatch, {"x": twelve})
     assert len(ids) == 12 and notes == []
     ids, notes = _watch(cmap, monkeypatch, {"x": f"{twelve},{DEV_LAMP}"})
-    assert len(ids) == 12 and "more than 12 devices" in notes[0]
+    assert len(ids) == 12 and "watch 13 devices" in notes[0] and "first 12" in notes[0]
+    assert "may have no cause shown" in notes[0]
 
 
 def test_the_reason_reads_as_one_sentence():

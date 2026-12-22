@@ -74,6 +74,26 @@ def decode_script_link(link_b64: Any) -> Optional[str]:
         return None
 
 
+# A quoted name ending in .py, in a script that runs what it opens.
+_PY_NAME_RE  = re.compile(r"""["']([^"'\n]*\.py)["']""")
+_RUNS_ONE_RE = re.compile(r"\b(?:exec|execfile|runpy|run_path|subprocess|popen|os\.system|"
+                          r"spec_from_file_location)\b", re.IGNORECASE)
+
+
+def files_run_by(step: Dict[str, Any]) -> List[str]:
+    """The .py files a script step runs: the linked one, or those its embedded
+    script opens and runs itself, as exec(open(".../X.py").read()) does. The
+    second is found by reading the text, so it is a likelihood."""
+    if step.get("ScriptUseLink"):
+        path = decode_script_link(step.get("ScriptLink2"))
+        return [path] if path else []
+    source = step.get("ScriptSource")
+    if not isinstance(source, str):
+        return []
+    code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+    return list(dict.fromkeys(_PY_NAME_RE.findall(code))) if _RUNS_ONE_RE.search(code) else []
+
+
 # ── Embedded scripts ──────────────────────────────────────────────────────────
 
 # Ceiling on how much embedded source one rendered script may carry. An action

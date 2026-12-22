@@ -11,6 +11,7 @@ Both are reached through the energy_history tool:
 
 import json
 import logging
+import math
 import os
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -35,6 +36,45 @@ def _clamp(value: Any, default: int, lo: int, hi: int) -> int:
         return default
 
 
+def _differs(asked: Any, used: int) -> bool:
+    """Whether a number the caller gave is not the one that was used."""
+    try:
+        return float(asked) != used
+    except (TypeError, ValueError):
+        return True
+
+
+def _figure(value: Any) -> Optional[float]:
+    """A stored figure as a float; None for anything that is not one, so a gap
+    is never counted and a reply never carries a number JSON cannot hold."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _no_record() -> Dict[str, Any]:
+    """The refusal both tools give when there is no daily record to read. That
+    the house does not have the plugin, and that the plugin has not written its
+    first day yet, are different answers."""
+    try:
+        installed = bool(indigo.server.getPlugin(SIGEN_PLUGIN_ID).isInstalled())
+    except Exception:
+        installed = None
+    if installed:
+        why = ("SigenEnergyManager is installed but has not recorded a day yet: it writes its "
+               "first daily record (daily_history.json) at midnight.")
+    else:
+        why = ("SigenEnergyManager is not installed here, so there is no daily record to read. "
+               if installed is False else
+               "There is no daily record to read (daily_history.json), and whether "
+               "SigenEnergyManager is installed could not be checked. ")
+        why += ("energy_history works only with that plugin, which manages a Sigenergy solar "
+                "and battery system.")
+    return {"success": False,
+            "error": (f"{why} For a meter or smart plug's own readings use device_history on "
+                      f"that device, with its energy column and bucket_minutes=1440.")}
+
+
 def _daily_history_path() -> Optional[str]:
     base = indigo.server.getInstallFolderPath()
     path = os.path.join(base, "Preferences", "Plugins", SIGEN_PLUGIN_ID,
@@ -53,6 +93,10 @@ _FIELDS = {
 }
 
 
+# The figures that add up over days.
+_KWH = ("pv_kwh", "import_kwh", "export_kwh", "home_kwh")
+
+
 def load_daily_history(path: str) -> Dict[str, Dict[str, Any]]:
     """Map date -> {pv_kwh, import_kwh, export_kwh, home_kwh, max/min_soc_pct,
     partial}. A later record for the same date replaces an earlier one."""
@@ -64,8 +108,7 @@ def load_daily_history(path: str) -> Dict[str, Dict[str, Any]]:
             continue
         row: Dict[str, Any] = {"date": str(rec["date"])}
         for src, dst in _FIELDS.items():
-            val = rec.get(src)
-            row[dst] = float(val) if isinstance(val, (int, float)) else None
+            row[dst] = _figure(rec.get(src))
         row["partial"] = bool(rec.get("energy_partial", False))
         out[row["date"]] = row
     return out
@@ -75,7 +118,7 @@ def summarise(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Sum the kWh fields that are present; never turn a missing value into 0.
     Self-sufficiency uses only days carrying both home and import figures."""
     totals: Dict[str, Any] = {}
-    for key in ("pv_kwh", "import_kwh", "export_kwh", "home_kwh"):
+    for key in _KWH:
         vals = [r[key] for r in rows if r.get(key) is not None]
         totals[key] = round(sum(vals), 2) if vals else None
     both = [r for r in rows if r.get("home_kwh") is not None and r.get("import_kwh") is not None]
@@ -105,8 +148,7 @@ def _today_so_far() -> Optional[Dict[str, Any]]:
                 figures_date = str(dev.states.get("dailyFiguresDate") or "").strip() or None
                 out: Dict[str, Any] = {"date": figures_date}
                 for state, key in states.items():
-                    val = dev.states.get(state)
-                    out[key] = float(val) if isinstance(val, (int, float)) else None
+                    out[key] = _figure(dev.states.get(state))
                 if figures_date == today:
                     return out
                 if figures_date is None:
@@ -157,8 +199,8 @@ class EnergyToolsHandler(BaseToolHandler):
         try:
             history = self._history()
             if history is None:
-                return {"success": False,
-                        "error": "SigenEnergyManager daily_history.json not found"}
+                return _no_record()
+            asked = days
             days = _clamp(days, 14, 1, 90)
             today = datetime.now().date()
             dates = [(today - timedelta(days=i)).isoformat() for i in range(days, 0, -1)]
@@ -166,12 +208,16 @@ class EnergyToolsHandler(BaseToolHandler):
             result = {
                 "success":        True,
                 "source":         "SigenEnergyManager daily_history.json",
-                "days_requested": days,
+                "days_requested": asked,
                 "days_found":     len(daily),
                 "missing_dates":  [d for d in dates if d not in history],
                 "period_totals":  summarise(daily),
                 "daily":          daily,
             }
+            if _differs(asked, days):
+                result["days_used"] = days
+                result["days_note"] = (f"days {asked!r} was out of range or not a whole number; "
+                                       f"used {days} (1 to 90).")
             live = _today_so_far()
             if live and "_omitted" in live:
                 result["today_so_far_note"] = live["_omitted"]
@@ -207,8 +253,7 @@ class EnergyToolsHandler(BaseToolHandler):
         try:
             history = self._history()
             if history is None:
-                return {"success": False,
-                        "error": "SigenEnergyManager daily_history.json not found"}
+                return _no_record()
             asked = {"period_a_days": period_a_days, "period_b_days": period_b_days,
                      "period_b_offset": period_b_offset}
             period_a_days   = _clamp(period_a_days, 7, 1, 90)
@@ -221,11 +266,7 @@ class EnergyToolsHandler(BaseToolHandler):
             for key, value in asked.items():
                 if value is None:
                     continue
-                try:
-                    same = float(value) == used[key]
-                except (TypeError, ValueError):
-                    same = False
-                if not same:
+                if _differs(value, used[key]):
                     notes.append(f"{key} {value!r} was out of range or not a whole number; "
                                  f"used {used[key]}")
             if period_b_offset < period_a_days:
@@ -240,16 +281,29 @@ class EnergyToolsHandler(BaseToolHandler):
                 end = yesterday - timedelta(days=end_offset)
                 dates = [(end - timedelta(days=i)).isoformat() for i in range(n_days - 1, -1, -1)]
                 rows = [history[d] for d in dates if d in history]
-                return {"from": dates[0], "to": dates[-1],
-                        "days_found": len(rows), **summarise(rows)}
+                held = {k: sum(1 for r in rows if r.get(k) is not None) for k in _KWH}
+                return {"from": dates[0], "to": dates[-1], "days_found": len(rows),
+                        "missing_dates": [d for d in dates if d not in history],
+                        **summarise(rows)}, held
 
-            a = _window(0, period_a_days)
-            b = _window(period_b_offset, period_b_days)
+            a, held_a = _window(0, period_a_days)
+            b, held_b = _window(period_b_offset, period_b_days)
+            uneven: List[str] = []
 
             def _diff(key):
                 va, vb = a.get(key), b.get(key)
                 if va is None or vb is None:
                     return {"a": va, "b": vb, "delta": None, "pct_change": None}
+                if key in _KWH and held_a[key] != held_b[key]:
+                    # Totals over unequal numbers of days are not a change in
+                    # use, so the days that hold this figure are averaged.
+                    uneven.append(key)
+                    day_a, day_b = va / held_a[key], vb / held_b[key]
+                    return {"a": va, "b": vb, "delta": None,
+                            "a_per_day": round(day_a, 2), "b_per_day": round(day_b, 2),
+                            "delta_per_day": round(day_a - day_b, 2),
+                            "pct_change": (round((day_a - day_b) / day_b * 100, 1)
+                                           if day_b else None)}
                 delta = round(va - vb, 2)
                 return {"a": va, "b": vb, "delta": delta,
                         "pct_change": round(delta / vb * 100, 1) if vb else None}
@@ -264,6 +318,16 @@ class EnergyToolsHandler(BaseToolHandler):
                                ("pv_kwh", "import_kwh", "export_kwh", "home_kwh",
                                 "self_sufficiency_pct")},
             }
+            for label, period, length in (("recent", a, period_a_days),
+                                          ("earlier", b, period_b_days)):
+                if period["missing_dates"]:
+                    notes.append(f"The {label} period has {period['days_found']} of its {length} "
+                                 f"days on record (missing_dates lists the rest).")
+            if uneven:
+                notes.append(f"The two periods hold different numbers of days for "
+                             f"{', '.join(uneven)}, so those are compared by the average day: "
+                             f"pct_change and delta_per_day use the averages, and no total "
+                             f"delta is given.")
             if notes:
                 result["notes"] = notes
             self.log_tool_outcome("energy_compare", True, "Energy period comparison complete")

@@ -262,7 +262,7 @@ def test_audit_uses_the_resolved_address(monkeypatch):
     fake = SimpleNamespace(devices=_Devices([a, b]), variables={}, triggers={})
     monkeypatch.setattr(ah, "indigo", fake)
     monkeypatch.setattr(ah, "_scripts_dirs", lambda: [])
-    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs: iter(()))
+    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs, *a: iter(()))
     result = ah.AuditHandler(data_provider=None, logger=logging.getLogger("t")).find_conflicts()
     assert result["success"] is True
     assert result["summary"]["shared_device_addresses"] == 1

@@ -134,3 +134,67 @@ def test_lines_it_cannot_use_do_not_count_against_the_cap(rig, monkeypatch):
     out = handler.investigate_event(device_id=DEV_LAMP)
     assert out["success"] is True and out["log_scan"]["truncated"] is False
     assert out["log_scan"]["relevant_lines"] == 2
+
+
+def _days_searched():
+    """The days two days' search reads: it starts a minute early, for what ran
+    just before the first change."""
+    now = datetime.datetime.now()
+    return (now.date() - (now - datetime.timedelta(days=2, seconds=60)).date()).days + 1
+
+
+def test_a_log_that_could_not_be_read_is_not_an_event_not_found(rig):
+    handler, _ = rig                    # an empty Logs folder
+    out = handler.investigate_event(device_id=DEV_LAMP)
+    assert out["success"] is False
+    assert "no log file" in out["error"] and "No matching" not in out["error"]
+    assert len(out["log_scan"]["files_missing"]) == _days_searched()
+
+
+def test_an_event_not_found_names_the_days_with_no_file(rig):
+    handler, logs = rig
+    now = datetime.datetime.now()
+    _write_logs(logs, [(now, _line(now, "Application", "nothing of use"))])
+    out = handler.investigate_event(device_id=DEV_LAMP)
+    assert "No matching" in out["error"]
+    assert len(out["log_scan"]["files_missing"]) == _days_searched() - 1
+
+
+def test_around_time_takes_the_times_the_log_tools_print(rig):
+    handler, logs = rig
+    target = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(minutes=5)
+    _write_logs(logs, _busy_day(target, "Trigger", "Motion Turns On Lamp", noise=0))
+    stamp = target.strftime("%Y-%m-%d %H:%M:%S.000")
+    assert handler.investigate_event(device_id=DEV_LAMP, around_time=stamp)["success"] is True
+    bad = handler.investigate_event(device_id=DEV_LAMP, around_time="teatime")
+    assert "-10m" in bad["error"]
+
+
+def test_a_right_guess_does_not_change_how_many_lines_were_relevant(rig):
+    from mcp_server.common import text_filter
+    handler, logs = rig
+    now = datetime.datetime.now().replace(microsecond=0)
+    _write_logs(logs, [(now, _line(now, "Script", "sent zq7-hidden-value"))])
+    token = text_filter.set_secrets(lambda: {"zq7-hidden-value": "A_KEY"})
+    try:
+        out = handler.investigate_event(search_text="zq7")
+    finally:
+        text_filter.reset_secrets(token)
+    assert out["success"] is False and out["log_scan"]["relevant_lines"] == 0
+    assert handler.investigate_event(search_text="zq7")["success"] is True
+
+
+def test_a_read_cut_off_by_time_is_said_in_the_notes(rig, monkeypatch):
+    handler, logs = rig
+    now = datetime.datetime.now().replace(microsecond=0)
+    if now.hour == 0 and now.minute < 10:
+        pytest.skip("too close to midnight for one day's file")
+    lines = [(now - datetime.timedelta(seconds=500), _line(now, "App", f"noise {i}"))
+             for i in range(1500)]
+    lines.append((now, _line(now, "Z-Wave", 'received "Test Lamp" status update is on')))
+    _write_logs(logs, lines)
+    ticks = iter(range(0, 100000, 6))
+    monkeypatch.setattr(lq, "_monotonic", lambda: next(ticks))
+    out = handler.investigate_event(device_id=DEV_LAMP)
+    assert out["success"] is True and out["log_scan"]["stopped_early"] is True
+    assert any("Stopped after" in n for n in out["notes"])

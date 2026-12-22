@@ -17,6 +17,15 @@ caller almost always wants.
 """
 
 import logging
+import re
+
+# Which entries of the event log are errors, and which are warnings or worse,
+# told by the entry's source. "Interface Failure" is how Indigo itself logs a
+# lost interface, "<plugin> Critical" how a plugin's own logger marks its worst.
+SOURCE_LEVELS = {
+    "errors":   re.compile(r"\b(error|failure|critical)\b", re.I),
+    "warnings": re.compile(r"\b(error|failure|critical|warning)\b", re.I),
+}
 
 LOG_LEVELS = {
     "DEBUG":    logging.DEBUG,

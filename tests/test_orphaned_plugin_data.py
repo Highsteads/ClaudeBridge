@@ -51,8 +51,8 @@ def estate(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sth, "_prefs_plugins_dir", lambda: str(prefs))
     monkeypatch.setattr(sth, "_launch_agents_dir", lambda: str(agents))
-    monkeypatch.setattr(sth, "_installed_bundle_ids",
-                        lambda: {"com.clives.indigoplugin.live"})
+    monkeypatch.setattr(sth, "_installed_bundles",
+                        lambda: [("Live.indigoPlugin", "com.clives.indigoplugin.live")])
     return prefs, agents
 
 

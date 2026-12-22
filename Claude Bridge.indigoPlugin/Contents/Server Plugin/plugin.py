@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.6
 # Date:        22-12-2026
-# Version:     3.14.1
+# Version:     3.14.2
 
 try:
     import indigo
@@ -74,6 +74,7 @@ WEBHOOK_ALLOWLIST         = _get_secret("WEBHOOK_ALLOWLIST", [])
 from mcp_server import client_setup, orphan_prefs, runtime_config
 from mcp_server.common import web_address
 from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
+from mcp_server.common.device_roles import reversed_contacts_problem
 from mcp_server.common.entity_index import index_fields_changed
 from mcp_server.common.text_safety import install_log_text_filter, server_log
 from mcp_server.mcp_handler import MCPHandler
@@ -166,6 +167,8 @@ class Plugin(indigo.PluginBase):
         # The confirm step (3.12.0): on by default, plus the owner's device list.
         self.confirm_step_enabled = as_bool(plugin_prefs.get("confirm_step_enabled"), True)
         self.confirm_devices = confirm_ids_text(plugin_prefs.get("confirm_devices"))
+        # Door and window sensors that read "on" when shut.
+        self.contacts_on_when_shut = str(plugin_prefs.get("contacts_on_when_shut") or "")
         # Plugin-provided tools (v2.26.0): may the tools another plugin marks as
         # writes make changes? Read through the handler's supplier at every
         # call, so a Configure save applies at once. Default on, as the
@@ -333,6 +336,7 @@ class Plugin(indigo.PluginBase):
             allow_destructive_delete = self.allow_destructive_delete,
             confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
             confirm_devices          = getattr(self, "confirm_devices", ""),
+            contacts_on_when_shut    = getattr(self, "contacts_on_when_shut", ""),
         )
 
         # Initialize data provider
@@ -1291,6 +1295,13 @@ class Plugin(indigo.PluginBase):
             errors_dict["confirm_devices"] = ("No longer a device: " + ", ".join(bad[:5])
                                               + ". Pick the devices again.")
 
+        # Sensors that read "on" when shut: a wrong id here would leave a door
+        # reported the wrong way round.
+        problem = reversed_contacts_problem(values_dict.get("contacts_on_when_shut"),
+                                            indigo.devices)
+        if problem:
+            errors_dict["contacts_on_when_shut"] = problem
+
         return (len(errors_dict) == 0, values_dict, errors_dict)
 
     ########################################
@@ -1686,6 +1697,7 @@ class Plugin(indigo.PluginBase):
         new_confirm = confirm_ids_text(values_dict.get("confirm_devices"))
         self._log_confirm_list_change(getattr(self, "confirm_devices", ""), new_confirm)
         self.confirm_devices = new_confirm
+        self.contacts_on_when_shut = str(values_dict.get("contacts_on_when_shut") or "")
         self.external_tools_allow_writes = as_bool(
             values_dict.get("external_tools_allow_writes"), True)
 
@@ -1742,7 +1754,11 @@ class Plugin(indigo.PluginBase):
             allow_destructive_delete = self.allow_destructive_delete,
             confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
             confirm_devices          = getattr(self, "confirm_devices", ""),
+            contacts_on_when_shut    = getattr(self, "contacts_on_when_shut", ""),
         )
+        # A cached home_status may hold a door judged by the old list.
+        if getattr(self, "mcp_handler", None):
+            self.mcp_handler.tool_cache.clear()
 
     ########################################
     # Menu callbacks

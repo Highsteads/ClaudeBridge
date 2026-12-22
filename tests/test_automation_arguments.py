@@ -12,6 +12,7 @@
 # Version:     1.0
 
 import logging
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -171,7 +172,11 @@ def test_the_zwave_tool_passes_false_when_wait_is_not_given():
 def energy(monkeypatch):
     from mcp_server.tools.energy_tools import energy_tools_handler as eth
     h = eth.EnergyToolsHandler(None, logger=logging.getLogger("t"))
-    monkeypatch.setattr(h, "_history", lambda: {})
+    today = date.today()
+    whole = {(today - timedelta(days=i)).isoformat(): {"pv_kwh": 1.0, "import_kwh": 1.0,
+                                                       "export_kwh": 1.0, "home_kwh": 1.0}
+             for i in range(1, 400)}
+    monkeypatch.setattr(h, "_history", lambda: whole)
     return h
 
 

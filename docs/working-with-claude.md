@@ -60,10 +60,10 @@ Claude Code:
    header style)
 3. Scaffolds the new plugin bundle with `Info.plist`, `Devices.xml`,
    `Events.xml`, and `plugin.py`
-4. Restarts the plugin via `restart_plugin`
-5. Queries the event log via `query_event_log` to confirm it started
-   cleanly
-6. Asks you to trigger a setpoint change, then reads the device back with
+4. Restarts the plugin via `restart_plugin`, whose reply says whether it
+   came up and as which version, and shows the log lines if anything went
+   wrong
+5. Asks you to trigger a setpoint change, then reads the device back with
    `get_device_by_id` and the log with `query_event_log` to verify the
    state updates flow
 
@@ -106,8 +106,10 @@ Claude Code:
    shows the days it fired match the days you were away
 
 Neither tool can see a plugin that keeps the id in its own code, HomeKit,
-Alexa or the wall switch. Changes with nothing logged near them are counted
-as manual or outside Indigo, so they still show up.
+Alexa or the wall switch. A change nothing can be shown to have caused
+still shows up, with no cause named. If an automation that could have made
+it is set to stay out of the event log, that automation is named as
+possible. If Claude Bridge itself did it, it says so and when.
 
 ### What you get out of it
 

@@ -18,32 +18,38 @@ _REPORT_SECTIONS = ["energy", "heating", "security", "devices", "alerts", "autom
 _HOME_SECTIONS = ("summary", "energy", "heating", "security", "report")
 
 
-@tool("home_status", scope="read", cacheable=True,
+@tool("home_status", scope="read", cacheable=True, redact_output=True,
       reads={"device", "variable", "trigger", "schedule", "action_group"},
       description=(
-          "The state of the house. section='summary' (default): every device grouped by type, "
-          "key variable values, energy status, active alerts (errors, low battery) and "
-          "automation counts. 'energy': a live SigenEnergyManager snapshot — battery SOC, "
-          "solar, grid import/export, tariff. 'heating': every thermostat/TRV with setpoints, "
-          "temperatures and zone modes. 'security': open doors and windows, active motion, "
-          "leak/smoke/CO alerts. 'report': a markdown prose report to show the user as it "
-          "stands. report_sections picks sections (energy, heating, security, devices, alerts, "
-          "automation), default all."),
+          "The state of the house. section='summary' (default): alarms, devices in error, low "
+          "batteries, what is open or unlocked, lights on, energy, key variables, and counts; "
+          "include_devices=true adds every enabled device. 'energy': Sigenergy Energy Manager's "
+          "battery, solar, grid and tariff. 'heating': every thermostat with mode, setpoints, "
+          "temperatures and whether it is heating. 'security': doors, windows, garage doors "
+          "that report their state, locks, leak/smoke/CO alarms, motion and presence, with how "
+          "many were looked at and which could not be read: repeat both, and never say all is "
+          "shut when some are not known. 'report': a markdown report to show the user as it "
+          "stands. report_sections picks its sections, default all."),
       properties={
           "section": enum(_HOME_SECTIONS, "Which view (default summary)"),
           "report_sections": {"type": "array",
                               "items": {"type": "string", "enum": _REPORT_SECTIONS},
                               "description": "section='report' only: sections to include "
                                              "(omit for all)"},
+          "include_devices": boolean("section='summary' only: list every enabled device, "
+                                     "which is long in a big house (default false)"),
       })
-def home_status(ctx, section="summary", report_sections=None):
+def home_status(ctx, section="summary", report_sections=None, include_devices=None):
     if section not in _HOME_SECTIONS:
         return bad_choice("section", section, _HOME_SECTIONS)
     if report_sections is not None and section != "report":
         return refuse("home_status: report_sections applies only to section='report'")
+    include_devices = coerce_bool(include_devices)
+    if include_devices and section != "summary":
+        return refuse("home_status: include_devices applies only to section='summary'")
     hs = ctx.home_status_handler
     if section == "summary":
-        return hs.home_status()
+        return hs.home_status(include_devices=True) if include_devices else hs.home_status()
     if section == "report":
         return hs.home_status_report(report_sections)
     return getattr(hs, f"{section}_status")()
@@ -59,7 +65,8 @@ def home_status(ctx, section="summary", report_sections=None):
           "why, when no date is given for them). compare=true instead sets those days "
           "against an equally long earlier "
           "period ending compare_offset_days before them (default: the period just before) "
-          "and returns kWh deltas and percentage changes."),
+          "and returns kWh deltas and percentage changes, by the average day where one period "
+          "has days missing. Needs that plugin; for any other meter use device_history."),
       properties={
           "days": number("Complete days to cover (default 14, max 90)"),
           "compare": boolean("Compare with an earlier period instead (default false)"),
@@ -79,8 +86,8 @@ def energy_history(ctx, days=14, compare=False, compare_offset_days=None):
 
 @tool("server_info", scope="read",
       description=(
-          "Facts about this Indigo server in one reply: install, Logs and database paths "
-          "(to find the history DB and logs without typing a version number), the local web "
+          "Facts about this Indigo server in one reply: the install and Logs folders, Indigo's "
+          "own database (db_file) and the SQL Logger's history database (history_db), the local web "
           "server URL, the Reflector's URL and connection status (url is null when no "
           "Reflector is active), the configured latitude/longitude, and sunrise and sunset "
           "for date_iso (YYYY-MM-DD, default today)."),
@@ -99,7 +106,10 @@ def server_info(ctx, date_iso=None):
             return result.get(keys[0])
         return {k: result.get(k) for k in keys}
 
-    reply["paths"] = _part("paths", st.get_indigo_paths(), "paths")
+    paths = st.get_indigo_paths()
+    reply["paths"] = _part("paths", paths, "paths")
+    for label, why in ((paths or {}).get("errors") or {}).items():
+        errors[f"paths.{label}"] = why
     web = ext.get_web_server_url()
     reply["web_server_url"] = _part("web_server_url", web, "url") or None
     if isinstance(web, dict) and web.get("note"):
@@ -121,8 +131,8 @@ def server_info(ctx, date_iso=None):
 
 @tool("system_health", scope="read", cacheable=True, reads={"external"},
       description=("Return a snapshot of Mac Mini system health: macOS version, Python version, "
-                   "disk usage (total/used/free/%), RAM summary, and uptime. No parameters "
-                   "required."))
+                   "disk usage (total/used/free/%), RAM summary, and uptime. A figure that "
+                   "could not be read is null, with a note. No parameters required."))
 def system_health(ctx):
     return ctx.system_tools_handler.system_health()
 
@@ -130,30 +140,29 @@ def system_health(ctx):
 @tool("query_event_log", scope="read", redact_output=True,
       description=(
           "Query Indigo server event log entries. Without after/before returns the most recent "
-          "line_count entries. With after/before reads from the on-disk log files and returns "
-          "all entries in that time window (useful for investigating past events). Time "
-          "formats: 'HH:MM:SS' (today assumed), 'YYYY-MM-DDTHH:MM:SS' (full). The file scan "
-          "covers at most 14 days, anchored on the END of the range: 'before' with no 'after' "
-          "searches the 14 days leading up to it. The 'range' block in the reply reports the "
-          "window actually scanned and sets span_clamped when the request was wider — so an "
-          "empty result is never ambiguous. An inverted range (after >= before) is rejected, "
-          "not answered with an empty list. source, contains and level filter the entries "
+          "line_count entries. With after/before reads the log files on disk and returns the "
+          "newest line_count entries in that window. Times: 'HH:MM:SS' (today), "
+          "'YYYY-MM-DDTHH:MM:SS', or '-10m', '-2h', '-1d' back from now. An 'after' later than "
+          "now is refused, and so is an inverted range. At most 14 days are read, counted back "
+          "from the END of the range. Each entry is one string, time<TAB>source<TAB>message. "
+          "The 'range' block gives the window, the day files read, missing and unreadable, and "
+          "when older entries were left out the 'before' that reaches them; the call fails if "
+          "no file could be read. source, contains and level filter the entries "
           "(ignoring case, all must hold) before line_count trims, so you get the newest N "
           "that match. With no after/before, a filter searches the last 24 hours."),
       properties={
           "line_count": number("Max entries to return (default: 20)"),
           "show_timestamp": boolean("Include timestamps in entries (default: true)"),
-          "after": string("Return only entries after this time. Format: 'HH:MM:SS' for today, "
-                          "or 'YYYY-MM-DDTHH:MM:SS' for a specific date. Example: '07:45:00'"),
-          "before": string("Return only entries before this time. Format: 'HH:MM:SS' for today, "
-                           "or 'YYYY-MM-DDTHH:MM:SS'. Example: '07:52:00'"),
+          "after": string("Only entries from this time on: 'HH:MM:SS' today, "
+                          "'YYYY-MM-DDTHH:MM:SS', or back from now, e.g. '-10m'"),
+          "before": string("Only entries before this time, in the same forms"),
           "source": string("Optional: part of the entry's source, e.g. 'Sigenergy' matches "
                            "'Sigenergy Manager' and 'Sigenergy Manager Error'"),
           "contains": string("Optional: text that must appear in the message (continuation "
                              "lines such as tracebacks included)"),
           "level": enum(["errors", "warnings"],
-                        "Optional: 'errors' keeps sources naming Error; 'warnings' keeps "
-                        "Error and Warning"),
+                        "Optional: 'errors' keeps sources naming Error or Failure; 'warnings' "
+                        "keeps those and Warning"),
       })
 def query_event_log(ctx, line_count=20, show_timestamp=True, after=None, before=None,
                     source=None, contains=None, level=None):
@@ -213,18 +222,19 @@ _AUDITS = {
 # audit(check="home") counts disabled triggers and schedules, so it reads
 # those buckets too: set_enabled must drop it, or the check after an enable
 # served the pre-change count for the whole TTL.
-@tool("audit", scope="read", cacheable=True,
+@tool("audit", scope="read", cacheable=True, redact_output=True,
       reads={"device", "variable", "trigger", "schedule", "script", "external"},
       description=(
           "Run one health check, chosen by check. home: the overview — devices in error, low "
           "battery, stale devices, empty variables, disabled triggers and schedules, "
           "automation counts. errors: devices in an error or fault state. low_battery: "
-          "battery below threshold % (default 20), lowest first. stale: enabled devices "
-          "unchanged for more than days (default 7). variables: variables no script "
+          "battery at or below threshold % (default 20), lowest first, with those reporting 0% "
+          "(flat, or on mains power) listed apart. stale: enabled devices "
+          "unchanged for more than days (default 7), then those that never changed. variables: variables no script "
           "references, and empty/None/'null' values. conflicts: duplicate device or trigger "
           "names, devices sharing a hardware address, scripts naming deleted ids, several "
-          "scripts writing one variable. orphaned_scripts: scripts referencing device or "
-          "variable ids that no longer exist. orphaned_plugin_data: prefs folders, .indiPref "
+          "scripts writing one variable. orphaned_scripts: scripts naming ids that no longer "
+          "exist; numbers that may be ids by line, and scripts it could not judge. orphaned_plugin_data: prefs folders, .indiPref "
           "files and LaunchAgents left by uninstalled plugins — read a prefs file before "
           "deleting it, credentials have been found in them. deprecated: Indigo's deprecated "
           "objects (include_warnings adds warning-level ones). api_coverage: the live indigo.* "

@@ -103,12 +103,13 @@ def test_report_shows_zero_solar_as_zero(tmp_path, monkeypatch):
     assert "solar is generating **0.00 kW**" in text
 
 
-def test_variable_guess_ignores_kwh_totals(tmp_path, monkeypatch):
+def test_no_energy_figure_is_guessed_from_a_variable_name(tmp_path, monkeypatch):
     fake = _fake_indigo([], [SimpleNamespace(id=5, name="pv_forecast_kwh", value="40"),
                              SimpleNamespace(id=6, name="grid_import_kwh", value="12")])
     text = _home(tmp_path, monkeypatch, fake, section="report",
                  report_sections=["energy"])["report"]
-    assert "Energy device data is not currently available." in text
+    assert "No energy device was recognised." in text
+    assert "40" not in text.split("## Energy")[1] and "12" not in text.split("## Energy")[1]
 
 
 # ── 34: the daily figures carry their own date ──────────────────────────────
@@ -193,7 +194,7 @@ def test_audit_and_home_status_name_their_battery_rule(tmp_path, monkeypatch):
     assert "disabled" in low["rule"]
     home = _home(tmp_path, monkeypatch, fake)
     assert [d["name"] for d in home["alerts"]["low_battery"]] == ["Loft Sensor"]
-    assert home["alerts"]["low_battery_rule"] == "enabled devices only"
+    assert home["alerts"]["low_battery_rule"].startswith("enabled devices only")
 
 
 # ── 178: a device iteration cannot see is not an orphaned reference ─────────
@@ -202,7 +203,7 @@ def test_unconfigured_device_is_not_an_orphan(monkeypatch):
     fake = _fake_indigo([], hidden={731500231})
     monkeypatch.setattr(ah, "indigo", fake)
     monkeypatch.setattr(ah, "_scripts_dirs", lambda: ["x"])
-    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs: iter(
+    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs, *a: iter(
         [("lamp.py", "indigo.device.turnOn(731500231)\nindigo.devices[731500232]\n")]))
     out = ah.AuditHandler(data_provider=None, logger=_LOG).find_conflicts()
     found = [v for v in out.values() if isinstance(v, dict) and "orphaned_script_refs" in v]

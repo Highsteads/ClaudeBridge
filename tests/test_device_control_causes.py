@@ -20,8 +20,8 @@ import datetime
 from conftest import dispatch_tool
 from mcp_server.adapters.indidb.store import IndiDbStructureStore
 import test_device_control_map as _map
-from test_device_control_map import (FakeDev, TRIG_OFF, _db_with_linked_schedule,  # noqa: F401
-                                     _line, _write)
+from test_device_control_map import (FakeDev, SCHED_LINKED, TRIG_OFF,  # noqa: F401
+                                     _db_with_linked_schedule, _line, _switch, _write)
 
 rig = _map.rig   # the shared fixture, made visible to pytest in this module
 from test_indidb_adapter import AG_INNER, AG_OUTER, DEV_LAMP, DEV_SENSOR, TRIG_MOTION
@@ -117,7 +117,7 @@ def test_a_linked_script_is_matched_by_its_folder_and_the_whole_route(rig, tmp_p
 def _history(rows_by_device):
     fmt = "%Y-%m-%d %H:%M:%S"
 
-    def reader(did, hours, columns):
+    def reader(did, hours, columns, seconds=None):
         rows = rows_by_device.get(did)
         if rows is None:
             return {"success": False, "error": "no table"}
@@ -177,6 +177,7 @@ def test_a_script_error_or_a_later_line_is_not_the_cause(rig, tmp_path):
 
 def test_a_script_line_is_a_cause_only_with_a_hidden_automation(rig, tmp_path, monkeypatch):
     cmap, logs = rig
+    _switch(tmp_path, SCHED_LINKED, Enabled=True, TimeType=2)
     at = _ago()
     _write(logs, [
         (at - datetime.timedelta(seconds=1),

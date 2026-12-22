@@ -54,7 +54,7 @@ def env(tmp_path, monkeypatch):
 def _never_open(monkeypatch, mod):
     def boom(*a, **k):
         raise AssertionError("the SQLite file was opened")
-    monkeypatch.setattr(mod.sqlite3, "connect", boom)
+    monkeypatch.setattr(sqlite3, "connect", boom)
 
 
 def test_the_type_is_read_from_the_logger_preferences(env):

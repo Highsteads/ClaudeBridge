@@ -458,6 +458,26 @@ def test_only_the_logs_own_months_are_read_and_the_rest_are_named(tmp_path):
         assert all(e["tool"] == "real" for e in found["entries"])
 
 
+def test_a_read_held_to_a_stretch_of_time_still_names_the_files_not_read(tmp_path, monkeypatch):
+    """The search for what changed a device leaves out what is newer than
+    `until` and what `keep` turns down, and is told how far back it got."""
+    log = _log(tmp_path)
+    folder = tmp_path / "change-log"
+    folder.mkdir(exist_ok=True)
+    (folder / "changes-2026-09.jsonl").write_text("".join(json.dumps(
+        {"time": f"2026-09-20T10:00:{n:02d}+00:00", "tool": "odd" if n % 2 else "even"}) + "\n"
+        for n in range(10)), encoding="utf-8")
+    (folder / "changes-copy.jsonl").write_text("{}\n", encoding="utf-8")
+    until = "2026-09-20T10:00:06+00:00"
+    found = log.read(until=until, keep=lambda e: e["tool"] == "odd")
+    assert [e["time"][17:19] for e in found["entries"]] == ["05", "03", "01"]
+    assert found["files_not_read"] == ["changes-copy.jsonl"] and "read_back_to" not in found
+    monkeypatch.setattr(cl, "MAX_LINES_SCANNED", 4)
+    found = log.read(until=until, keep=lambda e: e["tool"] == "odd")
+    assert found["scan_limit_reached"] is True and found["entries"] == []
+    assert found["read_back_to"] == until and found["files_not_read"] == ["changes-copy.jsonl"]
+
+
 def test_the_tool_and_the_menu_name_the_files_not_read(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

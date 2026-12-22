@@ -56,8 +56,11 @@ class EventLog:
 
     def read_back(self):
         query = lq.LogQueryHandler(MagicMock(), logger=logging.getLogger("test-text"))
-        return query.query(after=f"{DAY}T00:00:00", before=f"{DAY}T23:59:59",
+        found = query.query(after=f"{DAY}T00:00:00", before=f"{DAY}T23:59:59",
                            line_count=100)["entries"]
+        # An entry is one string: its time, its source and its message.
+        return [dict(zip(("TimeStamp", "TypeStr", "Message"), line.split("\t", 2)))
+                for line in found]
 
 
 @pytest.fixture()

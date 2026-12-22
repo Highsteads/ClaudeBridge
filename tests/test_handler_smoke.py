@@ -182,6 +182,10 @@ def test_home_status_shape(monkeypatch):
     assert "Broken Plug" in error_names
     batt = result["alerts"]["low_battery"]
     assert batt and batt[0]["name"] == "Door Sensor" and batt[0]["battery_pct"] == 15
+    # Every device is listed only when asked for; the counts always come.
+    assert "devices" not in result and result["device_counts"]["switches"] == 1
+    assert [d["name"] for d in result["lights_on"]] == ["Hall Lamp"]
+    result = h.home_status(include_devices=True)
     # Grouping by class: a dimmer is a light, a relay plug is a switch.
     assert any(d["name"] == "Hall Lamp" for d in result["devices"]["lights"])
     assert any(d["name"] == "Broken Plug" for d in result["devices"]["switches"])

@@ -113,25 +113,13 @@ def _energy_text(tmp_path, monkeypatch, devices=(), variables=()):
                  report_sections=["energy"])["report"]
 
 
-def test_a_power_variable_with_no_unit_is_shown_as_it_reads(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name,value", [
+    ("solar_power", "3.2"), ("solar_power_kw", "3.2"), ("grid_watts", "900")])
+def test_a_power_variable_is_never_read_as_a_figure(tmp_path, monkeypatch, name, value):
     text = _energy_text(tmp_path, monkeypatch,
-                        variables=[SimpleNamespace(id=5, name="solar_power", value="3.2")])
-    assert "solar reads **3.2** (unit unknown)" in text
-    assert "0.00 kW" not in text
-
-
-def test_a_kw_variable_is_converted(tmp_path, monkeypatch):
-    text = _energy_text(tmp_path, monkeypatch,
-                        variables=[SimpleNamespace(id=5, name="solar_power_kw", value="3.2"),
-                                   SimpleNamespace(id=6, name="grid_power_kW", value="-1.5")])
-    assert "solar is generating **3.20 kW**" in text
-    assert "exporting **1500 W to the grid**" in text
-
-
-def test_a_watts_variable_is_read_as_watts(tmp_path, monkeypatch):
-    text = _energy_text(tmp_path, monkeypatch,
-                        variables=[SimpleNamespace(id=6, name="grid_watts", value="900")])
-    assert "drawing **900 W from the grid**" in text
+                        variables=[SimpleNamespace(id=5, name=name, value=value)])
+    assert "No energy device was recognised." in text
+    assert value not in text.split("## Energy")[1]
 
 
 def test_a_device_state_with_no_unit_in_its_name_is_not_converted(tmp_path, monkeypatch):

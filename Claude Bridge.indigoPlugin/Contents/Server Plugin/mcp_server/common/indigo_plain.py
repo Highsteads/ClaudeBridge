@@ -5,13 +5,13 @@ The JSON encoder falls back to `__dict__` on them and serialises the lot to `{}`
 so a nested structure silently comes back EMPTY rather than raising — the failure
 mode that made every getDependencies list look empty until v2.10.0.
 
-`_deps_to_plain` in extended_tools_handler solves that for the one known shape of
-getDependencies. This handles an arbitrary reply of unknown depth, which is what a
-raw server request returns.
+`deps_to_plain` solves that for the one known shape of getDependencies. `to_plain`
+handles an arbitrary reply of unknown depth, which is what a raw server request
+returns.
 """
 
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Dict
 
 MAX_DEPTH = 24
 
@@ -48,3 +48,27 @@ def to_plain(obj: Any, _depth: int = 0) -> Any:
             return str(obj)
 
     return str(obj)
+
+
+def deps_to_plain(deps) -> Dict[str, Any]:
+    """Deep-convert an indigo.Dict of dependents to plain JSON-friendly types.
+
+    getDependencies() returns an indigo.Dict keyed
+    actionGroups/controlPages/devices/schedules/triggers/variables, whose VALUES
+    are indigo.List objects of indigo.Dict entries ({"ID":.., "Name":..}). A
+    shallow dict(deps) leaves those values as indigo.List, which the JSON encoder
+    serialises to {} via its __dict__ fallback — so every dependency list came
+    back EMPTY and the "useful before deleting" check always said "no dependents".
+    Convert each entry explicitly.
+    """
+    out: Dict[str, Any] = {}
+    for key, lst in (dict(deps) if deps else {}).items():
+        items = []
+        for entry in (lst or []):
+            try:
+                items.append(dict(entry))
+            except (TypeError, ValueError):
+                items.append({"ID": getattr(entry, "id", None),
+                              "Name": getattr(entry, "name", str(entry))})
+        out[key] = items
+    return out

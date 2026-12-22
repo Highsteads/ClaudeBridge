@@ -16,6 +16,7 @@ import logging
 import os
 import threading
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +25,7 @@ from mcp_server import client_setup
 from mcp_server.common.tool_cache import ToolCache
 from mcp_server.mcp_handler import MCPHandler
 from mcp_server.security import RateLimiter, ScopeManager
+from mcp_server.tools.audit import AuditHandler
 from mcp_server.tools.script_tools import ScriptToolsHandler
 from mcp_server.tools.system_tools import SystemToolsHandler
 
@@ -33,6 +35,7 @@ _LOGGER = logging.getLogger("test-script-proxy")
 
 TOKEN = "live-access-key-0123456789abcdef"
 READ_KEY = "phone-read-key"
+WRITE_KEY = "tablet-write-key"
 ADMIN_KEY = "desk-admin-key"
 
 
@@ -68,6 +71,7 @@ def handler(tmp_path):
     scopes = tmp_path / "scopes.json"
     scopes.write_text(json.dumps({"tokens": {
         READ_KEY: {"name": "phone", "scopes": ["read"]},
+        WRITE_KEY: {"name": "tablet", "scopes": ["read", "write"]},
         ADMIN_KEY: {"name": "desk", "scopes": ["read", "write", "admin"]},
     }}), encoding="utf-8")
     h = object.__new__(MCPHandler)
@@ -83,6 +87,7 @@ def handler(tmp_path):
     h.entity_index_manager = None
     h.script_tools_handler = ScriptToolsHandler(data_provider=None, logger=_LOGGER)
     h.system_tools_handler = SystemToolsHandler(data_provider=None, logger=_LOGGER)
+    h.audit_handler = AuditHandler(data_provider=None, logger=_LOGGER)
     h.automation_detail_handler = _Details()
     h._tools = h._build_tools()
     h._resources = {}
@@ -220,3 +225,66 @@ def test_redaction_fails_closed(pa, handler, monkeypatch):
     monkeypatch.setattr(handler, "_get_secret_redactor", _broken)
     is_error, text = _call(handler, READ_KEY, "read_script", name="Uses_Key")
     assert is_error and TOKEN not in text
+
+
+# ── A text search over the log must not give a hidden value away ─────────────
+
+@pytest.mark.parametrize("tool,arg", [("query_event_log", "contains"),
+                                      ("investigate_event", "search_text")])
+def test_a_log_search_cannot_spell_out_a_hidden_value(pa, handler, monkeypatch, tool, arg):
+    """A line came back only when the guess at the key was right, so a read
+    key could work the key out one letter at a time."""
+    from datetime import datetime
+    from mcp_server.tools.automation_detail.automation_detail_handler import (
+        AutomationDetailHandler)
+    from mcp_server.tools.log_query import log_query_handler as lq
+    logs = pa / "Logs"
+    logs.mkdir()
+    now = datetime.now()
+    stamp = now.replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S.000")
+    (logs / f"{now:%Y-%m-%d} Events.txt").write_text(
+        f"{stamp}\tScript\tconnecting with {TOKEN}\n"
+        f"{stamp}\tTrigger\tconnecting with {TOKEN}\n", encoding="utf-8")
+    monkeypatch.setattr(lq, "_LOG_ROOT", str(logs))
+    handler.log_query_handler = lq.LogQueryHandler(None, logger=_LOGGER)
+    handler.automation_detail_handler = AutomationDetailHandler(
+        data_provider=None,
+        structure_store=SimpleNamespace(get_all_structures=lambda kind: {},
+                                        freshness=lambda: {}),
+        log_query_handler=handler.log_query_handler)
+
+    def found(key, text):
+        reply = json.loads(_call(handler, key, tool, **{arg: text})[1])
+        return bool(reply.get("count") or reply.get("target_event"))
+
+    guess = TOKEN[:9]
+    assert found(ADMIN_KEY, guess) is True
+    assert found(READ_KEY, guess) is False
+    assert found(WRITE_KEY, guess) is False
+    assert found(READ_KEY, "connecting") is True
+
+
+def test_the_orphaned_scripts_audit_never_opens_the_proxy(pa, handler, monkeypatch):
+    import builtins
+    (pa / "Python Scripts" / "Mine.py").write_text("x = 1\n")
+    opened, real = [], builtins.open
+    monkeypatch.setattr(builtins, "open",
+                        lambda path, *a, **kw: opened.append(str(path)) or real(path, *a, **kw))
+    is_error, text = _call(handler, READ_KEY, "audit", check="orphaned_scripts")
+    assert any(p.endswith("Mine.py") for p in opened), text
+    assert not [p for p in opened if p.endswith(client_setup.PROXY_NAME)]
+
+
+@pytest.mark.parametrize("check", ["orphaned_scripts", "conflicts"])
+def test_a_secret_made_of_digits_is_not_given_as_a_dead_id(pa, handler, check):
+    """read_script blanks it, so an audit must not hand it out as a number. The
+    admin key asks first: the cached reply is blanked again for each key."""
+    (pa / "IndigoSecrets.py").write_text('PANEL_PASSWORD = "482915736"\n')
+    (pa / "Python Scripts" / "Panel.py").write_text(
+        "MASTER = 482915736\nindigo.devices[482915736]\nindigo.devices[482915737]\n")
+    handler.tool_cache.set_ttl(60)
+    _, admin = _call(handler, ADMIN_KEY, "audit", check=check)
+    assert "482915736" in admin
+    _, read = _call(handler, READ_KEY, "audit", check=check)
+    assert "482915736" not in read and "482915737" in read
+    assert handler.tool_cache.stats()["hits"] == 1

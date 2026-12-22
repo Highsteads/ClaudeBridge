@@ -245,6 +245,15 @@ class Recorder:
 
 class PluginActions(Recorder):
     _resolve_device = pch_mod.PluginControlHandler._resolve_device
+    _plugin_id_for_action = pch_mod.PluginControlHandler._plugin_id_for_action
+    _find_plugin = pch_mod.PluginControlHandler._find_plugin
+    _plugin_info = staticmethod(pch_mod.PluginControlHandler._plugin_info)
+
+    @staticmethod
+    def _scan_plugins(include_disabled):
+        """What is installed, as the plugin folders would give it."""
+        return [{"id": "com.example.x", "name": "Example"},
+                {"id": confirm_gate.VIRTUAL_DEVICES_PLUGIN, "name": "Virtual Devices"}]
 
 
 class FakeSearch:

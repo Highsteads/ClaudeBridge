@@ -44,7 +44,7 @@ def handler(tmp_path, monkeypatch):
         c.set_trace_callback(statements.append)
         return c
 
-    monkeypatch.setattr(mod.sqlite3, "connect", _tracing_connect)
+    monkeypatch.setattr(sqlite3, "connect", _tracing_connect)
     h = mod.PluginDevToolsHandler(data_provider=None)
     h.statements = statements
     h._db_for_test = db_path
@@ -70,7 +70,7 @@ def test_no_per_column_null_probe_is_run(handler):
 def test_a_keyword_column_can_be_asked_for_by_name(handler):
     out = handler.device_history(9, hours=3, limit=5, columns=["order"])
     assert out["success"] is True
-    assert out["rows"][0]["order"] == "x"
+    assert out["columns"] == ["ts", "order"] and out["rows"][0][1] == "x"
 
 
 # ── device_history: allowlist, PK-range, query_only ──────────────────────────
@@ -100,10 +100,13 @@ def history_handler(tmp_path, monkeypatch):
 
 
 def test_history_unknown_column_is_hard_error(history_handler):
-    result = history_handler.device_history(123, columns=["batterySoc"])
+    result = history_handler.device_history(123, columns=["batterySok"])
     assert result["success"] is False
-    assert "batterySoc" in result["error"]
+    assert "batterySok" in result["error"]
     assert "batterysoc" in result["error"]  # valid set named, lowercase
+    # A state's own name is taken for its column.
+    result = history_handler.device_history(123, columns=["batterySoc"])
+    assert result["success"] is True and result["columns"] == ["ts", "batterysoc"]
 
 
 def test_history_valid_columns_and_window(history_handler):
@@ -113,7 +116,7 @@ def test_history_valid_columns_and_window(history_handler):
     assert result["columns"][0] == "ts"
     # 1-hour window over minute-spaced rows: about 60, never all 200.
     assert 50 <= result["row_count"] <= 65
-    assert all(row["batterysoc"] is not None for row in result["rows"])
+    assert all(len(row) == 2 and row[1] is not None for row in result["rows"])
 
 
 def test_history_probe_branch_uses_window(history_handler):
@@ -144,20 +147,29 @@ def test_history_empty_window(history_handler, monkeypatch):
     assert result["row_count"] == 0
 
 
-def test_rowid_floor_binary_search(history_handler):
+def test_the_window_start_is_found_by_binary_search(history_handler):
     from mcp_server.tools.plugin_dev_tools import plugin_dev_tools_handler as mod
+    from mcp_server.tools.plugin_dev_tools.history_sqlite import SqliteHistory
     db_path = mod._sql_logger_db()
-    conn = sqlite3.connect(db_path)
-    cur = conn.cursor()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    cutoff = (now - timedelta(minutes=30)).isoformat(sep=" ")
-    floor_id = history_handler._rowid_floor_for_ts(cur, "device_history_123", cutoff)
-    # Row ids are minute-spaced ending ~now: the floor should sit ~30 rows
-    # from the top (id 200), i.e. around id 171.
-    assert 168 <= floor_id <= 174
-    cur.execute("SELECT MIN(ts) FROM device_history_123 WHERE id >= ?", (floor_id,))
-    assert cur.fetchone()[0] >= cutoff
+    cutoff = now - timedelta(minutes=30)
+    reader = SqliteHistory(db_path)
+    try:
+        assert reader.open_window("device_history_123", cutoff, None) is True
+        # Row ids are minute-spaced ending ~now: the floor should sit ~30 rows
+        # from the top (id 200), i.e. around id 171.
+        assert 168 <= reader.low_id <= 174 and reader.high_id == 201
+        floor_id = reader.low_id
+        assert reader.open_window("device_history_123", cutoff - timedelta(minutes=30), cutoff)
+        # A window that ends where the other starts shares no row and misses none.
+        assert reader.high_id == floor_id
+    finally:
+        reader.close()
+    conn = sqlite3.connect(db_path)
+    first = conn.execute("SELECT MIN(ts) FROM device_history_123 WHERE id >= ?",
+                         (floor_id,)).fetchone()[0]
     conn.close()
+    assert first >= cutoff.isoformat(sep=" ")
 
 
 @pytest.mark.parametrize("summary", [False, True])

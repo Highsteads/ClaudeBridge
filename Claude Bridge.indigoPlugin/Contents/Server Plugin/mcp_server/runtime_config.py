@@ -25,6 +25,8 @@ _DEFAULTS = {
     # off; the device list adds to the locks and doors found by type.
     "confirm_step_enabled": True,
     "confirm_devices": "",
+    # Door and window sensors that read "on" when shut (common/device_roles.py).
+    "contacts_on_when_shut": "",
 }
 
 _config = {}

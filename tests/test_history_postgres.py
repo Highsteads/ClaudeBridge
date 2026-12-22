@@ -17,102 +17,16 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from pg_over_sqlite import PgOverSqlite, copy_in_zone
+
 PASSWORD = "p&ss<word>-not-real"
 
 
 # ── A PostgreSQL stand-in over a SQLite file ────────────────────────────────
 
-class FakePg:
-    """Answers the PostgresHistory interface from a SQLite file whose ts is UTC,
-    which is what the real class returns once the server has converted it."""
-
-    source = "SQL Logger settings"
-
-    def __init__(self, mod, path):
-        self.mod = mod
-        self.conn = sqlite3.connect(path)
-        self.closed = False
-
-    def close(self):
-        self.closed = True
-        self.conn.close()
-
-    def has_table(self, table):
-        return bool(self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
-
-    def columns(self, table):
-        kinds = {"REAL": "real", "TEXT": "text", "INTEGER": "integer", "BOOL": "boolean",
-                 "TIMESTAMP": "timestamp without time zone"}
-        return [(r[1], kinds.get(r[2].upper(), "text"))
-                for r in self.conn.execute(f"PRAGMA table_info({table})")]
-
-    def floor_id(self, table, hours):
-        cutoff = (datetime.now(timezone.utc).replace(tzinfo=None)
-                  - timedelta(hours=hours)).isoformat(sep=" ")
-        return self.mod.PluginDevToolsHandler._rowid_floor_for_ts(self.conn.cursor(), table, cutoff)
-
-    @staticmethod
-    def _dt(text):
-        return datetime.fromisoformat(text) if text else None
-
-    def rows(self, table, names, floor_id, limit):
-        sel = ", ".join(f'"{n}"' for n in names)
-        out = []
-        for r in self.conn.execute(
-                f"SELECT {sel} FROM {table} WHERE id >= ? ORDER BY id DESC LIMIT ?", (floor_id, limit)):
-            out.append(tuple(self._dt(v) if n == "ts" else v for n, v in zip(names, r)))
-        return out
-
-    def summary(self, table, states, floor_id, row_cap, budget_seconds):
-        newest = self.conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0]
-        newest = floor_id if newest is None else newest
-        low_id = max(floor_id, newest - row_cap + 1)
-        parts = ["COUNT(*)", "MIN(ts)", "MAX(ts)"]
-        for name, _ in states:
-            parts += [f'COUNT("{name}")', f'MIN("{name}")', f'MAX("{name}")']
-        agg = self.conn.execute(f"SELECT {', '.join(parts)} FROM {table} WHERE id >= ?",
-                                (low_id,)).fetchone()
-        agg = (agg[0], self._dt(agg[1]), self._dt(agg[2])) + tuple(agg[3:])
-        hours = self.conn.execute(
-            f"SELECT substr(ts, 1, 13), COUNT(*) FROM {table} WHERE id >= ? GROUP BY 1",
-            (low_id,)).fetchall()
-        return {"truncated": low_id > floor_id, "agg": agg,
-                "per_hour": [(datetime.strptime(h, "%Y-%m-%d %H"), n) for h, n in hours]}
-
-    def bucket_read(self, table, names, floor_id, row_cap, lookback, budget_seconds):
-        # As the real server: ts comes back as a datetime and a boolean column
-        # as True/False (SQLite holds 1/0).
-        bools = {n for n, k in self.columns(table) if k == "boolean"}
-
-        def val(n, v):
-            return bool(v) if (n in bools and v is not None) else v
-        sel = ", ".join(f'"{n}"' for n in names)
-        any_value = " OR ".join(f'"{n}" IS NOT NULL' for n in names)
-        rows = [(r[0], self._dt(r[1])) + tuple(val(n, v) for n, v in zip(names, r[2:]))
-                for r in self.conn.execute(
-                    f"SELECT id, ts, {sel} FROM {table} WHERE id >= ? AND ({any_value}) "
-                    f"ORDER BY id DESC LIMIT ?", (floor_id, row_cap + 1))]
-        below = rows[row_cap - 1][0] if len(rows) > row_cap else floor_id
-        carried = {}
-        for n in names:
-            r = self.conn.execute(f'SELECT "{n}" FROM {table} WHERE id < ? AND id >= ? AND '
-                                  f'"{n}" IS NOT NULL ORDER BY id DESC LIMIT 1',
-                                  (below, below - lookback)).fetchone()
-            if r:
-                carried[n] = val(n, r[0])
-        return rows, carried
-
-    def variable_before(self, table, floor_id):
-        r = self.conn.execute(f"SELECT ts, value FROM {table} WHERE id < ? "
-                              f"ORDER BY id DESC LIMIT 1", (floor_id,)).fetchone()
-        return (self._dt(r[0]), r[1]) if r else None
-
-    def variable_rows(self, table, floor_id, limit, newest_first, budget_seconds=None):
-        order = "DESC" if newest_first else "ASC"
-        return [(self._dt(r[0]), r[1]) for r in self.conn.execute(
-            f"SELECT ts, value FROM {table} WHERE id >= ? ORDER BY id {order} LIMIT ?",
-            (floor_id, limit))]
+def fake_pg(mod, path, zone="UTC"):
+    """The real PostgresHistory over a connection that answers from a file."""
+    return mod._pgh.PostgresHistory(PgOverSqlite(path, zone), "SQL Logger settings")
 
 
 @pytest.fixture()
@@ -151,6 +65,7 @@ def world(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mod, "_sql_logger_db", lambda: path)
     monkeypatch.setattr(mod, "_indigo_base", lambda: str(tmp_path))
+    monkeypatch.setattr(mod, "_now_utc", lambda: now)
 
     class World:
         pass
@@ -163,10 +78,13 @@ def world(tmp_path, monkeypatch):
     def sqlite_mode():
         monkeypatch.setattr(mod, "_sql_logger_type", lambda: "sqlite")
 
-    def postgres_mode():
+    def postgres_mode(zone="UTC"):
+        there = path if zone == "UTC" else copy_in_zone(
+            path, str(tmp_path / f"{zone.replace('/', '-')}.sqlite"), zone)
+
         def connect():
-            fake = FakePg(mod, path)
-            w.fakes.append(fake)
+            fake = fake_pg(mod, there, zone)
+            w.fakes.append(fake._conn)
             return fake
         monkeypatch.setattr(mod, "_sql_logger_type", lambda: "postgresql")
         monkeypatch.setattr(mod, "_pg_connect", connect)
@@ -175,11 +93,12 @@ def world(tmp_path, monkeypatch):
     return w
 
 
-def _both(w, call):
-    """The reply from the SQLite path and from the PostgreSQL path."""
+def _both(w, call, zone="Pacific/Auckland"):
+    """The reply from the SQLite path and from the PostgreSQL path, with the
+    server in another time zone: the answers must not depend on it."""
     w.sqlite_mode()
     via_sqlite = call(w.handler)
-    w.postgres_mode()
+    w.postgres_mode(zone)
     via_pg = call(w.handler)
     return via_sqlite, via_pg
 
@@ -241,8 +160,7 @@ def test_postgresql_replies_match_the_sqlite_replies(world, call):
     lambda h: h.device_history(404, bucket_minutes=60, columns=["watts"]),
     lambda h: h.device_history(404, list_columns=True),
 ])
-def test_bucket_and_column_replies_match_across_databases(world, monkeypatch, call):
-    monkeypatch.setattr(world.mod, "_now_utc", lambda: world.now)
+def test_bucket_and_column_replies_match_across_databases(world, call):
     via_sqlite, via_pg = _both(world, call)
     if via_sqlite.get("success"):
         _same(via_sqlite, via_pg)
@@ -255,7 +173,7 @@ def test_a_bucket_read_cut_off_by_the_server_says_so(world, monkeypatch):
 
     def slow(self, *a, **k):
         raise world.mod._pgh.BudgetExceeded()
-    monkeypatch.setattr(FakePg, "bucket_read", slow)
+    monkeypatch.setattr(world.mod._pgh.PostgresHistory, "rows_with", slow)
     reply = world.handler.device_history(10, bucket_minutes=60, columns=["watts"])
     assert reply["success"] is False and "took longer" in reply["error"]
     assert world.fakes and all(f.closed for f in world.fakes)
@@ -275,7 +193,7 @@ def test_postgresql_does_not_touch_the_sqlite_file(world, monkeypatch):
 
     def boom(*a, **k):
         raise AssertionError("sqlite was opened")
-    monkeypatch.setattr(world.mod.sqlite3, "connect", boom)
+    monkeypatch.setattr(sqlite3, "connect", boom)
     # the stand-in itself needs sqlite, so use a connection-less fake here
     monkeypatch.setattr(world.mod, "_pg_connect", lambda: (_ for _ in ()).throw(
         world.mod._pgh.HistoryDbUnavailable("down")))
@@ -288,14 +206,12 @@ def test_postgresql_does_not_touch_the_sqlite_file(world, monkeypatch):
 
 def test_a_summary_cut_off_by_the_server_says_so(world, monkeypatch):
     world.postgres_mode()
-    real = FakePg.summary
 
     def slow(self, *a, **k):
         raise world.mod._pgh.BudgetExceeded()
-    monkeypatch.setattr(FakePg, "summary", slow)
+    monkeypatch.setattr(world.mod._pgh.PostgresHistory, "summary", slow)
     reply = world.handler.device_history(9, summary=True)
     assert reply["success"] is False and "took longer" in reply["error"]
-    monkeypatch.setattr(FakePg, "summary", real)
 
 
 def test_an_unreadable_database_type_is_still_refused_or_read_as_sqlite(world, monkeypatch):
@@ -463,31 +379,45 @@ class RecordingConn(FakeConn):
         return run
 
 
+START = datetime(2026, 10, 19, 12, 0, 0)
+
+
+def _soon():
+    import time
+    return time.monotonic() + 5.0
+
+
 def test_values_are_parameters_and_names_are_quoted(pgh):
-    now = datetime(2026, 10, 19, 12, 0, 0)
-    conn = RecordingConn([[(now,)], [(1, 10)], [(now,)], [(now,)]])
+    # Two half-hours with no clock change between them, the table's ends, the
+    # start in the session's time, then the newest row (which is older).
+    old = START - timedelta(days=1)
+    conn = RecordingConn([[(old, old), (START, START)], [(1, 10)], [(START,)],
+                          [(1, old)], [(10, old)]])
     pg = pgh.PostgresHistory(conn, "test")
     evil = 'device_history_1"; DROP TABLE x; --'
-    pg.floor_id(evil, 24)
+    pg.open_window(evil, START, None)
+    assert (pg.low_id, pg.high_id) == (11, 11)
     sql = [s for s in conn.prepared if isinstance(s, str)]
-    assert all('"device_history_1""; DROP TABLE x; --"' in s or "make_interval" in s for s in sql)
+    named = [s for s in sql if "FROM" in s and "generate_series" not in s]
+    assert len(named) == 3
+    assert all('"device_history_1""; DROP TABLE x; --"' in s for s in named)
     assert all("DROP TABLE x; --\"" not in s.replace('""; DROP TABLE x; --"', "") for s in sql)
-    assert any("$1" in s for s in sql)
-    assert not any("24" in s for s in sql), "hours must travel as a parameter"
+    assert not any("2026-10-19" in s for s in sql), "times must travel as parameters"
+    assert ("params", (START.isoformat(sep=" "),)) in conn.prepared
 
 
 def test_the_timestamps_are_converted_from_the_session_zone_in_sql(pgh):
     conn = RecordingConn([[]])
-    pgh.PostgresHistory(conn, "t").rows("device_history_9", ["ts", "watts"], 1, 5)
+    pgh.PostgresHistory(conn, "t").rows("device_history_9", ["ts", "watts"], 5)
     sql = conn.prepared[0]
     assert "current_setting('TimeZone')" in sql and "AT TIME ZONE 'UTC'" in sql
     assert '"watts"' in sql and "LIMIT $2" in sql
 
 
 def test_a_boolean_column_is_summarised_through_an_int_cast(pgh):
-    conn = RecordingConn([[(10,)], [(5, None, None, 3, 0, 1)], []])
-    pg = pgh.PostgresHistory(conn, "t")
-    pg.summary("device_history_9", [("flag", "boolean")], 1, 250_000, 5.0)
+    conn = RecordingConn([[(5, None, None, 3, 0, 1)], []])
+    pgh.PostgresHistory(conn, "t").summary("device_history_9", [("flag", "on_off")], 250_000,
+                                           _soon())
     assert any('min("flag"::int)' in s for s in conn.prepared if isinstance(s, str))
 
 
@@ -500,10 +430,10 @@ def test_a_cancelled_statement_becomes_a_budget_error_and_the_timeout_is_restore
             if "count(*)" in sql:
                 raise Cancelled("canceling statement due to statement timeout")
             return super().prepare(sql)
-    conn = Conn([[(10,)]])
+    conn = Conn()
     pg = pgh.PostgresHistory(conn, "t")
     with pytest.raises(pgh.BudgetExceeded):
-        pg.summary("device_history_9", [("watts", "real")], 1, 250_000, 5.0)
+        pg.summary("device_history_9", [("watts", "number")], 250_000, _soon())
     assert f"SET statement_timeout = {pgh.QUERY_TIMEOUT_MS}" == conn.executed[-1]
 
 
@@ -539,42 +469,54 @@ def _ts(minutes):
     return datetime(2026, 12, 10, 12, 0) - timedelta(minutes=minutes)
 
 
-def test_bucket_read_uses_id_ranges_and_carries_from_just_before_the_rows_kept(pgh):
+def test_reads_use_id_ranges_and_the_look_back_goes_by_steps(pgh, monkeypatch):
     from decimal import Decimal
-    rows = [(9, _ts(10), Decimal("1.5"), None), (8, _ts(20), None, True),
-            (7, _ts(30), Decimal("2.5"), False)]
-    conn = _RecordingConn([rows, [(Decimal("4.0"),)], [(True,)]])
+    from mcp_server.tools.plugin_dev_tools import history_buckets as hb
+    monkeypatch.setattr(hb, "LOOKBACK_STEP", 1000)
+    conn = _RecordingConn([
+        [(3009, _ts(10), Decimal("1.5"), None)],           # the rows
+        [(1,)],                                            # the table's first id
+        [],                                                # nothing in the first step back
+        [(1500, _ts(900), Decimal("4.0"), None)],          # watts in the second
+        [(1200, _ts(950), True)]])                         # then onoffstate, below that row
     pg = pgh.PostgresHistory(conn, "test")
-    got, carried = pg.bucket_read("device_history_9", ["watts", "onoffstate"], floor_id=3,
-                                  row_cap=2, lookback=1000, budget_seconds=5.0)
-    # Three read (one more than kept), so the cap was reached: the carried
-    # values come from below id 8, the oldest row kept, not from below id 7.
-    assert conn.params[0] == (3, 3)
-    assert conn.params[1] == (8, 8 - 1000) and conn.params[2] == (8, 8 - 1000)
-    assert carried == {"watts": 4.0, "onoffstate": True}
-    assert got[0] == (9, _ts(10), 1.5, None)                   # Decimal made a float
+    pg.low_id, pg.high_id = 3000, 3010
+    pg._clocks_back = lambda start, end: []                # no clock change here
+    got, cut_at = pg.rows_with("device_history_9", ["id", "ts", "watts", "onoffstate"],
+                               ["watts", "onoffstate"], 5, _soon())
+    assert cut_at is None and got == [(3009, _ts(10), 1.5, None)]   # Decimal made a float
+    assert conn.params[0] == (3010, 5, 3000)
+    found, not_reached = pg.look_back("device_history_9", ["watts", "onoffstate"], _soon())
+    assert found == {"watts": (_ts(900), 4.0), "onoffstate": (_ts(950), True)}
+    assert not_reached == []
+    # (below, limit, from): 3000 to 2000, 2000 to 1000, then below row 1500.
+    assert conn.params[2:] == [(3000, 1, 2000), (2000, 1, 1000), (1500, 1, 500)]
     reads = [s for s in conn.sql if s.lstrip().upper().startswith("SELECT")]
-    assert len(reads) == 3
     for sql in reads:
-        assert "WHERE id" in sql and "ts >" not in sql and "ts <" not in sql
+        assert ("WHERE id" in sql or "min(id)" in sql) and "ts >" not in sql and "ts <" not in sql
     # Each statement gets what is left of the one budget; the default comes back.
-    assert all(0 < t <= 5000 for t in conn.timeouts[:-1])
+    assert all(0 < t <= 5000 for t in conn.timeouts if t != pgh.QUERY_TIMEOUT_MS)
     assert conn.timeouts[-1] == pgh.QUERY_TIMEOUT_MS
 
 
-def test_bucket_read_below_the_cap_carries_from_before_the_window(pgh):
-    conn = _RecordingConn([[(5, _ts(10), 1.0)], []])
-    pg = pgh.PostgresHistory(conn, "test")
-    got, carried = pg.bucket_read("device_history_9", ["watts"], floor_id=4, row_cap=10,
-                                  lookback=50, budget_seconds=5.0)
-    assert conn.params[1] == (4, 4 - 50) and carried == {}
+class _Cancelled(Exception):
+    code = "57014"
 
 
-def test_bucket_read_past_its_budget_raises_and_restores_the_timeout(pgh):
-    class Cancelled(Exception):
-        code = "57014"
-    conn = _RecordingConn([Cancelled("canceling statement due to statement timeout")])
+def test_a_read_past_its_budget_raises_and_restores_the_timeout(pgh):
+    conn = _RecordingConn([_Cancelled("canceling statement due to statement timeout")])
     pg = pgh.PostgresHistory(conn, "test")
     with pytest.raises(pgh.BudgetExceeded):
-        pg.bucket_read("device_history_9", ["watts"], 1, 10, 50, 5.0)
+        pg.rows("device_history_9", ["id", "ts", "watts"], 10, _soon())
+    assert conn.timeouts[-1] == pgh.QUERY_TIMEOUT_MS
+
+
+def test_a_look_back_past_its_budget_names_the_columns_it_did_not_reach(pgh):
+    conn = _RecordingConn([[(1,)], [(90, _ts(5), 7.0, None)],
+                           _Cancelled("canceling statement due to statement timeout")])
+    pg = pgh.PostgresHistory(conn, "test")
+    pg.low_id = 100
+    pg._clocks_back = lambda start, end: []                # no clock change here
+    found, not_reached = pg.look_back("device_history_9", ["watts", "mode"], _soon())
+    assert found == {"watts": (_ts(5), 7.0)} and not_reached == ["mode"]
     assert conn.timeouts[-1] == pgh.QUERY_TIMEOUT_MS

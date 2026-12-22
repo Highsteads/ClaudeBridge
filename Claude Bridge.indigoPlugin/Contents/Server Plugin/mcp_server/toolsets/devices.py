@@ -359,7 +359,7 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
                    "page is 50 full device rows — prefer a filter or `fields`. device_type "
                    "narrows to one type (aliases accepted), plugin_id to one plugin's devices, "
                    "folder to one device folder (id or name), and state_filter to devices "
-                   "whose states match, e.g. {\"onState\": true} or {\"heatIsOn\": true}. "
+                   "whose states match, e.g. {\"onState\": true} or {\"hvacHeaterIsOn\": true}. "
                    "fields returns just id, name and the properties or states named, e.g. "
                    "[\"address\", \"batteryLevel\"]. Every reply says total, offset, count "
                    "and next_offset: call again with offset=next_offset for the next page, "
@@ -522,50 +522,40 @@ def get_device_by_name(ctx, name, detail=None):
 
 
 @tool("device_history", scope="read",
-      description=("Read recent SQL Logger history for one device, from the SQLite SQL Logger "
-                   "database, or the PostgreSQL one when that is what the SQL Logger uses. Returns timestamp + "
-                   "non-null state columns. Column names are stored LOWERCASE (batterysoc, not "
-                   "batterySoc); list_columns (or columns='?') lists them. An unknown name is an "
-                   "error listing the valid columns. bucket_minutes gives a mean, min, max and "
-                   "last per time bucket instead of rows. Rows are "
-                   "sparse — only changed values are written, so forward-fill before deriving "
-                   "trends. `limit` caps rows from the NEWEST end, so on a chatty device it can "
-                   "cut the window far shorter than `hours` — check `truncated` and the "
-                   "`ts_oldest`/`ts_newest` span before concluding anything about earlier "
-                   "events. For SQLite the reply gives `db_last_written`, and `db_stale` with a warning when the file has not been written for an hour."),
+      description=("One device's history from the SQL Logger (SQLite or PostgreSQL), newest "
+                   "first, times local. A row is written only when a state changes, so a state "
+                   "with no row has probably held its value. Name columns (stored lower case: batterysoc; "
+                   "columns='?' lists them) to get a table and, in value_before, what each held "
+                   "before the window. For a trend use bucket_minutes, for counts summary. The "
+                   "window is the last `hours`, or after and before. When limit or the length of "
+                   "the reply cuts it, truncated is true and the reply says what to ask next."),
       properties={
           "device_id": id_or_name("The device ID"),
-          "hours": number("Lookback in hours (default 24)"),
-          "limit": number("Max rows (default 500, max 5000)"),
+          "hours": number("Window length (default 24, most 744): up to now, or up to before"),
+          "after": string("Start of the window, local: 'HH:MM' for today, or 'YYYY-MM-DD "
+                          "HH:MM'. hours is then not used"),
+          "before": string("End of the window, same form (default now)"),
+          "limit": number("Most rows (default 500, most 5000)"),
           "columns": {"type": "array", "items": {"type": "string"},
-                      "description": "Optional list of column names to return"},
-          "summary": boolean("Instead of rows: rows per day, and per column how many rows "
-                             "carry a value (how often that state was written) with its "
-                             "min and max, busiest first. limit does not apply; the newest "
-                             "250,000 rows at most are counted (default false)"),
-          "bucket_minutes": number("Instead of rows: time buckets of this many minutes "
-                                   "(5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or "
-                                   "1440), lined up with the local clock, at most 500 "
-                                   "buckets and 1,500 figures (buckets times columns) per "
-                                   "reply. Needs columns (up to 6). For each bucket and "
-                                   "column: mean (weighted by how long each value was held; "
-                                   "for an on/off column the share of time it was on), min, "
-                                   "max, last and writes. A text column whose every value is a "
-                                   "number is read as a number. limit does not apply"),
-          "list_columns": boolean("Instead of rows: the device's logged columns, each with "
-                                  "the kind the database stores it as (number, on_off, text, "
-                                  "time, or unknown), without reading any rows "
-                                  "(default false). columns='?' does the same"),
+                      "description": "Column names to return"},
+          "summary": boolean("Instead of rows: rows per day, and per column how often it was "
+                             "written with its min and max, busiest first"),
+          "bucket_minutes": number("Instead of rows, for up to 6 named columns: time buckets of "
+                                   "5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440 "
+                                   "minutes by the local clock, each with the mean over time (for "
+                                   "on/off, the share of time on), min, max, last and writes. "
+                                   "At most 500 buckets, and 1,500 buckets times columns"),
+          "list_columns": boolean("Instead of rows: the logged columns and their kinds"),
       },
       required=["device_id"])
 def device_history(ctx, device_id, hours=24, limit=500, columns=None, summary=False,
-                   bucket_minutes=None, list_columns=False):
+                   bucket_minutes=None, list_columns=False, after=None, before=None):
     if columns == "?" or columns == ["?"]:
         columns, list_columns = None, True
     return ctx.plugin_dev_tools_handler.device_history(
         device_id, hours=hours, limit=limit, columns=columns,
         summary=coerce_bool(summary), bucket_minutes=bucket_minutes,
-        list_columns=coerce_bool(list_columns))
+        list_columns=coerce_bool(list_columns), after=after, before=before)
 
 
 # ── Control ──────────────────────────────────────────────────────────────────

@@ -435,8 +435,8 @@ class ScheduleControlHandler(BaseToolHandler):
             "before": before,
             "after": after,
             "note": ("Field editing uses replaceOnServer(), which never "
-                     "touches action steps or conditions — verify with the "
-                     "matching get_*_details tool if in doubt."),
+                     "touches action steps or conditions — verify with "
+                     "get_automation if in doubt."),
         }
         if not_applied:
             result["warning"] = (f"The server kept the old value for: "

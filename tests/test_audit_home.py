@@ -22,7 +22,7 @@ def _audit(monkeypatch, variables):
         triggers={}, schedules={}, devices={}, actionGroups={},
     )
     monkeypatch.setattr(ah, "indigo", fake)
-    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs: iter(()))
+    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs, *a: iter(()))
     monkeypatch.setattr(ah, "_scripts_dirs", lambda: [])
     handler = ah.AuditHandler(data_provider=None, logger=logging.getLogger("t"))
     for collector in ("_collect_device_errors", "_collect_low_battery", "_collect_stale_devices"):

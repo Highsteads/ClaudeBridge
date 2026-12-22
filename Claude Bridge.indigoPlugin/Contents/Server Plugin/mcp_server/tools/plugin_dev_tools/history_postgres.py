@@ -7,8 +7,9 @@
 #              then the plugin's Configure dialog). The connection uses the
 #              PostgreSQL driver the SQL Logger bundles, so it adds no package
 #              and speaks to the server exactly as the logger does.
-#              Everything here returns plain data with times as naive UTC; the
-#              handler turns it into the same replies the SQLite path gives.
+#              Everything here returns plain data with times as naive UTC, and
+#              answers the same calls as SqliteHistory in history_sqlite.py, so
+#              the handler has one path for both databases.
 # Author:      CliveS & Claude Sonnet 5.5
 # Date:        19-10-2026
 # Version:     1.0
@@ -18,14 +19,24 @@
 # with no zone stored. So every ts is converted here, in SQL, from the
 # session's time zone to UTC, and the handler converts that to local as it does
 # for SQLite. Nothing here assumes the server runs in any particular zone.
+#
+# The hour the clocks repeat in autumn is written twice with the same times, and
+# PostgreSQL reads both as the second. Rows are in the order they were written,
+# so one that seems later than the row after it belongs to the first pass, and
+# an hour is taken off it (_first_pass). The server is asked where its zone's
+# clocks go back, because its zone need not be this computer's.
 
 import os
 import sys
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import history_buckets as _hb
+from .history_buckets import BudgetExceeded
 
 # Folders searched for the SQL Logger bundle, under the Indigo install folder.
 _PLUGIN_FOLDERS = ("Plugins", "Plugins (Disabled)")
@@ -54,12 +65,23 @@ def _to_utc(expr: str) -> str:
     return f"(({expr}) AT TIME ZONE {_TZ}) AT TIME ZONE 'UTC'"
 
 
+def _to_session(expr: str) -> str:
+    return f"(({expr}) AT TIME ZONE 'UTC') AT TIME ZONE {_TZ}"
+
+
+# A text value that is a number, and the words float() reads as no number. The
+# same rule as history_buckets.value_kind; the length is bounded because a cast
+# of a number too large for the type stops the whole query.
+_NUMBER_TEXT = r"^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]{1,2})?$"
+_EMPTY_WORDS = tuple(sign + word for word in ("nan", "inf", "infinity") for sign in ("", "+", "-"))
+
+
 class HistoryDbUnavailable(Exception):
     """The PostgreSQL history cannot be reached. The message is safe to show."""
 
 
-class BudgetExceeded(Exception):
-    """A summary ran past its time budget and was cancelled by the server."""
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _qi(name: str) -> str:
@@ -185,6 +207,12 @@ class PostgresHistory:
     def __init__(self, conn: Any, source: str):
         self._conn = conn
         self.source = source
+        self.low_id = self.high_id = 0
+        self._latest: Optional[datetime] = None
+        self._repeats: List[Tuple[datetime, timedelta]] = []
+        self._span: Tuple[Optional[int], Optional[int]] = (None, None)
+        self._repeats_on: Dict[Any, List[Tuple[datetime, timedelta]]] = {}   # by day
+        self._second_pass_at: Dict[datetime, int] = {}   # first id of each second pass
 
     # -- connecting --------------------------------------------------------
 
@@ -252,158 +280,277 @@ class PostgresHistory:
             "ORDER BY ordinal_position", table)
         return [(str(r[0]), str(r[1]).lower()) for r in rows]
 
-    def cutoff(self, hours: int) -> datetime:
-        """The start of the window, in the table's own (session-zone) clock."""
-        return self._run("SELECT (now() - make_interval(hours => $1))::timestamp",
-                         int(hours))[0][0]
-
-    # -- rows --------------------------------------------------------------
-
-    def floor_id(self, table: str, hours: int) -> int:
-        """Smallest id whose ts is inside the window, by binary search on the
-        primary key (the same reason as for SQLite: ts has no index)."""
-        q = _qi(table)
-        cutoff = self.cutoff(hours)
-        row = self._run(f"SELECT (SELECT min(id) FROM {q}), (SELECT max(id) FROM {q})")[0]
-        if row[0] is None:
-            return 0
-        lo, hi = int(row[0]), int(row[1])
-        first = self._run(f"SELECT ts FROM {q} WHERE id = $1", lo)
-        if first and first[0][0] is not None and first[0][0] >= cutoff:
-            return lo
-        newest = self._run(f"SELECT ts FROM {q} WHERE id = $1", hi)
-        if not newest or newest[0][0] is None or newest[0][0] < cutoff:
-            return hi + 1
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            probe = self._run(f"SELECT id, ts FROM {q} WHERE id <= $1 ORDER BY id DESC LIMIT 1", mid)
-            if probe and probe[0][1] is not None and probe[0][1] >= cutoff:
-                hi = int(probe[0][0])
-            else:
-                lo = mid
-        return hi
-
-    def _select_list(self, names: List[str]) -> str:
-        return ", ".join(f"{_to_utc('ts')} AS ts" if c == "ts" else _qi(c) for c in names)
-
-    def rows(self, table: str, names: List[str], floor_id: int, limit: int) -> List[Tuple[Any, ...]]:
-        """Newest-first rows; ts is naive UTC, other values are JSON-safe."""
-        got = self._run(f"SELECT {self._select_list(names)} FROM {_qi(table)} "
-                        f"WHERE id >= $1 ORDER BY id DESC LIMIT $2", int(floor_id), int(limit))
-        return [tuple(v if (n == "ts" and isinstance(v, datetime)) else _plain(v)
-                      for n, v in zip(names, r)) for r in got]
-
-    def summary(self, table: str, states: List[Tuple[str, str]], floor_id: int,
-                row_cap: int, budget_seconds: float) -> Dict[str, Any]:
-        """Counts instead of rows, over an id range only. `states` is
-        (name, type) for each state column. Raises BudgetExceeded."""
-        q = _qi(table)
-        newest = self._run(f"SELECT max(id) FROM {q}")[0][0]
-        if newest is None:
-            newest = floor_id
-        low_id = max(floor_id, int(newest) - row_cap + 1)
-        parts = ["count(*)", _to_utc("min(ts)"), _to_utc("max(ts)")]
-        for name, kind in states:
-            col = _qi(name)
-            value = f"{col}::int" if kind == "boolean" else col
-            parts += [f"count({col})", f"min({value})", f"max({value})"]
-        try:
-            self._conn.execute(f"SET statement_timeout = {max(1, int(budget_seconds * 1000))}")
-            agg = self._run(f"SELECT {', '.join(parts)} FROM {q} WHERE id >= $1", low_id)
-            hour_start = "date_trunc('hour', ts)"
-            per_hour = self._run(
-                f"SELECT {_to_utc(hour_start)} AS h, count(*) FROM {q} "
-                f"WHERE id >= $1 GROUP BY 1", low_id)
-        except Exception as exc:
-            if getattr(exc, "code", None) == "57014" or "statement timeout" in str(exc).lower():
-                raise BudgetExceeded() from exc
-            raise
-        finally:
-            try:
-                self._conn.execute(f"SET statement_timeout = {QUERY_TIMEOUT_MS}")
-            except Exception:
-                pass
-        return {"truncated": low_id > floor_id,
-                "agg": tuple(_plain(v) if not isinstance(v, datetime) else v for v in (agg[0] if agg else ())),
-                "per_hour": [(h, int(n)) for h, n in per_hour]}
-
-    def bucket_read(self, table: str, names: List[str], floor_id: int, row_cap: int,
-                    lookback: int, budget_seconds: float
-                    ) -> Tuple[List[Tuple[Any, ...]], Dict[str, Any]]:
-        """For device_history's buckets: (rows, carried). rows are newest
-        first as (id, ts as naive UTC, *values), only those in the window that
-        carry a value in one of `names`, at most row_cap + 1 of them (one more
-        than is kept, to show the cap was reached). carried maps a column to
-        the newest value it had before the oldest row kept, looked for
-        in the `lookback` ids below them. Primary-key ranges only; the whole
-        read shares one budget and raises BudgetExceeded past it."""
-        q = _qi(table)
-        quoted = [_qi(n) for n in names]
-        any_value = " OR ".join(f"{c} IS NOT NULL" for c in quoted)
-        deadline = time.monotonic() + budget_seconds
-        try:
-            self._set_timeout(deadline)
-            got = self._run(f"SELECT id, {_to_utc('ts')}, {', '.join(quoted)} FROM {q} "
-                            f"WHERE id >= $1 AND ({any_value}) ORDER BY id DESC LIMIT $2",
-                            int(floor_id), int(row_cap) + 1)
-            rows = [(int(r[0]), r[1]) + tuple(_plain(v) for v in r[2:]) for r in got]
-            below = rows[row_cap - 1][0] if len(rows) > row_cap else int(floor_id)
-            carried: Dict[str, Any] = {}
-            for name, col in zip(names, quoted):
-                self._set_timeout(deadline)
-                found = self._run(f"SELECT {col} FROM {q} WHERE id < $1 AND id >= $2 "
-                                  f"AND {col} IS NOT NULL ORDER BY id DESC LIMIT 1",
-                                  below, below - int(lookback))
-                if found:
-                    carried[name] = _plain(found[0][0])
-        except BudgetExceeded:
-            raise
-        except Exception as exc:
-            if getattr(exc, "code", None) == "57014" or "statement timeout" in str(exc).lower():
-                raise BudgetExceeded() from exc
-            raise
-        finally:
-            try:
-                self._conn.execute(f"SET statement_timeout = {QUERY_TIMEOUT_MS}")
-            except Exception:
-                pass
-        return rows, carried
-
-    def _set_timeout(self, deadline: float) -> None:
-        """Give the next statement what is left of the budget."""
+    @contextmanager
+    def _within(self, deadline: Optional[float]):
+        """Give each statement run inside what is left of the time budget, and
+        put the usual limit back afterwards."""
+        if deadline is None:
+            yield
+            return
         left = deadline - time.monotonic()
         if left <= 0:
             raise BudgetExceeded()
         self._conn.execute(f"SET statement_timeout = {max(1, int(left * 1000))}")
-
-    # -- variables ---------------------------------------------------------
-
-    def variable_before(self, table: str, floor_id: int) -> Optional[Tuple[Any, Any]]:
-        """(ts as naive UTC, value) of the newest row before the window."""
-        got = self._run(f"SELECT {_to_utc('ts')}, value FROM {_qi(table)} "
-                        f"WHERE id < $1 ORDER BY id DESC LIMIT 1", int(floor_id))
-        return (got[0][0], _plain(got[0][1])) if got else None
-
-    def variable_rows(self, table: str, floor_id: int, limit: int, newest_first: bool,
-                      budget_seconds: Optional[float] = None) -> List[Tuple[Any, Any]]:
-        """(ts as naive UTC, value) rows. With budget_seconds the statement is
-        cancelled past that time and BudgetExceeded raised."""
-        order = "DESC" if newest_first else "ASC"
-        sql = (f"SELECT {_to_utc('ts')}, value FROM {_qi(table)} "
-               f"WHERE id >= $1 ORDER BY id {order} LIMIT $2")
-        if budget_seconds is None:
-            got = self._run(sql, int(floor_id), int(limit))
-        else:
+        try:
+            yield
+        except Exception as exc:
+            if getattr(exc, "code", None) == "57014" or "statement timeout" in str(exc).lower():
+                raise BudgetExceeded() from exc
+            raise
+        finally:
             try:
-                self._conn.execute(f"SET statement_timeout = {max(1, int(budget_seconds * 1000))}")
-                got = self._run(sql, int(floor_id), int(limit))
-            except Exception as exc:
-                if getattr(exc, "code", None) == "57014" or "statement timeout" in str(exc).lower():
-                    raise BudgetExceeded() from exc
-                raise
-            finally:
-                try:
-                    self._conn.execute(f"SET statement_timeout = {QUERY_TIMEOUT_MS}")
-                except Exception:
-                    pass
-        return [(r[0], _plain(r[1])) for r in got]
+                self._conn.execute(f"SET statement_timeout = {QUERY_TIMEOUT_MS}")
+            except Exception:
+                pass
+
+    # -- the hour the clocks repeat ----------------------------------------
+
+    def _clocks_back(self, start: datetime, end: datetime) -> List[Tuple[datetime, timedelta]]:
+        """(when, by how much) the session zone's clocks went back between two
+        times (naive UTC). Times written in [when, when + by how much) are the
+        ones the clock showed twice."""
+        # Looked for on both sides of the window: one that ends in the first
+        # pass of the hour ends before the clocks go back.
+        near = timedelta(hours=3)
+        first = (start - near).replace(minute=0, second=0, microsecond=0)
+        rows = self._run(
+            f"SELECT g, {_to_session('g')} FROM generate_series("
+            f"CAST($1 AS text)::timestamp, CAST($2 AS text)::timestamp, "
+            f"interval '30 minutes') AS g ORDER BY 1",
+            first.isoformat(sep=" "), (end + near).isoformat(sep=" "))
+        found = []
+        for (utc0, local0), (utc1, local1) in zip(rows, rows[1:]):
+            back = (local0 - utc0) - (local1 - utc1)
+            if back > timedelta(0) and utc1 - back <= end:
+                found.append((utc1, back))
+        return found
+
+    def _repeats_near(self, moment: datetime) -> List[Tuple[datetime, timedelta]]:
+        """The clocks going back within a few hours of a time, asked once a day."""
+        day = moment.date()
+        if day not in self._repeats_on:
+            midnight = datetime.combine(day, datetime.min.time())
+            self._repeats_on[day] = self._clocks_back(midnight, midnight + timedelta(days=1))
+        return self._repeats_on[day]
+
+    def _settled(self, table: str, row_id: Any, moment: Any) -> Any:
+        """The time of a single row read from before the window. One in a
+        repeated hour is from its first pass when the row was written before
+        the second pass began."""
+        if not isinstance(moment, datetime):
+            return moment
+        for when, back in self._repeats_near(moment):
+            if when <= moment < when + back:
+                if when not in self._second_pass_at:
+                    self._second_pass_at[when] = self._first_id(table, when, *self._span,
+                                                                [(when, back)])
+                if int(row_id) < self._second_pass_at[when]:
+                    return moment - back
+        return moment
+
+    def _first_pass(self, times: Sequence[Optional[datetime]], latest: datetime,
+                    repeats: Optional[List[Tuple[datetime, timedelta]]] = None
+                    ) -> List[Optional[datetime]]:
+        """Times of rows newest first, with those from the first pass through a
+        repeated hour moved back to it. `latest` is the time none can be past."""
+        repeats = self._repeats if repeats is None else repeats
+        if not repeats:
+            return list(times)
+        out: List[Optional[datetime]] = []
+        jitter = timedelta(seconds=_hb.STEP_BACK_SECONDS)
+        for moment in times:
+            if moment is not None:
+                if moment > latest + jitter:
+                    for when, back in repeats:
+                        if when <= moment < when + back:
+                            moment -= back
+                            break
+                latest = min(latest, moment)
+            out.append(moment)
+        return out
+
+    # -- the window --------------------------------------------------------
+
+    def open_window(self, table: str, start: datetime, end: Optional[datetime]) -> bool:
+        """Find the ids the window covers, by binary search on the primary key
+        (the same reason as for SQLite: ts has no index). `end` None means up
+        to the newest row."""
+        q = _qi(table)
+        self._latest = _now_utc() if end is None else end
+        self._repeats = self._clocks_back(start, self._latest)
+        ends = self._run(f"SELECT (SELECT min(id) FROM {q}), (SELECT max(id) FROM {q})")[0]
+        low, high = (None, None) if ends[0] is None else (int(ends[0]), int(ends[1]))
+        self._span = (low, high)
+        self.low_id = self._first_id(table, start, low, high)
+        self.high_id = ((high + 1 if high is not None else 0) if end is None
+                        else self._first_id(table, end, low, high))
+        return True
+
+    def _first_id(self, table: str, moment: datetime, low: Optional[int],
+                  high: Optional[int],
+                  repeats: Optional[List[Tuple[datetime, timedelta]]] = None) -> int:
+        """Smallest id written at or after `moment` (naive UTC). The search is
+        on the logger's own local times, which only rise except where the
+        clocks go back; a moment in a repeated hour is found among the rows of
+        both passes."""
+        q = _qi(table)
+
+        def probe(row_id):
+            got = self._run(f"SELECT id, ts FROM {q} WHERE id <= $1 ORDER BY id DESC LIMIT 1",
+                            int(row_id))
+            return (int(got[0][0]), got[0][1]) if got else None
+
+        def session(utc):
+            return self._run(f"SELECT {_to_session('CAST($1 AS text)::timestamp')}",
+                             utc.isoformat(sep=" "))[0][0]
+
+        repeats = self._repeats if repeats is None else repeats
+        for when, back in repeats:
+            if when - back <= moment < when + back:
+                shown = session(when)
+                first = _hb.first_id_at(shown, low, high, probe)
+                last = _hb.first_id_at(shown + back, low, high, probe)
+                got = self._run(f"SELECT id, {_to_utc('ts')} FROM {q} "
+                                f"WHERE id >= $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+                                first, last, _hb.ROW_CAP)
+                times = self._first_pass([r[1] for r in got], min(when + back, _now_utc()),
+                                         repeats)
+                inside = [int(r[0]) for r, t in zip(got, times) if t is not None and t >= moment]
+                return min(inside) if inside else last
+        return _hb.first_id_at(session(moment), low, high, probe)
+
+    def clock_note(self) -> Optional[str]:
+        if not self._repeats:
+            return None
+        return ("The clocks went back near this window. The database keeps local time, so "
+                "that hour is in it twice; rows were put in the first or the second by the "
+                "order they were written, and a few may be an hour out.")
+
+    # -- rows --------------------------------------------------------------
+
+    def _select_list(self, names: Sequence[str]) -> str:
+        return ", ".join(f"{_to_utc('ts')} AS ts" if n == "ts" else _qi(n) for n in names)
+
+    def _newest(self, table: str, names: Sequence[str], needed: Sequence[str],
+                low: Optional[int], high: int, limit: int) -> List[Tuple[Any, ...]]:
+        """Newest-first rows; ts is naive UTC, other values are JSON-safe."""
+        params = [int(high), int(limit)] + ([int(low)] if low is not None else [])
+        wanted = " AND id >= $3" if low is not None else ""
+        if needed:
+            wanted += " AND (" + " OR ".join(f"{_qi(n)} IS NOT NULL" for n in needed) + ")"
+        got = self._run(f"SELECT {self._select_list(names)} FROM {_qi(table)} "
+                        f"WHERE id < $1{wanted} ORDER BY id DESC LIMIT $2", *params)
+        return [tuple(v if (n == "ts" and isinstance(v, datetime)) else _plain(v)
+                      for n, v in zip(names, r)) for r in got]
+
+    def rows(self, table: str, names: Sequence[str], limit: int,
+             deadline: Optional[float] = None) -> List[Tuple[Any, ...]]:
+        """The window's newest `limit` rows, newest first, each a value for
+        every one of `names`."""
+        with self._within(deadline):
+            got = self._newest(table, names, (), self.low_id, self.high_id, limit)
+        return self._in_right_pass(names, got)
+
+    def rows_with(self, table: str, names: Sequence[str], needed: Sequence[str], limit: int,
+                  deadline: float) -> Tuple[List[Tuple[Any, ...]], Optional[int]]:
+        """Only rows that carry a value in one of the `needed` columns, and the
+        id the search stopped at if time ran out: see
+        history_buckets.gather_rows."""
+        def read(low, high, most):
+            with self._within(deadline):
+                return self._newest(table, names, needed, low, high, most)
+        got, cut_at = _hb.gather_rows(read, self.low_id, self.high_id, limit)
+        return self._in_right_pass(names, got), cut_at
+
+    def _in_right_pass(self, names: Sequence[str],
+                       got: List[Tuple[Any, ...]]) -> List[Tuple[Any, ...]]:
+        """Rows newest first, with their times put in the right pass through a
+        repeated hour."""
+        if "ts" not in names or not self._repeats or self._latest is None:
+            return got
+        at = list(names).index("ts")
+        times = self._first_pass([r[at] for r in got], self._latest)
+        return [r[:at] + (t,) + r[at + 1:] for r, t in zip(got, times)]
+
+    def last_row(self, table: str, names: Sequence[str],
+                 below: Optional[int] = None) -> Optional[Tuple[Any, ...]]:
+        """The newest row before the window (or before id `below`)."""
+        got = self._newest(table, ["id"] + list(names), (), None,
+                           self.low_id if below is None else below, 1)
+        if not got:
+            return None
+        return tuple(self._settled(table, got[0][0], v) if n == "ts" else v
+                     for n, v in zip(names, got[0][1:]))
+
+    def first_time(self, table: str) -> Optional[datetime]:
+        """When the table's oldest row was written; None for an empty table."""
+        got = self._run(f"SELECT id, {_to_utc('ts')} FROM {_qi(table)} ORDER BY id LIMIT 1")
+        return self._settled(table, *got[0]) if got else None
+
+    def look_back(self, table: str, names: Sequence[str], deadline: float,
+                  below: Optional[int] = None):
+        """Each column's last value before the window (or before id `below`):
+        see history_buckets.walk_back."""
+        def find(wanted, low, high):
+            with self._within(deadline):
+                got = self._newest(table, ["id", "ts"] + list(wanted), wanted, low, high, 1)
+            if not got:
+                return None
+            return (got[0][0], self._settled(table, got[0][0], got[0][1])) + got[0][2:]
+        lowest = self._run(f"SELECT min(id) FROM {_qi(table)}")[0][0]
+        return _hb.walk_back(find, names, self.low_id if below is None else below, lowest)
+
+    # -- counts ------------------------------------------------------------
+
+    def summary(self, table: str, states: Sequence[Tuple[str, str]], row_cap: int,
+                deadline: float) -> Dict[str, Any]:
+        """Counts instead of rows. `states` is (name, kind) for each column.
+        Reads at most about the newest row_cap rows of the window."""
+        q = _qi(table)
+        low = max(self.low_id, self.high_id - row_cap)
+        parts = ["count(*)", "min(id)", "max(id)"]
+        for name, kind in states:
+            col = _qi(name)
+            value = col
+            if kind == "on_off":
+                value = f"{col}::int"
+            elif kind in ("text", "unknown"):
+                # By the plain order of the characters, as SQLite does.
+                value = f"NULLIF(btrim({col}::text), '') COLLATE \"C\""
+            parts += [f"count({col})", f"min({value})", f"max({value})"]
+        hour_start = "date_trunc('hour', ts)"
+        with self._within(deadline):
+            agg = self._run(f"SELECT {', '.join(parts)} FROM {q} WHERE id >= $1 AND id < $2",
+                            low, self.high_id)[0]
+        with self._within(deadline):
+            hours = self._run(f"SELECT {_to_utc(hour_start)} AS h, count(*) FROM {q} "
+                              f"WHERE id >= $1 AND id < $2 GROUP BY 1", low, self.high_id)
+        # The first and last rows written, not the lowest and highest times:
+        # those differ when the clocks go back.
+        oldest, newest = (None if row_id is None else self.last_row(table, ["ts"], row_id + 1)[0]
+                          for row_id in agg[1:3])
+        return {"low_id": low, "truncated": low > self.low_id, "total": int(agg[0]),
+                "oldest": oldest, "newest": newest,
+                "per_hour": [(hour, int(n)) for hour, n in hours],
+                "columns": {name: tuple(_plain(v) for v in agg[3 + 3 * i: 6 + 3 * i])
+                            for i, (name, _) in enumerate(states)}}
+
+    def figures(self, table: str, names: Sequence[str], low_id: int, deadline: float
+                ) -> Dict[str, Tuple[int, int, Optional[float], Optional[float]]]:
+        """For columns that hold numbers as text: (how many are numbers, how
+        many are empty, lowest, highest), by value rather than by alphabet."""
+        words = ", ".join(f"'{word}'" for word in ("",) + _EMPTY_WORDS)
+        parts = []
+        for name in names:
+            text = f"btrim({_qi(name)}::text, ' ' || chr(9) || chr(10) || chr(13))"
+            number = (f"CASE WHEN length({text}) <= {_hb.LONGEST_NUMBER} AND {text} ~ "
+                      f"'{_NUMBER_TEXT}' THEN CAST({text} AS double precision) END")
+            parts += [f"count({number})",
+                      f"sum(CASE WHEN lower({text}) IN ({words}) THEN 1 ELSE 0 END)",
+                      f"min({number})", f"max({number})"]
+        with self._within(deadline):
+            agg = self._run(f"SELECT {', '.join(parts)} FROM {_qi(table)} "
+                            f"WHERE id >= $1 AND id < $2", int(low_id), self.high_id)[0]
+        return {name: (int(agg[4 * i]), int(agg[4 * i + 1] or 0),
+                       _plain(agg[4 * i + 2]), _plain(agg[4 * i + 3]))
+                for i, name in enumerate(names)}

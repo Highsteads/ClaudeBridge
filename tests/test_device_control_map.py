@@ -11,6 +11,8 @@
 import base64
 import datetime
 import logging
+import os
+import re
 
 import pytest
 
@@ -367,11 +369,118 @@ def test_a_bad_window_is_refused(rig):
     assert out["success"] is False and "19:30-20:30" in out["error"]
 
 
+def _todays_log(logs, text):
+    now = datetime.datetime.now()
+    (logs / f"{now:%Y-%m-%d} Events.txt").write_text(
+        f"{now:%Y-%m-%d %H:%M:%S}.000\t{text}\n", encoding="utf-8")
+
+
 def test_no_changes_says_so(rig):
-    cmap, _ = rig
+    cmap, logs = rig
+    _todays_log(logs, "Application\tnothing about the lamp")
     out = cmap.explain_device_changes(DEV_LAMP)
     assert out["change_count"] == 0
     assert any("No change" in n for n in out["notes"])
+    # The days before today have no file here, and the reply says so.
+    assert any("no log file" in n for n in out["notes"])
+
+
+def test_a_log_that_could_not_be_read_is_not_no_changes(rig):
+    cmap, _ = rig                       # an empty Logs folder
+    out = cmap.explain_device_changes(DEV_LAMP)
+    assert out["success"] is False and "change_count" not in out
+    assert "no log file" in out["error"]
+    assert out["log_scan"]["files_missing"]
+
+
+def _switched_on(at):
+    """A history reader that knows of one change: the lamp came on at `at`."""
+    stored = at.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return lambda *a: {"success": True, "value_before": {"onoffstate": False},
+                       "rows": [{"ts": stored, "onoffstate": True}]}
+
+
+@pytest.mark.parametrize("tool", ["explain_device_changes", "investigate_event"])
+def test_changes_in_the_history_are_kept_when_there_is_no_log(rig, tool):
+    cmap, _ = rig                       # an empty Logs folder
+    at = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=1)
+    cmap.history_reader = _switched_on(at)
+    if tool == "explain_device_changes":
+        out = cmap.explain_device_changes(DEV_LAMP)
+        assert out["change_count"] == 1
+        assert out["events"][0]["time"] == at.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        out = cmap.detail.investigate_event(device_id=DEV_LAMP)
+        assert out["target_event"]["timestamp"] == at.strftime("%Y-%m-%d %H:%M:%S")
+    assert out["success"] is True and out["change_source"] == "SQL Logger history"
+    said = " ".join(out["notes"])
+    assert "could not be searched" in said and out["log_scan"]["files_missing"]
+    # Nobody read the log, so nothing is claimed of what it holds.
+    for claim in ("does not log its changes", "Nothing in the event log", "lines in the event log"):
+        assert claim not in said, said
+
+
+def test_what_history_said_goes_with_the_refusal_when_there_is_no_log(rig):
+    cmap, _ = rig                       # an empty Logs folder
+    cmap.history_reader = lambda *a: {"success": False, "error": "no such table"}
+    out = cmap.explain_device_changes(DEV_LAMP)
+    assert out["success"] is False and "could not be searched" in out["error"]
+    assert "no such table" in out["error"]
+    out = cmap.detail.investigate_event(device_id=DEV_LAMP)
+    assert out["success"] is False and "could not be searched" in out["error"]
+    assert any("no such table" in n for n in out["notes"])
+    assert out["error"] not in out["notes"]         # said once
+
+
+def test_a_read_cut_off_by_time_is_said_in_the_notes(rig, monkeypatch):
+    cmap, logs = rig
+    now = datetime.datetime.now()
+    text = "".join(f"{now:%Y-%m-%d %H:%M:%S}.000\tApp\tnoise {i}\n" for i in range(1500))
+    (logs / f"{now:%Y-%m-%d} Events.txt").write_text(text, encoding="utf-8")
+    ticks = iter(range(0, 100000, 6))
+    monkeypatch.setattr(lq, "_monotonic", lambda: next(ticks))
+    out = cmap.explain_device_changes(DEV_LAMP)
+    assert out["log_scan"]["stopped_early"] is True
+    assert any("Stopped after" in n for n in out["notes"])
+
+
+@pytest.mark.parametrize("tool", ["who_controls", "find_automation_references"])
+def test_a_script_that_could_not_be_read_is_named(rig, monkeypatch, tool):
+    """It names the device, and a delete may follow the answer."""
+    import builtins
+    cmap, _ = rig
+    folder = cmap.script_dirs_provider()[0]
+    shut = os.path.join(folder, "Shut.py")
+    with open(shut, "w", encoding="utf-8") as fh:
+        fh.write(f"indigo.device.turnOn({DEV_LAMP})\n")
+    cmap.detail.script_dirs_provider = cmap.script_dirs_provider
+
+    def ask():
+        return (cmap.who_controls(DEV_LAMP) if tool == "who_controls"
+                else cmap.detail.find_automation_references("device", DEV_LAMP))
+    assert not [n for n in ask()["notes"] if "could not be read" in n]
+    real = builtins.open
+
+    def no_entry(path, *a, **kw):
+        if str(path) == shut:
+            raise PermissionError(13, "no")
+        return real(path, *a, **kw)
+    monkeypatch.setattr(builtins, "open", no_entry)
+    note = [n for n in ask()["notes"] if "could not be read" in n]
+    assert len(note) == 1 and "Shut.py" in note[0] and "not known" in note[0]
+
+
+def test_the_contains_filter_searches_what_the_caller_may_see(rig):
+    from mcp_server.common import text_filter
+    cmap, logs = rig
+    _todays_log(logs, 'Z-Wave\treceived "Test Lamp" status update is on by zq7-hidden')
+    assert cmap.explain_device_changes(DEV_LAMP, contains="zq7")["change_count"] == 1
+    token = text_filter.set_secrets(lambda: {"zq7-hidden": "A_KEY"})
+    try:
+        assert cmap.explain_device_changes(DEV_LAMP, contains="zq7")["change_count"] == 0
+        assert cmap.explain_device_changes(DEV_LAMP, contains="is on")["change_count"] == 1
+    finally:
+        text_filter.reset_secrets(token)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -434,8 +543,25 @@ def test_timing_alone_never_names_a_cause(rig):
     assert event["nearest_activity"]["name"] == "Kitchen Sink Leak Sensor"
 
 
-def test_a_script_line_explains_a_change_whose_automation_is_hidden(rig):
+def _switch(tmp_path, ident, **fields):
+    """Set fields of one automation in the made-up database: true or false, or
+    a number."""
+    path = tmp_path / "Synthetic.indiDb"
+    text = path.read_text(encoding="utf-8")
+    start = text.index(f'<ID type="integer">{ident}</ID>')
+    end = text.index("<ActionGroup", start)
+    record = text[start:end]
+    for name, value in fields.items():
+        kind = "bool" if isinstance(value, bool) else "integer"
+        record = re.sub(rf"<{name} [^/]*</{name}>", "", record)
+        record += f'<{name} type="{kind}">{str(value).lower()}</{name}>'
+    path.write_text(text[:start] + record + text[end:], encoding="utf-8")
+
+
+def test_a_script_line_explains_a_change_whose_automation_is_hidden(rig, tmp_path):
     cmap, logs = rig
+    # At sunset, so that its hour is not a fixed one.
+    _switch(tmp_path, SCHED_LINKED, Enabled=True, TimeType=2)
     at = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=2)
     _write(logs, [
         (at - datetime.timedelta(seconds=1),
@@ -447,8 +573,9 @@ def test_a_script_line_explains_a_change_whose_automation_is_hidden(rig):
     assert out["change_count"] == 1                 # the script line is evidence, not a change
     cause = out["events"][0]["likely_cause"]
     assert cause["entity_type"] == "script"
-    assert set(cause["run_by_one_of"]) == {"Evening Lamp Script",
-                                           "Lamp Off When Sensor Clears"}
+    # Only the one that runs a script and could switch it on: the other
+    # hidden automation has a plain off step.
+    assert cause["run_by_one_of"] == ["Evening Lamp Script"]
     assert {h["name"] for h in out["hidden_from_event_log"]} == {
         "Evening Lamp Script", "Lamp Off When Sensor Clears"}
     assert any("stay out of the event log" in n for n in out["notes"])
@@ -460,8 +587,10 @@ def test_history_changes_forward_fills_sparse_rows():
             {"ts": "2026-11-20 20:00:00", "onoffstate": True, "brightnesslevel": 60},
             {"ts": "2026-11-20 20:10:00", "onoffstate": None, "brightnesslevel": 30},
             {"ts": "2026-11-20 23:00:00", "onoffstate": "0", "brightnesslevel": None}]
-    got = [(ts.strftime("%H:%M"), what) for ts, what in dcm.history_changes(reversed(rows))]
-    assert got == [("20:00", "turned on at 60%"), ("20:10", "brightness 30%"),
+    before = {"onoffstate": 0, "brightnesslevel": 0}
+    got = [(ts.strftime("%H:%M"), what)
+           for ts, what in dcm.history_changes(reversed(rows), before)]
+    assert got == [("20:00", "turned on at 60%"), ("20:10", "brightness 30%, was 60%"),
                    ("23:00", "turned off")]
 
 
@@ -471,9 +600,9 @@ def test_a_device_its_plugin_never_logs_falls_back_to_history(rig):
     fmt = "%Y-%m-%d %H:%M:%S"
     asked = []
 
-    def reader(did, hours, columns):
+    def reader(did, hours, columns, seconds=None):
         asked.append((did, hours, tuple(columns)))
-        return {"success": True, "rows": [
+        return {"success": True, "value_before": {"onoffstate": False}, "rows": [
             {"ts": (at - datetime.timedelta(hours=1)).strftime(fmt), "onoffstate": False},
             {"ts": at.strftime(fmt), "onoffstate": True}]}
 
@@ -489,21 +618,29 @@ def test_a_device_its_plugin_never_logs_falls_back_to_history(rig):
     assert asked[0] == (DEV_LAMP, 24, ("onoffstate", "brightnesslevel"))
 
 
-def test_history_is_not_read_when_the_log_has_the_changes(rig):
+def test_a_change_in_the_log_and_in_history_is_one_change(rig):
+    """Stored history is read as well, since a plugin may log its own commands
+    and say nothing of the switch on the wall. What both have counts once."""
     cmap, logs = rig
     _evening_week(logs)
-    def reader(did, hours, columns):
-        if did == DEV_LAMP:
-            pytest.fail("the lamp's own history was read although the log had its changes")
-        return {"success": False, "error": "no table"}
+    cmap.history_reader = lambda *a: {"success": False, "error": "no table"}
+    log_only = cmap.explain_device_changes(DEV_LAMP)
+    assert log_only["change_source"] == "event log"
+    assert "without a line in the event log was not checked" in " ".join(log_only["notes"])
+    rows = [{"ts": e["time"][:19], "onoffstate": "off" not in e["what"]}
+            for e in log_only["events"]]
+
+    def reader(did, hours, columns, seconds=None):
+        return {"success": did == DEV_LAMP, "error": "no table", "rows": rows, "value_before": {}}
     cmap.history_reader = reader
-    assert cmap.explain_device_changes(DEV_LAMP)["change_source"] == "event log"
+    both = cmap.explain_device_changes(DEV_LAMP)
+    assert both["change_source"] == "event log" and both["events"] == log_only["events"]
 
 
 def _sensor_history(times):
     fmt = "%Y-%m-%d %H:%M:%S"
 
-    def reader(did, hours, columns):
+    def reader(did, hours, columns, seconds=None):
         if did != DEV_SENSOR:
             return {"success": False, "error": "no table"}
         rows = [{"ts": ts.strftime(fmt), "onoffstate": None} for ts in times]   # empty rows
@@ -512,8 +649,9 @@ def _sensor_history(times):
     return reader
 
 
-def test_a_change_with_no_log_line_is_traced_through_what_its_trigger_watches(rig):
+def test_a_change_with_no_log_line_is_traced_through_what_its_trigger_watches(rig, tmp_path):
     cmap, logs = rig
+    _switch(tmp_path, TRIG_MOTION, Stealth=True)
     at = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=2)
     cmap.history_reader = _sensor_history([at])
     _write(logs, [(at, _line(at, "Z-Wave", 'sent "Test Lamp" set brightness to 30'))])
@@ -568,7 +706,7 @@ def test_a_history_row_with_no_value_is_not_a_change(rig):
     cmap, logs = rig
     at = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=2)
     fmt = "%Y-%m-%d %H:%M:%S"
-    cmap.history_reader = lambda did, hours, columns: {"success": True, "rows": [
+    cmap.history_reader = lambda did, hours, columns, seconds=None: {"success": True, "rows": [
         {"ts": at.strftime(fmt), "onoffstate": None, "battery": None},
         {"ts": (at - datetime.timedelta(minutes=10)).strftime(fmt), "onoffstate": 1}]}
     _write(logs, [(at, _line(at, "Z-Wave", 'sent "Test Lamp" on'))])

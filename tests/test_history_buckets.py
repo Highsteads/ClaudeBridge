@@ -67,16 +67,18 @@ def hist(tmp_path, monkeypatch, london):
 
 
 def _buckets(reply, col):
-    return [(b["start"][11:16], b["values"][col]) for b in reply["buckets"]]
+    """(start, {figure: value}) of each bucket given for a column."""
+    entry = reply["columns"][col]
+    assert entry["header"][0] == "from"
+    return [(row[0][11:16], dict(zip(entry["header"][1:], row[1:]))) for row in entry["rows"]]
 
 
 def test_hourly_buckets_weight_each_value_by_how_long_it_was_held(hist):
     r = hist.device_history(10, hours=6, bucket_minutes=60,
                             columns=["onoffstate", "watts", "mode"])
     assert r["success"] is True and r["bucket_count"] == 6
-    assert [b["start"][11:16] for b in r["buckets"]] == [
-        "06:00", "07:00", "08:00", "09:00", "10:00", "11:00"]
     watts = dict(_buckets(r, "watts"))
+    assert list(watts) == ["06:00", "07:00", "08:00", "09:00", "10:00", "11:00"]
     # 40 W held from before the window until 07:45, then 12.5 W.
     assert watts["06:00"] == {"mean": 40.0, "min": 40.0, "max": 40.0, "last": 40.0, "writes": 0}
     assert watts["07:00"] == {"mean": 33.125, "min": 12.5, "max": 40.0, "last": 12.5,
@@ -85,8 +87,12 @@ def test_hourly_buckets_weight_each_value_by_how_long_it_was_held(hist):
                               "writes": 2}
     assert watts["11:00"] == {"mean": 13.3333, "min": 0.0, "max": 80.0, "last": 0.0,
                               "writes": 1}
-    assert r["columns"]["watts"] == {"kind": "number", "writes": 4,
-                                     "value_at_start_known": True}
+    entry = r["columns"]["watts"]
+    assert entry["header"] == ["from", "mean", "min", "max", "last", "writes"]
+    assert (entry["kind"], entry["writes"]) == ("number", 4)
+    # What was held when the window opened, and since when: 06:00 the day before.
+    assert (entry["value_at_start"], entry["value_at_start_since"]) == (
+        40.0, "2026-12-09 06:00:00")
 
 
 def test_an_on_off_column_gives_the_share_of_time_on(hist):
@@ -102,6 +108,7 @@ def test_an_on_off_column_gives_the_share_of_time_on(hist):
 def test_a_text_column_gives_its_last_value_and_writes_only(hist):
     r = hist.device_history(10, hours=6, bucket_minutes=60, columns=["mode"])
     mode = dict(_buckets(r, "mode"))
+    assert r["columns"]["mode"]["header"] == ["from", "last", "writes"]
     assert mode["06:00"] == {"last": "auto", "writes": 0}
     assert mode["09:00"] == {"last": "boost", "writes": 1}
     assert mode["11:00"] == {"last": "auto", "writes": 1}
@@ -110,18 +117,20 @@ def test_a_text_column_gives_its_last_value_and_writes_only(hist):
 def test_time_before_a_columns_first_value_is_unknown_not_guessed(hist):
     r = hist.device_history(11, hours=6, bucket_minutes=60, columns=["temperature"])
     t = dict(_buckets(r, "temperature"))
-    assert t["06:00"] is None and t["09:00"] is None
+    assert list(t) == ["10:00", "11:00"]          # buckets nothing is known about are left out
     # 20 degrees from 10:00, 22 from 11:30: the 11:00 bucket is fully known.
     assert t["10:00"] == {"mean": 20.0, "min": 20.0, "max": 20.0, "last": 20.0, "writes": 1}
     assert t["11:00"] == {"mean": 21.0, "min": 20.0, "max": 22.0, "last": 22.0, "writes": 1}
-    assert r["columns"]["temperature"]["value_at_start_known"] is False
+    entry = r["columns"]["temperature"]
+    assert entry["value_at_start"] is None and entry["known_from"] == "2026-12-10 10:00:00"
+    assert "known_share" not in entry["header"]
 
 
 def test_a_partly_known_bucket_says_how_much_is_known(hist):
     r = hist.device_history(11, hours=6, bucket_minutes=180, columns=["temperature"])
     # Buckets 06:00-09:00 (nothing) and 09:00-12:00 (known from 10:00 only).
     t = dict(_buckets(r, "temperature"))
-    assert t["06:00"] is None
+    assert "06:00" not in t
     assert t["09:00"]["known_share"] == pytest.approx(2 / 3, abs=1e-3)
     assert t["09:00"]["mean"] == pytest.approx((20 * 90 + 22 * 30) / 120, abs=1e-4)
 
@@ -129,14 +138,16 @@ def test_a_partly_known_bucket_says_how_much_is_known(hist):
 def test_a_part_hour_window_is_cut_at_both_ends(hist, monkeypatch):
     monkeypatch.setattr(hist.mod, "_now_utc", lambda: NOW + timedelta(minutes=20))
     r = hist.device_history(10, hours=2, bucket_minutes=60, columns=["watts"])
-    spans = [(b["start"][11:16], b["end"][11:16]) for b in r["buckets"]]
-    assert spans == [("10:20", "11:00"), ("11:00", "12:00"), ("12:00", "12:20")]
+    assert [start for start, _ in _buckets(r, "watts")] == ["10:20", "11:00", "12:00"]
+    assert r["window_from"] == "2026-12-10 10:20:00" and r["window_to"] == "2026-12-10 12:20:00"
 
 
 def test_daily_buckets_start_at_local_midnight(hist):
     r = hist.device_history(10, hours=48, bucket_minutes=1440, columns=["watts"])
-    starts = [b["start"] for b in r["buckets"]]
-    assert starts == ["2026-12-08 12:00:00", "2026-12-09 00:00:00", "2026-12-10 00:00:00"]
+    assert r["bucket_count"] == 3
+    # The first row is from 06:00 on the 9th, so the 8th has nothing known.
+    starts = [row[0] for row in r["columns"]["watts"]["rows"]]
+    assert ["2026-12-08 12:00:00"] + starts == ["2026-12-08 12:00:00", "2026-12-09 00:00:00", "2026-12-10 00:00:00"]
 
 
 def test_the_clock_change_makes_one_bucket_shorter_and_moves_none(london):
@@ -155,13 +166,13 @@ def test_the_clock_change_makes_one_bucket_shorter_and_moves_none(london):
 
 def test_only_primary_key_ranges_are_read(hist, monkeypatch):
     statements = []
-    real = hist.mod.sqlite3.connect
+    real = sqlite3.connect
 
     def traced(*a, **k):
         conn = real(*a, **k)
         conn.set_trace_callback(statements.append)
         return conn
-    monkeypatch.setattr(hist.mod.sqlite3, "connect", traced)
+    monkeypatch.setattr(sqlite3, "connect", traced)
     r = hist.device_history(10, hours=6, bucket_minutes=60, columns=["watts", "onoffstate"])
     assert r["success"] is True
     reads = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
@@ -179,7 +190,7 @@ def test_a_cap_on_rows_read_is_reported_and_nothing_older_is_counted(hist, monke
     w = dict(_buckets(r, "watts"))
     # Rows kept: 09:20 and 11:10. Before 09:20 nothing is counted; from it,
     # the 100 W written at 09:00 is the value carried in.
-    assert w["06:00"] is None and w["08:00"] is None
+    assert list(w) == ["09:00", "10:00", "11:00"]
     assert w["09:00"]["known_share"] == pytest.approx(40 / 60, abs=1e-3)
     assert w["09:00"]["mean"] == 80.0
 
@@ -202,13 +213,13 @@ def test_a_bucket_length_that_does_not_divide_a_day_is_refused(hist, given, why)
 
 
 def test_too_many_buckets_are_refused_before_any_read(hist, monkeypatch):
-    monkeypatch.setattr(hist.mod.sqlite3, "connect",
+    monkeypatch.setattr(sqlite3, "connect",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("read")))
     r = hist.device_history(10, hours=744, bucket_minutes=5, columns=["watts"])
     assert r["success"] is False and "up to 8929 buckets" in r["error"]
 
 
-@pytest.mark.parametrize("hours,minutes,ok", [(499, 60, True), (500, 60, False),
+@pytest.mark.parametrize("hours,minutes,ok", [(498, 60, True), (499, 60, False),
                                               (41, 5, True), (42, 5, False)])
 def test_the_bucket_cap_counts_the_extra_bucket_an_unaligned_start_makes(hist, monkeypatch,
                                                                          hours, minutes, ok):
@@ -265,13 +276,13 @@ def test_two_reply_shapes_at_once_are_refused(hist, kwargs):
 
 def test_list_columns_gives_each_column_and_its_kind_without_rows(hist, monkeypatch):
     statements = []
-    real = hist.mod.sqlite3.connect
+    real = sqlite3.connect
 
     def traced(*a, **k):
         conn = real(*a, **k)
         conn.set_trace_callback(statements.append)
         return conn
-    monkeypatch.setattr(hist.mod.sqlite3, "connect", traced)
+    monkeypatch.setattr(sqlite3, "connect", traced)
     r = hist.device_history(10, list_columns=True)
     assert r["success"] is True and r["column_count"] == 3
     assert r["columns"] == [{"name": "onoffstate", "kind": "on_off"},
@@ -296,13 +307,17 @@ def test_after_a_cap_each_column_carries_its_value_from_just_before_the_rows_kep
                                                                                   monkeypatch):
     from mcp_server.tools.plugin_dev_tools import history_buckets as hb
     monkeypatch.setattr(hb, "ROW_CAP", 2)
-    r = hist.device_history(10, hours=6, bucket_minutes=60, columns=["watts", "onoffstate"])
+    r = hist.device_history(10, hours=6, bucket_minutes=60,
+                            columns=["watts", "onoffstate", "mode"])
     # Rows kept: 09:20 and 11:10. The switch was last written at 09:00 (on),
     # the row just before them, so from 09:20 it is on, not the 06:30 'off'.
     on = dict(_buckets(r, "onoffstate"))
     assert on["09:00"]["mean"] == 1.0 and on["09:00"]["last"] is True
+    # The mode was set to boost by that same row; before the window it was auto.
+    assert dict(_buckets(r, "mode"))["09:00"]["last"] == "boost"
     # Carried in at 09:20, not at the window's 06:00 start.
-    assert r["columns"]["onoffstate"]["value_at_start_known"] is False
+    assert r["columns"]["onoffstate"]["value_at_start"] is None
+    assert r["columns"]["onoffstate"]["known_from"] == "2026-12-10 09:20:00"
 
 
 
@@ -312,6 +327,8 @@ def test_text_that_reads_true_or_false_is_not_averaged(london):
     assert hb.column_kind(None, ["1.5", 2]) == "number"
     assert hb.column_kind("TEXT", ["1.5", "2"]) == "number"   # a String state holding numbers
     assert hb.column_kind("TEXT", ["1.5", "high"]) == "text"
+    assert hb.column_kind("TEXT", ["1.5", "1_000"]) == "text"      # a code, not a thousand
+    assert hb.column_kind("TEXT", ["", " "]) == "text" and hb.column_kind("TEXT", []) == "text"
     assert hb.column_kind(None, [float("nan"), 3.0]) == "number"   # a NaN does not demote it
     assert hb.declared_kind("interval") == "text" and hb.declared_kind("point") == "text"
     assert hb.declared_kind("double precision") == "number"
@@ -329,8 +346,9 @@ def test_a_value_that_is_not_a_finite_number_is_never_a_figure(london):
     reply = hb.build_reply("t", 1, 2, False, 60, ["x"], {"x": "double precision"},
                            [(datetime(2026, 12, 10, 10, 30), {"x": float("nan")}),
                             (datetime(2026, 12, 10, 11, 0), {"x": 4.0})],
-                           {"x": 2.0}, start, end, False)
-    first = reply["buckets"][0]["values"]["x"]
+                           {"x": (datetime(2026, 12, 9), 2.0)}, start, end, False)
+    first = _buckets(reply, "x")[0][1]
+    assert reply["columns"]["x"]["not_counted"] == 1
     assert first["min"] == 2.0 and first["max"] == 2.0 and first["mean"] == 2.0
     assert first["known_share"] == 0.5                       # the NaN half is unknown
     import json
@@ -345,3 +363,23 @@ def test_the_bucket_count_bound_holds_across_the_spring_clock_change(london):
             end = day + timedelta(minutes=step)
             edges = hb.bucket_edges(end - timedelta(hours=hours), end, minutes)
             assert len(edges) - 1 <= hb.bucket_count_at_most(hours, minutes), (minutes, end)
+
+
+def test_the_bucket_count_bound_holds_where_the_clocks_move_by_half_an_hour(monkeypatch):
+    from mcp_server.tools.plugin_dev_tools import history_buckets as hb
+    monkeypatch.setenv("TZ", "Australia/Lord_Howe")
+    _time.tzset()
+    try:
+        day = datetime(2026, 10, 3, 6, 0)            # UTC; forward half an hour at 15:30
+        most = 0
+        for minutes, hours in ((60, 3), (120, 6), (30, 3)):
+            for step in range(0, 24 * 60, 5):
+                end = day + timedelta(minutes=step)
+                count = len(hb.bucket_edges(end - timedelta(hours=hours), end, minutes)) - 1
+                assert count <= hb.bucket_count_at_most(hours, minutes), (minutes, end)
+                if minutes == 60:
+                    most = max(most, count)
+        assert most == 5, "three hours really can be cut into five one-hour buckets there"
+    finally:
+        monkeypatch.undo()
+        _time.tzset()

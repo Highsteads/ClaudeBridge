@@ -149,9 +149,9 @@ def test_a_menu_item_drops_every_cached_read():
     from mcp_server.common.tool_cache import ToolCache
     for menu_tool in ("execute_plugin_menu_item", "execute_client_menu_item"):
         cache = ToolCache(default_ttl=60, logger=_LOG)
-        cache.get_or_compute("list_plugins", {}, lambda: '{"plugins": []}')
+        cache.get_or_compute("list_variables", {}, lambda: '{}')
         assert cache.invalidate_for_tool(menu_tool) == 1
-        _, hit = cache.get_or_compute("list_plugins", {}, lambda: '{"plugins": []}')
+        _, hit = cache.get_or_compute("list_variables", {}, lambda: '{}')
         assert hit is False
 
 

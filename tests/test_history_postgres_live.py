@@ -28,7 +28,8 @@
 
 import glob
 import os
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -185,6 +186,29 @@ def test_named_columns_limit_and_errors(pg):
     assert missing["success"] is False and "No SQL Logger table" in missing["error"]
 
 
+def test_named_columns_buckets_and_numbers_held_as_text(pg):
+    """The statements only the newer modes send: the look back, the filter on
+    named columns, and text read as numbers."""
+    pg.db.execute("CREATE TABLE device_history_9002 (id integer primary key generated always as "
+                  "identity, ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP, level text, flag boolean)")
+    pg.db.execute("INSERT INTO device_history_9002 (ts, level, flag) VALUES "
+                  "((now() - interval '9 hours')::timestamp, '7', true), "
+                  "((now() - interval '3 hours')::timestamp, '100', NULL), "
+                  "((now() - interval '2 hours')::timestamp, ' ', NULL), "
+                  "((now() - interval '1 hours')::timestamp, '9.5', NULL)")
+    reply = pg.handler.device_history(9002, hours=4, columns=["level", "flag"])
+    assert reply["success"] is True, reply
+    assert [r[1] for r in reply["rows"]] == ["9.5", " ", "100"]
+    assert reply["value_before"]["level"]["value"] == "7"
+    assert reply["value_before"]["flag"]["value"] is True
+    reply = pg.handler.device_history(9002, hours=4, summary=True)
+    assert reply["columns"]["level"] == {"rows_with_value": 3, "min": 9.5, "max": 100.0,
+                                         "not_counted": 1}
+    reply = pg.handler.device_history(9002, hours=4, columns=["level"], bucket_minutes=60)
+    assert reply["columns"]["level"]["kind"] == "number"
+    assert reply["columns"]["level"]["value_at_start"] == "7"
+
+
 def test_the_summary_counts_and_handles_a_boolean_column(pg):
     reply = pg.handler.device_history(9001, summary=True)
     assert reply["success"] is True, reply
@@ -251,8 +275,11 @@ def test_a_summary_over_its_time_budget_is_cancelled_and_the_connection_survives
                   "(g * interval '1 second'))::timestamp, g::real FROM generate_series(400000, 1, -1) g")
     history = pg.pgh.PostgresHistory.connect([("t", _settings())], _indigo_base())
     try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        assert history.open_window("device_history_9002", now - timedelta(days=30), None)
         with pytest.raises(pg.pgh.BudgetExceeded):
-            history.summary("device_history_9002", [("watts", "real")], 1, 1_000_000, 0.001)
+            history.summary("device_history_9002", [("watts", "number")], 1_000_000,
+                            time.monotonic() + 0.005)
         assert history.has_table("device_history_9002")      # still usable afterwards
     finally:
         history.close()
@@ -265,7 +292,6 @@ def test_a_summary_over_its_time_budget_is_cancelled_and_the_connection_survives
 
 
 def test_an_unreachable_server_is_a_clear_error_inside_the_time_limit(pg, tmp_path, monkeypatch):
-    import time
     prefs = os.path.join(pg.mod._indigo_base(), "Preferences", "Plugins", pg.mod._SQL_LOGGER_PREFS)
     text = open(prefs, encoding="utf-8").read().replace(f"{HOST}:{PORT}", f"{HOST}:1")
     open(prefs, "w", encoding="utf-8").write(text)

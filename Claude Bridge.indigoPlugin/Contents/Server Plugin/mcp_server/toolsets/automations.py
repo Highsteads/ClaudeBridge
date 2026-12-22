@@ -171,21 +171,23 @@ def find_automation_references(ctx, entity_type, entity_id, include_server_check
 
 
 @tool("investigate_event", scope="read", redact_output=True,
-      description=("Answer 'what caused this device change?' — finds the change in the event "
-                   "log, collects trigger/schedule/action-group activity in a window around it, "
-                   "and ranks candidates by temporal proximity plus structural evidence (does "
-                   "the automation actually act on the device, directly or through action-group "
-                   "chains?). Reports likelihood with evidence, never certainty."),
+      description=("Answer 'what caused this device change?' for one change, in depth: its "
+                   "likely cause with the evidence, everything that ran near it and why each "
+                   "was ruled in or out, and what is hidden from the event log. Found in the "
+                   "event log, or in stored history when the log has no line for it. A "
+                   "likelihood, never a certainty; no cause is named when none can be shown. "
+                   "explain_device_changes covers every change over days."),
       properties={
           "device_id": number("Device whose change to investigate (or use search_text)"),
           "search_text": string("Log-line fragment to locate the target event instead of "
-                                "device_id"),
-          "around_time": string("Investigate the match nearest this time (HH:MM[:SS] today, "
-                                "or full YYYY-MM-DD HH:MM:SS)"),
-          "occurrence": number("1 = most recent match, 2 = one before, ... (default 1)"),
+                                "device_id; links to a device are then not checked"),
+          "around_time": string("Investigate the change nearest this time, within 5 minutes "
+                                "(HH:MM[:SS], the last time it was that, or full "
+                                "YYYY-MM-DD HH:MM:SS for any day)"),
+          "occurrence": number("1 = most recent change, 2 = one before, ... (default 1)"),
           "lookback_seconds": number("Candidate window before the event (default 60)"),
           "lookahead_seconds": number("Candidate window after the event (default 5)"),
-          "search_days": number("How many days of logs to search for the target event "
+          "search_days": number("How many days to search when around_time is not given "
                                 "(default 2, max 14)"),
       })
 def investigate_event(ctx, device_id=None, search_text=None, around_time=None, occurrence=None,
@@ -239,11 +241,12 @@ def who_controls(ctx, device, include_scripts=True, include_plugins=True,
 
 
 @tool("explain_device_changes", scope="read", redact_output=True,
-      description=("What changed one device, every time, over the last days: each logged "
-                   "change with its day, what happened and the most likely cause (the "
-                   "trigger, schedule or action group that ran just before and acts on it), "
-                   "plus a summary by cause with the times it happened. Changes with no "
-                   "automation near them are counted as manual or outside Indigo. Narrow it "
+      description=("What changed one device, every time, over the last days: each change "
+                   "with its day, what happened and the most likely cause (a trigger, schedule "
+                   "or action group that ran just before and does that to it, or Claude Bridge "
+                   "itself), plus a summary by cause with the times it happened. Where no "
+                   "cause can be shown it says so, and names automations hidden from the event "
+                   "log as possible. Narrow it "
                    "with between ('19:30-20:30', may cross midnight) and contains ('on', "
                    "'off', 'brightness'). Use it for 'what turned this on at 8pm last week?' "
                    "or 'why does this keep coming on?'; investigate_event looks at one change "
@@ -252,7 +255,7 @@ def who_controls(ctx, device, include_scripts=True, include_plugins=True,
           "device": DEVICE,
           "days": number("How many days back to look (default 7, most 14)"),
           "between": string("Only changes in this time of day, e.g. '19:30-20:30'"),
-          "contains": string("Only changes whose log text contains this, e.g. 'on'"),
+          "contains": string("Only changes whose text has this word, e.g. 'on'"),
           "limit": number("Most changes to list, newest first (default 50, most 200)"),
           "lookback_seconds": number("How long before a change to look for its cause "
                                      "(default 60, most 3600); raise it for long delays"),

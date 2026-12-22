@@ -36,6 +36,7 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...common.web_address import ASSUMED, local_web_server
 from ...common.control_page import PAGE_FLAGS_WITH_ACTIONS, describe_element
+from ...common.indigo_plain import deps_to_plain
 # One boolean coercion for the whole plugin. The name is kept because the
 # handlers here (and a test) use it.
 from ...toolsets._schema import coerce_bool as _coerce_bool
@@ -206,30 +207,6 @@ def _readback(collection, elem_id, attr: str, expected):
     except Exception:
         return None, False
     return actual, actual == expected
-
-
-def _deps_to_plain(deps) -> Dict[str, Any]:
-    """Deep-convert an indigo.Dict of dependents to plain JSON-friendly types.
-
-    getDependencies() returns an indigo.Dict keyed
-    actionGroups/controlPages/devices/schedules/triggers/variables, whose VALUES
-    are indigo.List objects of indigo.Dict entries ({"ID":.., "Name":..}). A
-    shallow dict(deps) leaves those values as indigo.List, which the JSON encoder
-    serialises to {} via its __dict__ fallback — so every dependency list came
-    back EMPTY and the "useful before deleting" check always said "no dependents".
-    Convert each entry explicitly.
-    """
-    out: Dict[str, Any] = {}
-    for key, lst in (dict(deps) if deps else {}).items():
-        items = []
-        for entry in (lst or []):
-            try:
-                items.append(dict(entry))
-            except (TypeError, ValueError):
-                items.append({"ID": getattr(entry, "id", None),
-                              "Name": getattr(entry, "name", str(entry))})
-        out[key] = items
-    return out
 
 
 class ExtendedToolsHandler(BaseToolHandler):
@@ -832,7 +809,7 @@ class ExtendedToolsHandler(BaseToolHandler):
                             "error": f"No {kind.replace('_', ' ')} called {entity_id!r}"}
             deps = delete_effects.server_dependencies(namespace, eid)
             return {"success": True, "kind": kind, "id": eid,
-                    "dependencies": _deps_to_plain(deps)}
+                    "dependencies": deps_to_plain(deps)}
         except Exception as exc:
             return self.handle_exception(exc, "get_dependencies")
 
@@ -1355,7 +1332,7 @@ class ExtendedToolsHandler(BaseToolHandler):
                     # is an indigo.List — a Boost.Python type, not a list subclass
                     # — which the JSON encoder collapses to {} through its
                     # __dict__ fallback. The deprecation lists would arrive empty.
-                    out = _deps_to_plain(result)
+                    out = deps_to_plain(result)
                 except Exception:
                     out = {"_raw": str(result)}
             return {"success": True, "include_warnings": bool(include_warnings),
@@ -1492,25 +1469,33 @@ class ExtendedToolsHandler(BaseToolHandler):
 
     def check_plugin_updates(self) -> Dict[str, Any]:
         """
-        Walk every installed plugin via indigo.server.getPluginList() and report
-        compatibleUpdateAvailable / latestCompatibleVers in one call. Saves the
-        per-plugin round-trips that get_plugin_status would need.
+        Walk every installed plugin, disabled ones included, and report
+        compatibleUpdateAvailable / latestCompatibleVers in one call.
+
+        Indigo gives no latest version for a plugin the Plugin Store does not
+        list, or when the server has no store information at all, and its
+        update flag is False then too. Such a plugin has not been checked, and
+        is counted and named as that, never as up to date.
         """
         self.log_incoming_request("check_plugin_updates", {})
         try:
             results: List[Dict[str, Any]] = []
+            not_checked: List[str] = []
             # getPluginList() returns PluginInfo objects, not id strings — use them
             # directly. Passing one back into getPlugin() raised a
             # getPlugin(PluginInfo) signature mismatch and serialised plugin_id as {}.
-            plugins = indigo.server.getPluginList() or []
+            # Without includeDisabled it lists the enabled plugins only.
+            plugins = indigo.server.getPluginList(includeDisabled=True) or []
             for p in plugins:
+                if p is None:
+                    continue
+                pid = name = ""
                 try:
-                    if p is None:
-                        continue
                     pid = getattr(p, "pluginId", "")
-                    results.append({
+                    name = getattr(p, "pluginDisplayName", "") or pid
+                    row = {
                         "plugin_id":             pid,
-                        "display_name":          getattr(p, "pluginDisplayName", pid),
+                        "display_name":          name,
                         "current_version":       getattr(p, "pluginVersion", None),
                         "latest_compatible":     getattr(p, "latestCompatibleVers", None),
                         "latest_any":            getattr(p, "latestVers", None),
@@ -1520,17 +1505,46 @@ class ExtendedToolsHandler(BaseToolHandler):
                         "is_running":            bool(p.isRunning()) if hasattr(p, "isRunning") else None,
                         "included_with_server":  bool(getattr(p, "includedWithServer", False)),
                         "download_url":          getattr(p, "latestCompatibleDownloadURL", ""),
-                    })
+                    }
+                    known = (row["latest_compatible"] or row["latest_any"]
+                             or row["update_available"] or row["incompatible_update"])
+                    if not known:
+                        row["update_available"] = row["incompatible_update"] = None
+                        not_checked.append(name)
+                    results.append(row)
                 except Exception as inner:
+                    not_checked.append(name or pid or "(a plugin Indigo could not describe)")
                     results.append({"plugin_id": pid, "error": str(inner)})
             updates = [r for r in results if r.get("update_available")]
-            return {
+            checked = len(results) - len(not_checked)
+            reply: Dict[str, Any] = {
                 "success":           True,
                 "plugin_count":      len(results),
-                "updates_available": len(updates),
+                "checked":           checked,
+                "not_checked":       sorted(not_checked, key=str.lower),
+                "updates_available": len(updates) if checked else None,
                 "updates":           updates,
-                "all_plugins":       results,
             }
+            if not checked:
+                reply["note"] = ("Nothing could be checked: this server holds no latest version "
+                                 "for any plugin, so it is not known whether updates exist.")
+            elif not_checked:
+                reply["note"] = (f"{len(not_checked)} of {len(results)} plugins could not be "
+                                 f"checked, because Indigo gives no latest version for them. They "
+                                 f"may not be in the Plugin Store.")
+            # Names are enough for the rest: a row for each of forty plugins that
+            # are as they should be was most of the reply.
+            reply["up_to_date"] = sorted(
+                (r["display_name"] for r in results
+                 if r.get("update_available") is False and not r["incompatible_update"]),
+                key=str.lower)
+            for key, rows in (
+                    ("incompatible_updates", [r for r in results if r.get("incompatible_update")
+                                              and not r["update_available"]]),
+                    ("could_not_read", [r for r in results if "error" in r])):
+                if rows:
+                    reply[key] = rows
+            return reply
         except Exception as exc:
             return self.handle_exception(exc, "check_plugin_updates")
 

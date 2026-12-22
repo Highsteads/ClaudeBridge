@@ -26,6 +26,7 @@ from mcp_server.security import confirm_gate
 from mcp_server.tools.action_control.action_control_handler import ActionControlHandler
 from mcp_server.tools.automation_detail.automation_detail_handler import AutomationDetailHandler
 from mcp_server.tools.plugin_control.plugin_control_handler import PluginControlHandler
+from mcp_server.tools.plugin_control.plugin_scanner import find_plugin
 from mcp_server.tools.schedule_control.schedule_control_handler import ScheduleControlHandler
 from mcp_server.tools.extended_tools.extended_tools_handler import _coerce_id
 from mcp_server.tools.system_tools.system_tools_handler import SystemToolsHandler
@@ -288,9 +289,8 @@ def test_a_trigger_given_in_another_case_is_not_guessed(house, monkeypatch):
 
 def test_a_plugin_name_in_another_case_is_not_guessed():
     plugins = [{"id": "com.example.a", "name": "Relay"}, {"id": "com.example.b", "name": "relay"}]
-    match = PluginControlHandler._match_plugin
-    assert match(plugins, "relay")[0]["id"] == "com.example.b"
-    entry, why = match(plugins, "RELAY")
+    assert find_plugin(plugins, "relay")[0]["id"] == "com.example.b"
+    entry, why = find_plugin(plugins, "RELAY")
     assert entry is None and "com.example.a" in why and "com.example.b" in why
 
 

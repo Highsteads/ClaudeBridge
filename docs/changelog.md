@@ -10,6 +10,46 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.14.2 (2026-12-22)
+The second part of the error check: the answers that could mislead. The rule throughout is that a check which could not look says so, and never answers "none".
+
+**What switched that light?**
+- **The cause fits the change.** `explain_device_changes` and `investigate_event` now work the same way, and go by what an automation does and not by its name. One that only switches off is no longer blamed for an "on". On 63 made-up houses with a known answer it named the right cause 37 times, said it could not tell 26 times and was never wrong. The version before was wrong in 14 of them.
+- **Scripts that open other scripts.** An automation whose own few lines open and run a script file is now tied to what that file does. A script that only mentions the device is blamed for ten seconds after it ran, and after that is given only as a possibility.
+- **It finds the change in the first place.** A light or a door that changed only once was missed, and so were doors, locks, set points and modes. It now reads the event log and the stored history together, so a change that left no line in the log is found too, and it says how far back it looked.
+- **A run that had nothing to do is not blamed.** If the lamp was already off when the bedtime automation ran, bedtime is not the cause of what happened a minute later. The same goes for one that sets 50% when the lamp went to 80%.
+- **It says when it cannot tell.** Automations hidden from the event log are named as possible causes, in place of "likely manual". If Claude Bridge did it, the answer says that and when. Where a script's own line in the log is the only clue, it lists the automations that run a script naming the device.
+
+**The house at a glance**
+- **`home_status` says what it checked.** "All 6 door and window sensors read shut", not "all secure" from sensors that were off or out of reach. Alarms that are going off come first. A sensor called "... Water Sensor" now counts as a leak sensor, unless its name says it is for hot water, rain, a pool or a tank.
+- **Lights that are switches.** `lights_on` held only dimmers. A switch with a word for a light in its name now counts as well, and the reply says how many other switches are on.
+- **Doors that read backwards.** A garage or gate device that knows whether it is open wins over its own contacts. For a contact that reads "on" when shut there is a new setting, **Sensors that read "on" when shut**.
+- **Heating, energy and size.** Heating is read from Indigo's own "is it calling for heat". A thermostat that does not say is judged by its set point against the room, and the reply says that is what was done. One that is disabled is named. Temperatures carry no guessed unit, and old energy figures say when they date from. The list of every device comes only when asked for, with `include_devices=true`.
+
+**Looking back**
+- **Any window you like.** `device_history`, `variable_history` and `energy_history` take `after` and `before`. When nothing changed in between, the reply gives the value beforehand and since when.
+- **Right figures.** The highest and lowest of numbers stored as text are now right (100 is above 9.5), a blank reading no longer loses an average, and a switch that has been on for weeks shows as on.
+- **Replies that fit.** Asking for named states gives a compact table. A long reply gives the newest part and what to ask for next, and following that reaches every row.
+
+**The event log and the audits**
+- **`query_event_log` is shorter and stricter.** Each entry is one line of text, "-10m" and "-2h" work as times, and a time in the future is refused. A log file that is missing or cannot be read is named. Anything of yours that read the old fields must change.
+- **The audits find what they look for.** Unused variables always came back as none, and a battery at 0% was left out. Numbers in scripts that might be the id of something deleted are listed apart from the certain ones.
+- **`system_health` and `server_info`** say a figure could not be read, where they used to say 0.
+
+**Plugins**
+- **`restart_plugin` tells you how it went.** One short line when all is well. If the plugin died, was still closing down or crashed and came back, it says so, with the plugin's own error.
+- **Plugins by the name you use.** The plugin tools take a plugin's name as well as its id, and an unclear one is refused. `list_plugins` names those that are switched on and not running, and those that need a restart to load the version on disk.
+- **`check_plugin_updates`** says which plugins it could not check, where it used to say there were no updates.
+- **`plugin_check` is right more often.** It reads the code itself, allows an underscore in a state id, gives the line of a script fault in a page, and finds missing or half-gone libraries.
+- **The event log names the settings** sent with a plugin's action and never their values.
+- **Two leaks closed.** A plugin's own start-up error could show a read-only key a password it had printed, and a door code held in a lock's display text could show in what changed. Both are now hidden.
+- **Two long reports are short.** The check for updates and the search for left-over plugin data each ran to 17,000 characters to say that all was well.
+
+**Alerts by webhook**
+- **The example Pushover relay passes a failure back.** It answered "delivered" even when Pushover could not be reached, so an alert sent during an outage was lost. It now says what became of each message, and Claude Bridge holds the ones that were not taken. If you run a copy of `examples/webhook_pushover_relay.py`, replace it. The security page has a new part on what a receiver of your own should answer.
+
+Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new wording.
+
 ### 3.14.1 (2026-12-22)
 The first part of a full error check: the faults that could do harm in a house, and the places where a password could still show.
 

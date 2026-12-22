@@ -13,27 +13,36 @@ from ..common.exec_lock import MAX_WAIT_SECONDS
 from ..registry import tool
 from ._schema import boolean, coerce_bool, id_or_name, number, refuse, string
 
-_PLUGIN_NAME = string("Plugin display name or .indigoPlugin folder name")
+_PLUGIN_NAME = string("Plugin name, bundle id or .indigoPlugin folder name")
 
 
-@tool("list_plugins", scope="read", cacheable=True, reads={"plugin"},
-      description="List all Indigo plugins",
+# Not cacheable: nothing tells Claude Bridge when a plugin is installed, updated,
+# switched on or off, or crashes.
+@tool("list_plugins", scope="read",
+      description=("Installed plugins: version (the bundle on disk), enabled and running (null "
+                   "when not known). not_running names those that are enabled and yet not "
+                   "running; restart_needed those running an older or newer version than the "
+                   "one on disk."),
       properties={"include_disabled": boolean("Whether to include disabled plugins "
                                               "(default: False)")})
 def list_plugins(ctx, include_disabled=False):
     return ctx.plugin_control_handler.list_plugins(include_disabled)
 
 
-@tool("get_plugin_status", scope="read",
-      description=("One installed plugin by bundle id: enabled, running (enabled only says it "
-                   "SHOULD run — a plugin that died in startup() is still enabled, while running "
-                   "answers 'did the restart work'), display name, version and bundle path. An "
-                   "id that is not installed is an error, not a disabled plugin. "
+@tool("get_plugin_status", scope="read", redact_output=True,
+      description=("One installed plugin: enabled, running (enabled only says it SHOULD run, "
+                   "and running that its process is up: a plugin whose startup() failed is still "
+                   "both, so read its errors in the event log), version (the bundle on "
+                   "disk), running_version, restart_needed when the two differ, and how a "
+                   "restart asked for in the last ten minutes went (last_restart, with the "
+                   "errors, warnings and crashes since). A plugin that is not "
+                   "installed is an error, not a disabled plugin. "
                    "include_prefs=true adds the plugin's saved settings (its Configure "
                    "dialog values, as last saved to disk) with passwords, keys and tokens "
                    "hidden. Never cached."),
-      properties={"plugin_id": string("Plugin bundle identifier (e.g. "
-                                      "'com.clives.indigoplugin.claudebridge')"),
+      properties={"plugin_id": string("Plugin bundle id (e.g. "
+                                      "'com.clives.indigoplugin.claudebridge'), name or "
+                                      "folder name"),
                   "include_prefs": boolean("Also return the plugin's saved settings, "
                                            "credentials hidden (default false)")},
       required=["plugin_id"])
@@ -43,8 +52,10 @@ def get_plugin_status(ctx, plugin_id, include_prefs=False):
 
 
 @tool("check_plugin_updates", scope="read",
-      description=("Sweep every installed plugin and report which have a compatible update "
-                   "available. One call instead of one get_plugin_status per plugin."))
+      description=("Which installed plugins, disabled ones included, have a compatible update in "
+                   "the Plugin Store. not_checked names those Indigo gives no latest version "
+                   "for; updates_available is null when nothing could be checked. "
+                   "incompatible_updates need another version of Indigo."))
 def check_plugin_updates(ctx):
     return ctx.extended_tools_handler.check_plugin_updates()
 
@@ -58,17 +69,21 @@ _CHECKS = {
 }
 
 
-@tool("plugin_check", scope="read",
+@tool("plugin_check", scope="read", redact_output=True,
       description=(
           "Development checks on one plugin, keyed by check in the reply. A failing check does "
-          "not stop the others. xml: parse Devices/Actions/Events/MenuItems/PluginConfig and "
-          "apply Indigo's naming rules (camelCase ASCII state ids, no spaces in an Actions "
-          "uiPath, batteryLevel reserved). html: `node --check` every inline <script> under "
-          "Contents/Resources. lint: plugin.py against CliveS-plugin conventions (header, log() "
-          "helper, no bare print(), open() of .py with encoding='utf-8', no hardcoded Indigo "
-          "version paths, the pluginId loop-guard with subscribeToChanges). diff: the source "
+          "not stop the others. xml: Devices/Actions/Events/MenuItems/PluginConfig.xml for a "
+          "repeated item, state or dialog field id, a state id Indigo cannot use, a "
+          "visibleBindingId with no such field, a space in a uiPath, and a named method not "
+          "found in the plugin's own files. html: `node --check` on inline scripts under "
+          "Contents/Resources, with the error and its page line. lint: plugin.py for a text "
+          "file opened without an encoding, print(), a hardcoded Indigo version path, a global in a "
+          "callback, time.sleep() or an except hiding StopThread in runConcurrentThread, "
+          "a deviceUpdated with no loop guard, and gaps in the header. diff: the source "
           "repo bundle against the installed one (stale assets, version mismatch); it skips "
-          "Contents/Packages, so use packages to look for a gutted Packages folder. packages: the {name: version} of every bundled library. Default: all five."),
+          "Contents/Packages. packages: every bundled library with its version, and what is "
+          "missing, part-gutted or the wrong version against requirements.txt and each "
+          "library's own list of files. Default: all five."),
       properties={
           "plugin_name": _PLUGIN_NAME,
           "checks": {"type": "array", "items": {"type": "string", "enum": list(_CHECKS)},
@@ -104,9 +119,12 @@ def plugin_check(ctx, plugin_name, checks=None):
 
 @tool("plugin_refresh_deps", scope="admin", invalidates={"plugin"},
       description=("Delete the pip-install success marker so Indigo re-runs requirements.txt "
-                   "on next plugin restart. restart=true also asks an enabled plugin to restart "
-                   "at once (refused for Claude Bridge itself; a plugin that is not enabled is "
-                   "left alone and the reply says restarted false)."),
+                   "on next plugin restart. restart=true also restarts an enabled plugin and "
+                   "says how it went, as restart_plugin does (restarted null: still on its way). "
+                   "It does not restart Claude Bridge itself, a plugin that is not enabled, or "
+                   "one with a part-gutted or wrong library, which an install does not replace: "
+                   "the reply names the folder to delete first. When the whole Packages folder "
+                   "has gone, the next start puts it back by itself."),
       properties={"plugin_name": _PLUGIN_NAME,
                   "restart": boolean("Restart plugin after (default false)")},
       required=["plugin_name"])
@@ -115,15 +133,16 @@ def plugin_refresh_deps(ctx, plugin_name, restart=False):
 
 
 @tool("restart_plugin", scope="admin", invalidates={"plugin"},
-      description=("Restart an Indigo plugin, then wait (default 10 s, at most 20) for it to "
-                   "log 'Started plugin' and report started, running_version, error and "
-                   "warning counts and the lines it logged while restarting — no separate "
-                   "status check or log search needed. The wait holds Indigo's web server, so "
-                   "it stops as soon as the plugin is up, and wait_seconds=0 returns at once. "
-                   "Errors a plugin logs later than a second after starting are not "
-                   "included. Refuses Claude Bridge itself — that kills the session asking. "
-                   "Restart it from the Indigo Plugins menu instead."),
-      properties={"plugin_id": string("Plugin bundle identifier"),
+      description=("Restart an Indigo plugin, wait (default 10 s, at most 20) for it to start, "
+                   "and say how it went: the version now running, its devices and any in error. "
+                   "Log lines come back only when there was an error or a warning, or it is not "
+                   "up. success is false when it died or Indigo ignored the request. One still "
+                   "shutting down is reported as that: do not restart it again, ask "
+                   "get_plugin_status. The wait holds Indigo's web server, so it ends as soon as "
+                   "the plugin is up; wait_seconds=0 returns at once. A fault more than a second "
+                   "after starting shows only in get_plugin_status. Refuses Claude Bridge itself, which would "
+                   "kill the session asking: restart that from the Indigo Plugins menu."),
+      properties={"plugin_id": string("Plugin bundle id, name or folder name"),
                   "wait_seconds": number("Seconds to wait for the plugin to start "
                                          "(default 10, max 20, 0 = do not wait)")},
       required=["plugin_id"])
@@ -170,7 +189,8 @@ def list_plugin_actions(ctx, plugin_id=None, device_id=None, action_type_id=None
           "reports success by changing state, not by returning a value, so re-read the device "
           f"to confirm the effect. The call waits at most {MAX_WAIT_SECONDS} seconds: an action "
           "still going "
-          "then comes back as timed out, and may still finish inside the plugin. Refuses "
+          "then comes back as timed out with status running, may still finish inside the "
+          "plugin, and change_log shows its end. Refuses "
           "Claude Bridge's own actions. ADMIN scope: these actuate real hardware (valves, "
           "locks, doors, sprinklers)."),
       properties={
@@ -181,7 +201,7 @@ def list_plugin_actions(ctx, plugin_id=None, device_id=None, action_type_id=None
                     "description": ("The action's ConfigUI field values, e.g. {'amount': '43', "
                                     "'amountType': 'seconds'}. Indigo stores ConfigUI values as "
                                     "strings, so prefer strings unless the field is a checkbox.")},
-          "plugin_id": string("Owning plugin's bundle id. Derived from the device when omitted; "
+          "plugin_id": string("Owning plugin's bundle id or exact name. Derived from the device when omitted; "
                               "required for a plugin-level action."),
           "wait_until_done": boolean("Wait for the plugin's callback to return (default true), "
                                      f"for at most {MAX_WAIT_SECONDS} seconds."),

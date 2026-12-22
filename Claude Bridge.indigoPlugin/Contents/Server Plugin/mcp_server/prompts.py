@@ -17,11 +17,13 @@ _PROMPTS: Dict[str, Dict[str, Any]] = {
         "description": "Full snapshot of the house right now — presence, openings, alerts, energy.",
         "arguments": [],
         "template": (
-            "Give me a concise picture of the house right now. Use home_status (and "
-            "search_entities / list_devices with a state_filter as needed) to cover: who's home "
-            "(presence devices), any open doors or windows, any devices in error or "
-            "offline, low batteries, and the live energy flow (solar, battery SOC, grid "
-            "import/export). Lead with anything that needs attention, then the rest."
+            "Give me a concise picture of the house right now. Use home_status and "
+            "home_status(section='security') to cover: any alarm going off, any open doors or "
+            "windows and unlocked locks, who's home (presence), any devices in error or "
+            "offline, low batteries, and the energy flow (solar, battery, grid). Judge doors, "
+            "windows and locks only by the security section, not by a device's on or off, and "
+            "say how many were looked at and which could not be read. If a figure is marked "
+            "last known, say so. Lead with anything that needs attention, then the rest."
         ),
     },
     "energy_day_review": {

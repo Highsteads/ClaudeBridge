@@ -67,9 +67,9 @@ def test_the_html_sweep_stays_inside_its_budget_and_out_of_tmp(tmp_path, monkeyp
 def test_refresh_deps_does_not_restart_a_plugin_that_is_not_enabled(tmp_path, monkeypatch):
     mod, handler = _handler(monkeypatch, _bundle(tmp_path))
     restarted = []
+    handler.restarter = restarted.append
     plugin = SimpleNamespace(pluginFolderPath="/x/Widgets.indigoPlugin",
-                             isEnabled=lambda: False,
-                             restart=lambda **k: restarted.append(k))
+                             isEnabled=lambda: False)
     monkeypatch.setattr(mod.indigo.server, "getPlugin", lambda pid: plugin)
     out = dispatch_tool(tmp_path, "plugin_refresh_deps",
                         {"plugin_name": "Widgets", "restart": True},
@@ -82,14 +82,15 @@ def test_refresh_deps_does_not_restart_a_plugin_that_is_not_enabled(tmp_path, mo
 def test_refresh_deps_restarts_an_enabled_plugin(tmp_path, monkeypatch):
     mod, handler = _handler(monkeypatch, _bundle(tmp_path))
     restarted = []
+    handler.restarter = lambda pid: restarted.append(pid) or {
+        "success": True, "started": True, "message": "Widgets restarted in 1 s."}
     plugin = SimpleNamespace(pluginFolderPath="/x/Widgets.indigoPlugin",
-                             isEnabled=lambda: True,
-                             restart=lambda **k: restarted.append(k))
+                             isEnabled=lambda: True)
     monkeypatch.setattr(mod.indigo.server, "getPlugin", lambda pid: plugin)
     out = dispatch_tool(tmp_path, "plugin_refresh_deps",
                         {"plugin_name": "Widgets", "restart": True},
                         plugin_dev_tools_handler=handler)
-    assert out["restarted"] is True and restarted == [{"waitUntilDone": False}]
+    assert out["restarted"] is True and restarted == ["com.example.widgets"]
 
 
 def test_the_handler_itself_reads_restart_no_as_no(tmp_path, monkeypatch):

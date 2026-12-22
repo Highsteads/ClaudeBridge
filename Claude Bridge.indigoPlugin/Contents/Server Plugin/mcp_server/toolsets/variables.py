@@ -44,33 +44,35 @@ def get_variable_by_id(ctx, variable_id):
 
 
 @tool("variable_history", scope="read",
-      description=("One variable's history from the SQL Logger, SQLite or PostgreSQL "
-                   "whichever it uses. The logger writes a row only when the value changes, "
-                   "so the reply also gives value_before: the value in force when the window "
-                   "opened. Rows are newest first with ts in local time, and limit caps them from "
-                   "the newest end, so check truncated and ts_oldest. summary=true instead "
-                   "gives the number of changes and, per distinct value, how often it was set "
-                   "and how long it held in the window (share_of_window), plus min, max and a "
-                   "time-weighted mean when every value is a number — the way to answer 'how "
-                   "long was it true today'. A deleted variable's history can still be read by "
-                   "its old id. For SQLite the reply gives `db_last_written`, and `db_stale` with a warning "
-                   "when the file has not been written for an hour."),
+      description=("One variable's history from the SQL Logger (SQLite or PostgreSQL), newest "
+                   "first, times local. A row is written only when the value changes, so the "
+                   "reply also gives value_before: the value in force when the window opened. "
+                   "summary=true gives the number of changes and, per distinct value, how often "
+                   "it was set and how long it held (share_of_window), plus min, max and a "
+                   "time-weighted mean when the values are numbers: the way to answer 'how long "
+                   "was it true today'. The window is the last `hours`, or after and before. A "
+                   "deleted variable's history can still be read by its old id."),
       properties={
           "variable": id_or_name("The variable: its id, or its exact name (a name is matched "
                                  "ignoring case if there is no exact match)"),
-          "hours": number("Lookback in hours (default 24, most 744 = 31 days)"),
+          "hours": number("Window length (default 24, most 744 = 31 days): up to now, or up to "
+                          "before"),
+          "after": string("Start of the window, local: 'HH:MM' for today, or 'YYYY-MM-DD "
+                          "HH:MM'. hours is then not used"),
+          "before": string("End of the window, same form (default now)"),
           "limit": integer("Most rows, newest first (default 500, most 5000); not used with "
                            "summary"),
           "summary": boolean("Instead of rows: changes, time held per value and numeric "
                              "stats (default false)"),
       },
       required=["variable"])
-def variable_history(ctx, variable, hours=24, limit=500, summary=False):
+def variable_history(ctx, variable, hours=24, limit=500, summary=False, after=None, before=None):
     vid, name, problem = _resolve_variable(ctx, variable)
     if problem:
         return refuse(problem)
     return ctx.plugin_dev_tools_handler.variable_history(
-        vid, hours=hours, limit=limit, summary=coerce_bool(summary), name=name)
+        vid, hours=hours, limit=limit, summary=coerce_bool(summary), name=name,
+        after=after, before=before)
 
 
 def _resolve_variable(ctx, variable):

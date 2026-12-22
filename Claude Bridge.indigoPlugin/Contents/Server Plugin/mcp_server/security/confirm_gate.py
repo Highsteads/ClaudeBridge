@@ -47,7 +47,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     import indigo
@@ -60,6 +60,10 @@ from ..common.id_text import typed_id
 from ..common import names as object_names
 from ..common import command_check
 from ..common.arg_coercion import whole_seconds
+# What a lock or a door is, in the one copy the status views use too.
+from ..common.device_roles import (ids_in_text, lock_state as _lock_state,
+                                   prop_dicts as _prop_dicts, subtype_key as _subtype_key,
+                                   truthy as _truthy)
 
 ENABLED_KEY = "confirm_step_enabled"
 DEVICES_KEY = "confirm_devices"
@@ -119,43 +123,10 @@ def is_enabled() -> bool:
 def listed_device_ids(raw: Any = None) -> Set[int]:
     """The owner's list: device ids separated by commas, spaces or new lines.
     Anything that is not a whole number is ignored (the dialog says ids)."""
-    text = runtime_config.get(DEVICES_KEY, "") if raw is None else raw
-    out: Set[int] = set()
-    for part in str(text or "").replace(";", ",").replace("\n", ",").split(","):
-        for word in part.split():
-            if word.strip().isdigit():
-                out.add(int(word.strip()))
-    return out
+    return ids_in_text(runtime_config.get(DEVICES_KEY, "") if raw is None else raw)
 
 
 # ── Is this device gated? ───────────────────────────────────────────────────
-
-def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in ("true", "1", "yes", "on")
-
-
-def _prop_dicts(device: Any) -> Iterable[Any]:
-    for attr in ("ownerProps", "pluginProps"):
-        props = getattr(device, attr, None)
-        if props is not None:
-            yield props
-    gp = getattr(device, "globalProps", None)
-    if gp is not None:
-        for value in gp.values():
-            if hasattr(value, "get"):
-                yield value
-
-
-def _subtype_key(value: Any) -> str:
-    """A sub-type as letters only, lower case: "Garage Controller",
-    "garage-controller" and Indigo's enum form
-    "kRelayDeviceSubType.GarageController, ui=Garage Door" all give
-    "garagecontroller"."""
-    text = str(value or "").split(",", 1)[0].rsplit(".", 1)[-1]
-    return "".join(ch for ch in text if ch.isalpha()).lower()
-
 
 def _prop_reason(device: Any) -> Optional[str]:
     for props in _prop_dicts(device):
@@ -181,20 +152,6 @@ def device_reason(device: Any, listed: Optional[Set[int]] = None) -> Optional[st
     if why:
         return why
     return _SUBTYPE_REASONS.get(_subtype_key(getattr(device, "subType", "")))
-
-
-def _lock_state(device: Any) -> Optional[bool]:
-    """True for a lock by its settings or its sub-type, False for a device
-    that is plainly not one, None when its settings cannot be read."""
-    if device is None:
-        return False
-    try:
-        for props in _prop_dicts(device):
-            if _truthy(props.get("IsLockSubType", False)):
-                return True
-    except Exception:                                          # noqa: BLE001
-        return None
-    return _subtype_key(getattr(device, "subType", "")) == "lock"
 
 
 def is_lock(device: Any) -> bool:
@@ -827,10 +784,16 @@ def resolve_target(ctx: Any, tool_name: str, args: Dict[str, Any]) -> Target:
             if err:
                 return Target(args=out, refusal=_refusal(err))
             out[arg] = device.id
+        owner = getattr(device, "pluginId", None)
+        if args.get("plugin_id"):
+            # A plugin may be given by name, so it is found as the tool finds it.
+            owner, err = ctx.plugin_control_handler._plugin_id_for_action(args["plugin_id"])
+            if err:
+                return Target(args=out, refusal=_refusal(err))
+            out["plugin_id"] = owner
         # The plugin that owns the action is the one that must be running. A
         # disabled device is the plugin's own affair, so that is only noted.
-        why = command_check.plugin_refusal(
-            args.get("plugin_id") or getattr(device, "pluginId", None))
+        why = command_check.plugin_refusal(owner)
         return Target(args=out, obj=device, refusal=_refusal(why) if why else None)
     attr, noun = _COLLECTIONS[how]
     obj, why = resolve_automation(getattr(indigo, attr), value, noun)

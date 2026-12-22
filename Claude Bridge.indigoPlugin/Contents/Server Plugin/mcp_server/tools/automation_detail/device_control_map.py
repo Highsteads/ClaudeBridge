@@ -18,7 +18,8 @@ enabled, or what they do to the device, so answering "what turns this on at
 and also looks in four places no reference lookup covered:
 
   - control page buttons whose action steps act on the device
-  - linked script files: a schedule that runs a .py file on disk which
+  - script files: a schedule that runs a .py file on disk (linked, or opened
+    by its own embedded script) which
     mentions the device (embedded scripts were already covered)
   - other devices' settings that hold this device's id (a plugin's group,
     a watchdog, a virtual device pointing at it)
@@ -34,7 +35,6 @@ exact. What neither can see — a plugin's own source code, HomeKit, Alexa, an
 app, the wall switch — is said in the reply's notes, not left to be assumed.
 """
 
-import bisect
 import datetime
 import logging
 import os
@@ -49,12 +49,16 @@ except ImportError:
 
 from ..base_handler import BaseToolHandler
 from ...adapters.indidb import schema
-from ...common import plugin_prefs
-from ...common.id_text import holds_id, ids_in
-from ...common.script_refs import find_script_references, scripts_dirs
-from . import detail_renderer
-from .automation_detail_handler import (AUTOMATION_LOG_SOURCES, live_variables,
-                                        variables_holding)
+from ...common import plugin_prefs, text_filter
+from ...common.id_text import holds_id
+from ...common.script_refs import find_script_references, scripts_dirs, unread_note
+from . import change_engine, detail_renderer
+from .automation_detail_handler import live_variables, variables_holding
+from .change_words import matches_wanted
+# Read from here by callers and tests that knew them here.
+from ...common.id_text import ids_in  # noqa: F401
+from .change_words import (change_direction, change_text, history_changes,  # noqa: F401
+                           word_direction)
 
 # Roles that mean "this can change the device", against roles that only read it.
 CONTROL_ROLES = ("acts_on", "script_reference", "plugin_config_reference")
@@ -65,18 +69,12 @@ _HOW = {
     "plugin_config_reference": "plugin action setting",
 }
 
-# Event-log lines that name the device without changing it.
-_NOT_A_CHANGE = re.compile(r"\brequest\b|\brequested\b", re.IGNORECASE)
-
-# Two lines for one change ("sent ... on", then "received ... is on") are
-# counted once when they fall this close together.
-SAME_CHANGE_SECONDS = 3.0
-
 EXPLAIN_DEFAULT_DAYS = 7
 EXPLAIN_MAX_DAYS = 14
 EXPLAIN_DEFAULT_LIMIT = 50
 EXPLAIN_MAX_LIMIT = 200
 EXPLAIN_MAX_ENTRIES = 50000
+EXPLAIN_TIMES_SHOWN = 20
 
 _BETWEEN_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 
@@ -111,18 +109,6 @@ def in_window(ts: datetime.datetime, window: Optional[Tuple[int, int]]) -> bool:
     if start <= end:
         return start <= minute <= end
     return minute >= start or minute <= end          # crosses midnight
-
-
-def change_text(message: str, needle: str) -> str:
-    """What the line says happened, with the source's own words: the text
-    either side of the quoted device name, trimmed."""
-    lower = message.lower()
-    at = lower.find(needle.lower())
-    if at < 0:
-        return message.strip()
-    before = message[:at].strip()
-    after = message[at + len(needle):].strip()
-    return " ".join(part for part in (before, after) if part) or message.strip()
 
 
 def schedule_when(timing: Dict[str, Any]) -> str:
@@ -245,87 +231,6 @@ def prefs_file_keys(path: str, entity_id: int) -> List[str]:
     return [k for k in keys if not (k in seen or seen.add(k))]
 
 
-def _as_on(value: Any) -> Optional[bool]:
-    """An on/off value from SQL Logger history, which may be a bool, 0/1 or text."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    text = str(value).strip().lower()
-    if text in ("1", "true", "on", "yes", "t"):
-        return True
-    if text in ("0", "false", "off", "no", "f"):
-        return False
-    return None
-
-
-def history_changes(rows: Iterable[Dict[str, Any]]) -> List[Tuple[datetime.datetime, str]]:
-    """Turn sparse SQL Logger rows (a value only where it changed, else null)
-    into (time, what) changes. The first value of each column is the starting
-    point, not a change. A brightness move in the same row as an on/off change
-    is folded into it."""
-    parsed = []
-    for row in rows or []:
-        try:
-            ts = datetime.datetime.strptime(str(row.get("ts"))[:19], "%Y-%m-%d %H:%M:%S")
-        except (TypeError, ValueError):
-            continue
-        parsed.append((ts, row))
-    parsed.sort(key=lambda p: p[0])
-    changes: List[Tuple[datetime.datetime, str]] = []
-    last_on: Optional[bool] = None
-    last_bri: Any = None
-    for ts, row in parsed:
-        on = _as_on(row.get("onoffstate"))
-        bri = row.get("brightnesslevel")
-        what = None
-        if on is not None:
-            if last_on is not None and on != last_on:
-                what = "turned on" if on else "turned off"
-            last_on = on
-        if bri not in (None, ""):
-            if last_bri is not None and str(bri) != str(last_bri) and what is None:
-                what = f"brightness {bri}%"
-            elif what == "turned on" and str(bri) not in ("", "0"):
-                what = f"turned on at {bri}%"
-            last_bri = bri
-        if what:
-            changes.append((ts, what))
-    return changes
-
-
-MAX_WATCHED_SOURCES = 12
-
-
-def change_direction(what: str) -> Optional[str]:
-    """'on' or 'off' for a change's own words, or None when it says neither."""
-    text = (what or "").lower()
-    if re.search(r"\boff\b", text):
-        return "off"
-    if re.search(r"\bon\b|brightness|\bopen", text):
-        return "on"
-    return None
-
-
-def word_direction(text: str) -> Optional[str]:
-    """'on' or 'off' from the words of a trigger's name, action and script,
-    or None when they say both equally or neither."""
-    lower = (text or "").lower().replace("_", " ")     # Kitchen_Lights_On.py
-    on = len(re.findall(r"\bon\b", lower))
-    off = len(re.findall(r"\boff\b", lower))
-    if on > off:
-        return "on"
-    if off > on:
-        return "off"
-    return None
-
-
-# Event-log text of a send that failed, which names the device without changing it.
-_FAILED = re.compile(r"\bno ack\b|\bfailed\b|\btime[d ]?out\b|\btimeout\b",
-                     re.IGNORECASE)
-
 _TRUE_WORDS = {"1", "true", "on", "yes"}
 _FALSE_WORDS = {"0", "false", "off", "no"}
 
@@ -346,14 +251,22 @@ def state_event_matcher(code: Any, wanted: Any) -> Callable[[Any], bool]:
         except (TypeError, ValueError):
             return None
 
+    def equal(v):
+        # On/off columns are read as true or false, whichever database they
+        # are in; a trigger may hold 1, true or on for the same thing.
+        if isinstance(v, bool):
+            return text(wanted) in (_TRUE_WORDS if v else _FALSE_WORDS)
+        # A trigger set to 20 fires on a stored 20.0.
+        return text(v) == text(wanted) or (number(v) is not None and number(v) == number(wanted))
+
     if code == 110:
         return lambda v: text(v) in _TRUE_WORDS or (number(v) or 0) != 0
     if code == 111:
         return lambda v: text(v) in _FALSE_WORDS or number(v) == 0
     if code == 112:
-        return lambda v: text(v) == text(wanted)
+        return equal
     if code == 113:
-        return lambda v: text(v) != text(wanted)
+        return lambda v: not equal(v)
     if code in (114, 115):
         limit = number(wanted)
         if limit is None:
@@ -390,7 +303,10 @@ class DeviceControlMap(BaseToolHandler):
         devices_provider: Optional[Callable[[], Iterable[Any]]] = None,
         prefs_dir_provider: Optional[Callable[[], Optional[str]]] = None,
         script_dirs_provider: Optional[Callable[[], List[str]]] = None,
-        history_reader: Optional[Callable[[int, int], Dict[str, Any]]] = None,
+        history_reader: Optional[Callable[..., Dict[str, Any]]] = None,
+        column_reader: Optional[Callable[[int], Dict[str, Any]]] = None,
+        change_log_reader: Optional[Callable[..., Dict[str, Any]]] = None,
+        plugin_name_provider: Optional[Callable[[str], Optional[str]]] = None,
         logger: Optional[logging.Logger] = None,
         variables_provider: Optional[Callable[[], Iterable[Any]]] = None,
     ):
@@ -403,10 +319,35 @@ class DeviceControlMap(BaseToolHandler):
         self.variables_provider = variables_provider or live_variables
         self.prefs_dir_provider = prefs_dir_provider or plugin_prefs.prefs_dir
         self.script_dirs_provider = script_dirs_provider or scripts_dirs
-        # (device_id, hours) -> a device_history reply. Used when a device's
+        # (device_id, hours, columns, seconds) -> rows as objects, read within
+        # that many seconds; it says truncated and ran_out_of_time when it
+        # could not read them all. Called through HistoryReads, which shares
+        # one time budget across an answer. Used when a device's
         # plugin never logs it by name (measured: a Zigbee lamp here whose
         # only log lines are a script's own), so the log has no change lines.
         self.history_reader = history_reader
+        # (device_id) -> the columns of its history table, for a device with
+        # no on/off state.
+        self.column_reader = column_reader
+        # ChangeLog.read, so that Claude Bridge can own up to what it did.
+        self.change_log_reader = change_log_reader
+        # A plugin's bundle id -> the name its lines carry in the event log.
+        self.plugin_name_provider = plugin_name_provider or _live_plugin_name
+        # investigate_event is on the detail handler and shares the engine.
+        detail_handler.control_map = self
+
+    def plugin_name(self, plugin_id: str) -> Optional[str]:
+        try:
+            return self.plugin_name_provider(plugin_id) or None
+        except Exception:
+            return None
+
+    def history_columns(self, device_id: int) -> List[Dict[str, Any]]:
+        try:
+            reply = self.column_reader(device_id) if self.column_reader else {}
+        except Exception:
+            return []
+        return (reply.get("columns") or []) if isinstance(reply, dict) else []
 
     # ── who_controls ─────────────────────────────────────────────────────────
 
@@ -416,6 +357,7 @@ class DeviceControlMap(BaseToolHandler):
         include_scripts: bool = True,
         include_plugins: bool = True,
         include_control_pages: bool = True,
+        unreadable: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         self.log_incoming_request("who_controls", {"device_id": device_id})
         try:
@@ -440,7 +382,8 @@ class DeviceControlMap(BaseToolHandler):
             notes: List[str] = []
             scripts: List[Dict[str, Any]] = []
             if include_scripts:
-                scripts = self._script_routes(device_id, name, controls, seen, notes)
+                scripts = self._script_routes(device_id, name, controls, seen, notes,
+                                              [] if unreadable is None else unreadable)
 
             pages: List[Dict[str, Any]] = []
             if include_control_pages:
@@ -647,33 +590,31 @@ class DeviceControlMap(BaseToolHandler):
 
     # Scripts on disk, and the automations that run them --------------------
 
-    def _linked_script_runners(self) -> Dict[str, List[Tuple[str, int, str]]]:
-        """Script file name -> (kind, id, linked path in lower case) of each
-        automation whose step runs a linked file of that name."""
-        runners: Dict[str, List[Tuple[str, int, str]]] = {}
+    def _script_runners(self) -> Dict[str, List[Tuple[str, int, str, bool]]]:
+        """Script file name -> (kind, id, path in lower case, opened) of each
+        automation whose step runs a file of that name: as a linked script, or
+        `opened` by the automation's own embedded script."""
+        runners: Dict[str, List[Tuple[str, int, str, bool]]] = {}
         for kind in ("trigger", "schedule", "action_group"):
             for cid, record in (self.store.get_all_structures(kind) or {}).items():
                 for step in _steps_of(record):
                     if not (isinstance(step, dict)
-                            and step.get("Class") == schema.ACTION_CLASS_SCRIPT
-                            and step.get("ScriptUseLink")):
+                            and step.get("Class") == schema.ACTION_CLASS_SCRIPT):
                         continue
-                    path = detail_renderer.decode_script_link(step.get("ScriptLink2"))
-                    if not path:
-                        continue
-                    # Indigo's bookmark can hold the path in lower case
-                    # (measured: ".../python scripts/kitchen_lights_on.py"
-                    # for Kitchen_Lights_On.py), so file names compare
-                    # without regard to case.
-                    norm = os.path.normpath(path).lower()
-                    base = os.path.basename(norm)
-                    if (kind, cid, norm) not in runners.setdefault(base, []):
-                        runners[base].append((kind, cid, norm))
+                    for path in detail_renderer.files_run_by(step):
+                        # Indigo's bookmark can hold the path in lower case
+                        # (measured: ".../python scripts/kitchen_lights_on.py"
+                        # for Kitchen_Lights_On.py), so file names compare
+                        # without regard to case.
+                        norm = os.path.normpath(path).lower()
+                        runner = (kind, cid, norm, not step.get("ScriptUseLink"))
+                        if runner not in runners.setdefault(os.path.basename(norm), []):
+                            runners[os.path.basename(norm)].append(runner)
         return runners
 
     def _script_routes(self, device_id: int, name: str,
-                       controls: List[Dict[str, Any]], seen: set,
-                       notes: List[str]) -> List[Dict[str, Any]]:
+                       controls: List[Dict[str, Any]], seen: set, notes: List[str],
+                       unreadable: List[str]) -> List[Dict[str, Any]]:
         try:
             dirs = list(self.script_dirs_provider() or [])
         except Exception as exc:
@@ -683,19 +624,23 @@ class DeviceControlMap(BaseToolHandler):
             notes.append("No Indigo script folder found, so no script files were searched.")
             return []
         try:
-            hits = find_script_references(device_id, name, dirs)
+            hits = find_script_references(device_id, name, dirs, unreadable)
         except Exception as exc:
             notes.append(f"Script folder search failed: {exc}")
             return []
+        if unreadable:
+            notes.append(unread_note(unreadable))
 
-        runners = self._linked_script_runners() if hits else {}
+        runners = self._script_runners() if hits else {}
         scanned = {os.path.basename(os.path.normpath(d)).lower(): d for d in dirs}
         scripts: List[Dict[str, Any]] = []
         for hit in hits:
             base = hit["script"].split("/")[-1].lower()
             hit_tail = hit["script"].lower()
+            if "/" not in hit_tail and len(scanned) == 1:
+                hit_tail = f"{next(iter(scanned))}/{hit_tail}"     # the only folder there is
             run_by = []
-            for kind, cid, linked in runners.get(base, []):
+            for kind, cid, linked, opened in runners.get(base, []):
                 # The linked file's own folder settles which file it runs: a
                 # runner of Scripts/X.py is not a runner of Python Scripts/X.py.
                 linked_tail = "/".join(linked.split(os.sep)[-2:])
@@ -723,10 +668,13 @@ class DeviceControlMap(BaseToolHandler):
                         "matched": f"lines {hit['lines'][:5]} of {hit['script']} "
                                    f"(by {' and '.join(hit['matched_by'])})",
                     }
+                    if opened:
+                        entry["matched"] += "; the automation's own script opens that file"
                     if by_name_only:
-                        entry["matched"] += (f"; the automation runs {linked}, outside the "
-                                             f"folders searched, so it is matched by file "
-                                             f"name only")
+                        entry["matched"] += (f"; the automation runs {linked}, "
+                                             + ("outside the folders searched" if os.sep in linked
+                                                else "with no folder given")
+                                             + ", so it is matched by file name only")
                     if (s_kind, s_id) != (kind, cid):
                         # The whole route, ending at the group that runs the file.
                         route = chain + ([cid] if not chain or chain[-1] != cid else [])
@@ -748,8 +696,8 @@ class DeviceControlMap(BaseToolHandler):
                 "lines": hit["lines"],
                 "matched_by": hit["matched_by"],
                 "run_by": sorted(set(run_by)) or (
-                    "no trigger, schedule or action group runs this file as a linked "
-                    "script; a plugin (such as a script runner) or another script may"),
+                    "no trigger, schedule or action group was found that runs this file; "
+                    "a plugin (such as a script runner) or another script may"),
                 "confidence": "heuristic",
             })
         return scripts
@@ -931,183 +879,17 @@ class DeviceControlMap(BaseToolHandler):
             text += f" {_count(disabled, 'of the automations is', 'of the automations are')} disabled."
         return text + read_by
 
-    def _changes_from_history(self, device_id, days, window, wanted):
-        """Changes from SQL Logger history when the log has none. Returns
-        (changes, note) where a note says why history could not be used."""
-        reply = None
-        for columns in (["onoffstate", "brightnesslevel"], ["onoffstate"],
-                        ["brightnesslevel"]):
-            try:
-                reply = self.history_reader(device_id, days * 24, columns)
-            except Exception as exc:
-                return [], f"SQL Logger history could not be read: {exc}"
-            if isinstance(reply, dict) and reply.get("success"):
-                break
-        if not (isinstance(reply, dict) and reply.get("success")):
-            error = reply.get("error") if isinstance(reply, dict) else None
-            return [], ("SQL Logger history had nothing to use"
-                        + (f": {error}" if error else "") + ".")
-        changes = []
-        for ts, what in history_changes(reply.get("rows") or []):
-            if not in_window(ts, window) or (wanted and wanted not in what.lower()):
-                continue
-            stamp = ts.strftime("%Y-%m-%d %H:%M:%S")
-            changes.append((ts, {"entry": {"TimeStamp": stamp,
-                                           "TypeStr": "SQL Logger history"},
-                                 "what": what}))
-        note = None
-        if reply.get("truncated"):
-            note = (f"The SQL Logger history held more rows than one read takes, so only "
-                    f"changes from {reply.get('ts_oldest')} on were found.")
-        return changes, note
-
-    def _controllers(self, device_id: int) -> List[Dict[str, Any]]:
-        """who_controls' automation list (linked scripts included), or []."""
+    def _controllers(self, device_id: int,
+                     unreadable: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """who_controls' automation list (linked scripts included), or []. A
+        script that could not be read is added to `unreadable`."""
         try:
             mapped = self.who_controls(device_id, include_scripts=True,
-                                       include_plugins=False, include_control_pages=False)
+                                       include_plugins=False, include_control_pages=False,
+                                       unreadable=unreadable)
         except Exception:
             return []
         return mapped.get("controls", []) if isinstance(mapped, dict) else []
-
-    def _watched_sources(self, controls: List[Dict[str, Any]],
-                         device_id: int,
-                         notes: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-        """For each trigger that can change the device, the devices it fires
-        on: a device-state trigger's device, or the devices named in a plugin
-        event's settings (a Device Activity Monitor group, for example). A
-        device whose state the settings only quote is not watched, so ids_in
-        leaves it out. A note says so when there are more than the limit."""
-        out, seen = [], set()
-        for c in controls:
-            if c["entity_type"] != "trigger":
-                continue
-            record = self._record("trigger", c["id"])
-            if not isinstance(record, dict):
-                continue
-            ids: List[int] = []
-            # Which state the trigger fires on, and on what value. A plugin
-            # event does not say, so the watched devices' on/off state stands
-            # in for it (a group of motion sensors, typically).
-            column, accept = "onoffstate", _any_value
-            if record.get("Class") == 501 and isinstance(record.get("DeviceID"), int):
-                ids.append(record["DeviceID"])
-                column = str(record.get("DeviceStateSelector") or "onOffState").lower()
-                accept = state_event_matcher(record.get("DeviceStateChange"),
-                                             record.get("DeviceStateValue"))
-            elif record.get("Class") == 598:
-                ids.extend(i for i in ids_in(record.get("MetaProps"))
-                           if self.detail._lookup_name("device", i) is not None)
-            for wid in ids:
-                if wid == device_id or (c["id"], wid) in seen:
-                    continue
-                if len(out) >= MAX_WATCHED_SOURCES:
-                    if notes is not None:
-                        notes.append(
-                            f"The triggers that can change it watch more than "
-                            f"{MAX_WATCHED_SOURCES} devices. Only the first "
-                            f"{MAX_WATCHED_SOURCES} were looked at, so a change one of the "
-                            f"others caused may have no cause shown.")
-                    return out
-                seen.add((c["id"], wid))
-                out.append({"trigger_id": c["id"], "trigger": c["name"],
-                            "device_id": wid,
-                            "device": self.detail._display_name("device", wid),
-                            "column": column, "accept": accept,
-                            "hidden": bool(record.get("Stealth")),
-                            "direction": word_direction(
-                                f"{c['name']} {c.get('action', '')} {c.get('script', '')}")})
-        return out
-
-    def _watched_times(self, watched_id: int, days: int, cache: Dict[Any, Any],
-                       column: str = "onoffstate",
-                       accept: Optional[Callable[[Any], bool]] = None
-                       ) -> List[datetime.datetime]:
-        """When a watched device's state changed the way the trigger fires on,
-        from SQL Logger history: only rows where that one state was written
-        with a value the trigger's event accepts. A lux or battery report is
-        not the trigger's event. Cached per call."""
-        accept = accept or _any_value
-        key = (watched_id, column, accept)
-        if key in cache:
-            return cache[key]
-        times: List[datetime.datetime] = []
-        try:
-            reply = self.history_reader(watched_id, days * 24, [column])
-        except Exception:
-            reply = None
-        if isinstance(reply, dict) and reply.get("success"):
-            if reply.get("truncated"):
-                cache.setdefault("_truncated", set()).add(
-                    self.detail._display_name("device", watched_id))
-            for row in reply.get("rows") or []:
-                value = row.get(column)
-                if value in (None, "") or not accept(value):
-                    continue
-                try:
-                    times.append(datetime.datetime.strptime(str(row["ts"])[:19],
-                                                            "%Y-%m-%d %H:%M:%S"))
-                except (KeyError, TypeError, ValueError):
-                    continue
-        times.sort()
-        cache[key] = times
-        return times
-
-    def _watch_match(self, ts, what, watchers, days, lookback_seconds, cache):
-        """The trigger(s) whose watched device changed just before (or with)
-        this change. Returns None, or a cause dict naming the best match and
-        any equally good ones."""
-        if not watchers or self.history_reader is None:
-            return None
-        direction = change_direction(what)
-        found = []
-        for w in watchers:
-            times = self._watched_times(w["device_id"], days, cache,
-                                        w.get("column", "onoffstate"), w.get("accept"))
-            lo = bisect.bisect_left(times, ts - datetime.timedelta(seconds=lookback_seconds))
-            hi = bisect.bisect_right(times, ts + datetime.timedelta(seconds=2))
-            if hi <= lo:
-                continue
-            delta = min(((ts - t).total_seconds() for t in times[lo:hi]), key=abs)
-            if direction and w["direction"]:
-                fit = 0 if w["direction"] == direction else 2
-            else:
-                fit = 1
-            found.append((fit, abs(delta), delta, w))
-        if not found:
-            return None
-        found.sort(key=lambda f: (f[0], f[1]))
-        if found[0][0] == 2 and any(f[0] < 2 for f in found):
-            found = [f for f in found if f[0] < 2]
-        best_fit, best_abs, delta, w = found[0]
-        if best_fit == 2:
-            return None          # only triggers for the opposite change fired
-        ties = [f[3]["trigger"] for f in found
-                if f[0] == best_fit and abs(f[1] - best_abs) < 1 and f[3] is not w]
-        evidence = [f"{w['device']} changed {abs(round(delta, 1))} seconds "
-                    f"{'before' if delta >= 0 else 'after'} it (SQL Logger history), "
-                    f"and this trigger fires on {w['device']}"]
-        if w["hidden"]:
-            evidence.append("the trigger is set to stay out of the event log, so its run "
-                            "left no line of its own")
-        if best_fit == 0:
-            evidence.append(f"its name or action is for switching {direction}")
-        cause = {"entity_type": "trigger", "id": w["trigger_id"], "name": w["trigger"],
-                 "seconds_before_event": round(delta, 1), "evidence": evidence,
-                 "confidence": "heuristic"}
-        if ties:
-            cause["or_possibly"] = sorted(set(ties))
-        return cause
-
-    def _longer_names(self, name: str) -> List[str]:
-        """Other devices' names (lower case) that contain this one, longest first."""
-        lower = name.lower()
-        try:
-            names = {str(getattr(d, "name", "") or "").lower()
-                     for d in (self.devices_provider() or [])}
-        except Exception:
-            return []
-        return sorted((n for n in names if lower in n and n != lower), key=len, reverse=True)
 
     def _hidden_controllers(self, device_id: int,
                             controls: Optional[List[Dict[str, Any]]] = None
@@ -1157,244 +939,129 @@ class DeviceControlMap(BaseToolHandler):
             days = max(1, min(int(days), EXPLAIN_MAX_DAYS))
             limit = max(1, min(int(limit), EXPLAIN_MAX_LIMIT))
             lookback_seconds = max(1, min(int(lookback_seconds), 3600))
-            needle = f'"{name}"'
-            needle_lower = needle.lower()
-            wanted = (contains or "").strip().lower()
+            wanted = (contains or "").strip()
+            hide = text_filter.hider() if wanted else None
 
-            name_lower = name.lower()
-            name_re = re.compile(r"(?<![\w])" + re.escape(name_lower) + r"(?![\w])")
-            # Longer device names that contain this one ("Hall Lamp Plug" for
-            # "Hall Lamp") are blanked out first, so a line about them is not
-            # read as a line about this device.
-            longer = self._longer_names(name)
+            inquiry = change_engine.DeviceInquiry(
+                self, device_id, name,
+                start=datetime.datetime.now() - datetime.timedelta(days=days),
+                lookback_seconds=lookback_seconds, max_entries=EXPLAIN_MAX_ENTRIES)
+            changes = inquiry.find_changes(
+                lambda ts, what: in_window(ts, window) and matches_wanted(what, wanted, hide))
 
-            def _is_script_line(entry):
-                source = str(entry.get("TypeStr", ""))
-                if not source.startswith("Script") or "error" in source.lower():
-                    return False
-                text = str(entry.get("Message", "")).lower()
-                for other in longer:
-                    text = text.replace(other, " ")
-                return bool(name_re.search(text))
+            if inquiry.log_unread and not changes:
+                # Not "no change": nobody looked.
+                self.log_tool_outcome("explain_device_changes", False, inquiry.log_unread)
+                return {"success": False,
+                        "error": " ".join([inquiry.log_unread, *inquiry.history_notes]),
+                        "log_scan": self.detail._scan_summary(inquiry.log_meta)}
 
-            def _useful(entry):
-                return (entry.get("TypeStr") in AUTOMATION_LOG_SOURCES
-                        or needle_lower in str(entry.get("Message", "")).lower()
-                        or _is_script_line(entry))
-
-            now = datetime.datetime.now()
-            entries, meta = reader._read_log_range(
-                now - datetime.timedelta(days=days), None, None,
-                limit=EXPLAIN_MAX_ENTRIES, keep=_useful)
-
-            stamped = [(ts, e) for ts, e in self.detail._timestamped(entries)]
-            stamped.sort(key=lambda p: p[0])
-            automation = [(ts, e) for ts, e in stamped
-                          if e.get("TypeStr") in AUTOMATION_LOG_SOURCES]
-            auto_times = [ts for ts, _ in automation]
-            # A script's own line naming the device ("Kitchen Spot Lights turned
-            # OFF") is the evidence left when the automation that ran it is set
-            # to stay out of the event log: measured on this house, where most
-            # lighting triggers are, so their runs log nothing at all.
-            script_lines = [(ts, e) for ts, e in stamped if _is_script_line(e)]
-            script_times = [ts for ts, _ in script_lines]
-            controls = self._controllers(device_id)
-            hidden = self._hidden_controllers(device_id, controls)
-            watch_notes: List[str] = []
-            watchers = self._watched_sources(controls, device_id, watch_notes)
-            watch_cache: Dict[Any, Any] = {}
-
-            changes: List[Tuple[datetime.datetime, Dict[str, Any]]] = []
-            last_ts, last_direction = None, None
-            for ts, e in stamped:
-                message = str(e.get("Message", ""))
-                if needle_lower not in message.lower() or _NOT_A_CHANGE.search(message):
-                    continue
-                if e.get("TypeStr") in AUTOMATION_LOG_SOURCES \
-                        or str(e.get("TypeStr", "")).startswith("Script"):
-                    continue
-                # A failed send or an error line names the device without
-                # changing it.
-                if "error" in str(e.get("TypeStr", "")).lower() or _FAILED.search(message):
-                    continue
-                if not in_window(ts, window):
-                    continue
-                what = change_text(message, needle)
-                if wanted and wanted not in what.lower():
-                    continue
-                direction = change_direction(what)
-                # "sent on" then "received ... is on" is one change; on then
-                # off inside the same seconds is two.
-                if last_ts is not None \
-                        and (ts - last_ts).total_seconds() <= SAME_CHANGE_SECONDS \
-                        and (direction is None or last_direction is None
-                             or direction == last_direction):
-                    continue
-                last_ts, last_direction = ts, direction
-                changes.append((ts, {"entry": e, "what": what}))
-
-            change_source = "event log"
-            history_note = None
-            if not changes and self.history_reader is not None:
-                changes, history_note = self._changes_from_history(
-                    device_id, days, window, wanted)
-                change_source = "SQL Logger history" if changes else "none found"
-
-            total = len(changes)
-            shown = changes[-limit:]
+            # Every change is explained, oldest first, and only the newest are
+            # listed: the summary by cause counts them all.
             events: List[Dict[str, Any]] = []
             by_cause: Dict[Tuple[str, Any], Dict[str, Any]] = {}
-            for ts, item in reversed(shown):
-                lo = bisect.bisect_left(auto_times, ts - datetime.timedelta(seconds=lookback_seconds))
-                hi = bisect.bisect_right(auto_times, ts + datetime.timedelta(seconds=5))
-                candidates = automation[lo:hi]
-                ranked = self.detail._rank_candidates(candidates, ts, device_id,
-                                                      lookback_seconds) if candidates else []
-                top = ranked[0] if ranked else None
-                # Only an automation that is linked to the device is named as
-                # the cause. Timing alone blamed a leak-sensor trigger for a
-                # kitchen light in the first live run.
-                likely = top is not None and top.get("relationship") is not None
-                # The nearest script line at or before the change.
-                s_lo = bisect.bisect_left(script_times,
-                                          ts - datetime.timedelta(seconds=lookback_seconds))
-                s_hi = bisect.bisect_right(script_times, ts)
-                script_hit = script_lines[s_hi - 1] if s_hi > s_lo else None
-                # No logged automation: did something a controlling trigger
-                # fires on change at that moment? Measured case: a kitchen
-                # light switched on by a hidden trigger whose presence sensors
-                # changed in the same second, with no log line at all.
-                watch_hit = (None if likely else
-                             self._watch_match(ts, item["what"], watchers, days,
-                                               lookback_seconds, watch_cache))
-                event = {
-                    "time": item["entry"].get("TimeStamp"),
-                    "day": _WEEKDAYS[ts.weekday()],
-                    "source": item["entry"].get("TypeStr"),
-                    "what": item["what"],
-                }
-                if likely:
-                    event["likely_cause"] = {k: top[k] for k in
-                                             ("entity_type", "id", "name", "score",
-                                              "seconds_before_event", "evidence")
-                                             if k in top}
-                    key = (top["entity_type"], top.get("id", top["name"]))
-                    label = f"{top['entity_type'].replace('_', ' ')} {top['name']}"
-                elif watch_hit is not None:
-                    if script_hit is not None:
-                        watch_hit["evidence"].append(
-                            "a script logged: " + str(script_hit[1].get("Message", ""))[:200])
-                    event["likely_cause"] = watch_hit
-                    key = ("trigger", watch_hit["id"])
-                    label = f"trigger {watch_hit['name']}"
-                elif script_hit is not None and hidden:
-                    # Named as the cause only where an automation that can
-                    # change the device is hidden from the event log, so its
-                    # run left nothing else: a script line alone may only
-                    # read the device.
-                    s_ts, s_entry = script_hit
-                    event["likely_cause"] = {
-                        "entity_type": "script",
-                        "script_line": str(s_entry.get("Message", ""))[:200],
-                        "seconds_before_event": round((ts - s_ts).total_seconds(), 1),
-                        "evidence": ["a script logged a line naming the device just "
-                                     "before the change, and an automation that can change "
-                                     "it is hidden from the event log"],
-                        "confidence": "heuristic",
-                        "run_by_one_of": [h["name"] for h in hidden],
-                    }
-                    key = ("script", None)
-                    label = ("a script that logs the device by name (run by an automation "
-                             "hidden from the event log)")
-                else:
-                    event["likely_cause"] = None
-                    if script_hit is not None:
-                        event["nearby_script_line"] = {
-                            "script_line": str(script_hit[1].get("Message", ""))[:200],
-                            "seconds_before_event": round(
-                                (ts - script_hit[0]).total_seconds(), 1),
-                            "note": ("a script named the device just before; nothing "
-                                     "hidden from the event log links a script to it")}
-                    if top is not None:
-                        event["nearest_activity"] = {
-                            "name": top["name"], "entity_type": top["entity_type"],
-                            "seconds_before_event": top.get("seconds_before_event"),
-                            "note": "ran nearby but nothing links it to the device"}
-                    key = ("none", None)
-                    label = ("nothing logged near it links to the device: manual, a plugin, "
-                             "an app, HomeKit, the device itself"
-                             + (", or an automation hidden from the event log"
-                                if hidden else ""))
-                events.append(event)
+            unexplained = 0
+            asked = {id(change): number for number, change in enumerate(changes)}
+            for change in sorted(changes + inquiry.passed_over, key=lambda c: c.ts):
+                found, number = inquiry.explain(change), asked.get(id(change))
+                if number is None:
+                    continue
+                cause = found["likely_cause"]
+                unexplained += cause is None
+                if number >= len(changes) - limit:
+                    found.pop("candidates")
+                    events.append({"time": change.stamp, "day": _WEEKDAYS[change.ts.weekday()],
+                                   "source": change.source, "what": change.what, **found})
+                key, label = self._cause_label(cause, bool(inquiry.log_unread))
                 group = by_cause.setdefault(key, {"cause": label, "count": 0, "times": [],
-                                                  "days": []})
+                                                  "days": [], "_possible": {},
+                                                  "_unnamed": cause is None})
                 group["count"] += 1
-                group["times"].append(ts.strftime("%H:%M"))
-                group["days"].append(ts.strftime("%a %d %b"))
+                group["times"].append(change.ts.strftime("%H:%M"))
+                group["days"].append(change.ts.strftime("%a %d %b"))
+                for possible in found.get("possible_causes") or []:
+                    group["_possible"].setdefault(possible["name"], possible)
+            events.reverse()
 
-            summary = sorted(by_cause.values(), key=lambda g: -g["count"])
-            for group in summary:
-                times = sorted(group["times"])
-                group["earliest"], group["latest"] = times[0], times[-1]
-                group["times"] = group["times"][:20]
-                group["days"] = group["days"][:20]
-
+            total = len(changes)
             notes: List[str] = []
-            if not self.store.freshness().get("available"):
-                notes.append("Indigo's database file could not be read, so no automation "
-                             "could be linked to a change: a change with no cause named here "
-                             "may still have been made by one.")
-            notes.extend(watch_notes)
-            truncated = sorted(watch_cache.get("_truncated", ()))
-            if truncated:
-                notes.append(f"The SQL Logger history of {_join(truncated)} held more rows "
-                             f"than one read takes, so a trigger watching it can be matched "
-                             f"only against its newest rows.")
-            if total > len(shown):
-                notes.append(f"{total} changes matched; the newest {len(shown)} are shown. "
-                             f"Narrow it with between, contains or fewer days.")
-            if change_source == "SQL Logger history":
-                notes.append(f"{name}'s plugin does not log its changes by name, so the "
-                             f"changes come from the SQL Logger's record of its on/off and "
-                             f"brightness states, which is written a moment after the change.")
-            if history_note:
-                notes.append(history_note)
+            if total > len(events):
+                notes.append(f"{total} changes matched; the newest {len(events)} are listed, and "
+                             f"by_cause counts them all. Narrow it with between, contains or "
+                             f"fewer days.")
             if not total:
-                notes.append(f"No change to {name} was found in the window, in the event log"
-                             + (" or the SQL Logger history" if self.history_reader else "")
-                             + ". Indigo logs a device change only when the device or its "
-                               "plugin logs it.")
-            if hidden:
-                names = [h["name"] for h in hidden]
-                notes.append(
-                    f"{_count(len(hidden), 'automation that can change', 'automations that can change')} "
-                    f"{name} {'is' if len(hidden) == 1 else 'are'} set to stay out of the event "
-                    f"log ({_join(names[:10])}{' and more' if len(names) > 10 else ''}), so "
-                    f"{'its runs leave' if len(hidden) == 1 else 'their runs leave'} no line to "
-                    f"match. Turn that off in the automation's own dialog to make its runs "
-                    f"traceable.")
+                if inquiry.change_source == "not checked":
+                    notes.append(f"No change line for {name} was found in the event log.")
+                else:
+                    notes.append(f"No change to {name} was found in the window, in the event "
+                                 f"log or the SQL Logger history.")
+                if wanted or window:
+                    notes.append("Only changes that fit between and contains were looked for.")
+            notes += inquiry.closing_notes(unexplained, total)
             notes.append("A cause is a likelihood from what ran just before the change and "
                          "whether it is linked to the device, never a certainty. A device's own "
                          "logging can lag its command by a few seconds.")
             result = {
-                "hidden_from_event_log": hidden,
-                "automations_checked": bool(self.store.freshness().get("available")),
+                "hidden_from_event_log": inquiry.hidden,
+                "automations_checked": inquiry.checked,
                 "success": True,
                 "device": {"id": device_id, "name": name},
                 "window": {"days": days, "between": between, "contains": contains,
                            "lookback_seconds": lookback_seconds},
                 "change_count": total,
-                "change_source": change_source,
-                "by_cause": summary,
+                "change_source": inquiry.change_source,
+                "by_cause": self._cause_summary(by_cause.values()),
                 "events": events,
                 "notes": notes,
-                "log_scan": self.detail._scan_summary(meta),
+                "log_scan": self.detail._scan_summary(inquiry.log_meta),
             }
             self.log_tool_outcome("explain_device_changes", True,
                                   f"'{name}': {total} changes")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "explain_device_changes")
+
+    @staticmethod
+    def _cause_label(cause: Optional[Dict[str, Any]],
+                     log_unread: bool = False) -> Tuple[Tuple[str, Any], str]:
+        """The key and the words one cause is counted under."""
+        if cause is None:
+            return ("none", None), (
+                "not known, since the event log could not be read" if log_unread else
+                "nothing logged near it links to the device")
+        kind = cause["entity_type"]
+        if kind == "script":
+            return ("script", None), ("a script that logs the device by name (run by an "
+                                      "automation hidden from the event log)")
+        if kind == "claude_bridge":
+            return (kind, None), "Claude Bridge's own command"
+        return ((kind, cause.get("id", cause["name"])),
+                f"{kind.replace('_', ' ')} {cause['name']}")
+
+    @staticmethod
+    def _cause_summary(groups: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The causes, most frequent first. Counts, earliest and latest cover
+        every change; times and days list the newest EXPLAIN_TIMES_SHOWN."""
+        summary = []
+        for group in sorted(groups, key=lambda g: -g["count"]):
+            possible, unnamed = list(group.pop("_possible").values()), group.pop("_unnamed")
+            times, days = group["times"][::-1], group["days"][::-1]
+            group["earliest"], group["latest"] = min(times), max(times)
+            group["on_days"] = len(set(days))
+            group["times"], group["days"] = (times[:EXPLAIN_TIMES_SHOWN],
+                                             days[:EXPLAIN_TIMES_SHOWN])
+            if len(times) > EXPLAIN_TIMES_SHOWN:
+                group["times_shown"] = EXPLAIN_TIMES_SHOWN
+            if unnamed:
+                if possible:
+                    group["possible_causes"] = [
+                        p["name"] for p in possible[:change_engine.MAX_POSSIBLE_CAUSES]]
+                    group["cause"] += (f": perhaps {change_engine.may_have_been(possible, 3)}, "
+                                       f"or something Indigo does not record")
+                else:
+                    group["cause"] += f": perhaps {change_engine.UNSEEN}"
+            summary.append(group)
+        return summary
 
 
 # ── Live providers ───────────────────────────────────────────────────────────
@@ -1409,3 +1076,10 @@ def _live_devices() -> List[Any]:
     if indigo is None:
         return []
     return list(indigo.devices)
+
+
+def _live_plugin_name(plugin_id: str) -> Optional[str]:
+    if indigo is None:
+        return None
+    name = getattr(indigo.server.getPlugin(plugin_id), "pluginDisplayName", None)
+    return name if isinstance(name, str) else None

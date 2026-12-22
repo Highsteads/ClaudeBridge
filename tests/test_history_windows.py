@@ -71,9 +71,9 @@ def test_a_capped_variable_summary_counts_the_newest_changes(tmp_path, hist, mon
     out = _call(tmp_path, handler, "variable_history",
                 {"variable": VID, "hours": 24, "summary": True})
     assert out["success"] is True
-    assert out["last_change"] == mod._utc_text_to_local(_utc(now - timedelta(hours=1)))
+    assert out["last_change"] == mod._local(now - timedelta(hours=1))
     assert out["changes"] == 3 and out["changes_capped"] is True
-    assert out["first_change"] == mod._utc_text_to_local(_utc(now - timedelta(hours=8)))
+    assert out["first_change"] == mod._local(now - timedelta(hours=8))
     values = {v["value"] for v in out["values"]}
     assert "late" in values and "old" not in values and "v3" not in values
     # Nothing is credited before the oldest change counted: 16 of the 24 hours.
@@ -107,7 +107,7 @@ def test_a_failed_probe_for_the_window_start_is_an_error_not_old_rows(tmp_path, 
         def __getattr__(self, name):
             return getattr(self._conn, name)
 
-    monkeypatch.setattr(mod.sqlite3, "connect", lambda *a, **k: Conn(real_connect(*a, **k)))
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: Conn(real_connect(*a, **k)))
     out = _call(tmp_path, handler, "device_history", {"device_id": DID, "hours": 1})
     assert out["success"] is False and "window starts" in out["error"]
     out = _call(tmp_path, handler, "variable_history", {"variable": VID, "hours": 1})

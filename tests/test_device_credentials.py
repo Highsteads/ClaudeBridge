@@ -12,6 +12,7 @@
 # Version:     1.0
 
 import os
+import shutil
 
 import pytest
 
@@ -101,6 +102,41 @@ def test_get_devices_by_type_is_slim_unless_full_is_asked_for():
     assert slim["detail"] == "slim" and "ownerProps" not in slim["devices"][0]
     full = h.get_devices("dimmer", detail="full")
     assert "ownerProps" in full["devices"][0]
+
+
+@pytest.fixture()
+def two_folders(plugins_dir, monkeypatch):
+    """(Plugins, "Plugins (Disabled)"), side by side as Indigo has them."""
+    live, off = plugins_dir / "Plugins", plugins_dir / "Plugins (Disabled)"
+    live.mkdir()
+    off.mkdir()
+    (plugins_dir / "Mailer.indigoPlugin").rename(live / "Mailer.indigoPlugin")
+    monkeypatch.setattr(dp, "PLUGINS_DIR_OVERRIDE", str(live))
+    return live, off
+
+
+def test_a_secure_field_is_known_wherever_indigo_keeps_the_bundle(two_folders):
+    """Indigo moves a bundle to "Plugins (Disabled)" to switch it off."""
+    live, off = two_folders
+    assert "relayWord" in dp._secure_fields(MAILER)
+    (live / "Mailer.indigoPlugin").rename(off / "Mailer.indigoPlugin")
+    assert "relayWord" in dp._secure_fields(MAILER), "the folder it was found in has gone"
+    assert dp._contents_for(MAILER).startswith(str(off) + os.sep)
+
+
+def test_an_id_that_is_nowhere_is_not_looked_for_every_time(plugins_dir, monkeypatch):
+    scans = []
+    real = dp._plugins_dir
+    monkeypatch.setattr(dp, "_plugins_dir", lambda: scans.append(1) or real())
+    for _ in range(3):
+        assert dp.secure_fields_read("com.x.nowhere") == (frozenset(), False)
+    assert len(scans) == 1
+
+
+def test_the_live_copy_of_a_bundle_comes_first(two_folders):
+    live, off = two_folders
+    shutil.copytree(live / "Mailer.indigoPlugin", off / "Mailer.indigoPlugin")
+    assert dp._contents_for(MAILER).startswith(str(live) + os.sep)
 
 
 def test_first_lookup_scans_even_just_after_boot(plugins_dir, monkeypatch):

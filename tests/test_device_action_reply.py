@@ -150,16 +150,32 @@ def test_a_long_prop_that_is_not_text_is_shortened_too(rig):
     assert out["props_sent"]["n"] == 3
 
 
-def test_the_event_log_line_stays_short_and_still_masks_secrets(rig):
-    rig.install(None)
-    rig.handler.execute_device_action(
-        "validate", plugin_id="com.acme.rules",
-        props={"spec": "z" * 250_000, "userPin": "1234", "limit": "5"})
+def test_the_event_log_line_names_the_settings_and_never_their_values(rig):
+    """Any key that may read the event log sees this line, so a message, an
+    address or a PIN must not be in it, and a line break in a name must not
+    make a second entry."""
+    plugin = rig.install(None)
+    props = {"spec": "z" * 250_000, "userPin": "1234", "limit": "5",
+             "url": "https://hooks.example.com/abcdef",
+             "a\n2026-01-01 00:00:00.000\tFront Door\tunlocked": "x"}
+    rig.handler.execute_device_action("validate", plugin_id="com.acme.rules", props=props)
     line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
-    assert len(line) < 600
-    assert "250002 characters" in line   # repr adds the two quotes
-    assert "userPin=***" in line and "1234" not in line
-    assert "limit='5'" in line
+    assert "'validate'" in line and "com.acme.rules" in line
+    for name in ("spec", "userPin", "limit", "url"):
+        assert name in line
+    for value in ("zzz", "1234", "hooks.example.com", "=5", "'5'"):
+        assert value not in line
+    assert "\n" not in line and "\t" not in line
+    assert len(line) < 400
+    assert plugin.calls[0][1]["props"] == props, "the plugin must get the real values"
+
+
+def test_the_event_log_line_caps_a_long_list_of_settings(rig):
+    rig.install(None)
+    rig.handler.execute_device_action("validate", plugin_id="com.acme.rules",
+                                      props={f"p{i:03d}" + "n" * 500: 1 for i in range(200)})
+    line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
+    assert "and 170 more" in line and len(line) < 2500
 
 
 _ACTIONS_XML = """<?xml version="1.0"?>
@@ -177,33 +193,6 @@ _ACTIONS_XML = """<?xml version="1.0"?>
     </Action>
 </Actions>
 """
-
-
-def test_a_credential_inside_a_prop_value_is_masked_in_the_log(rig):
-    plugin = rig.install(None)
-    props = {"cfg": {"host": "box", "password": "hunter2-not-real"},
-             "spec": '{"then": [{"apiKey": "abc123-not-real"}]}',
-             "url": "rtsp://admin:pw-not-real@example.com/stream"}
-    rig.handler.execute_device_action("configure", plugin_id="com.acme.rules", props=props)
-    line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
-    for secret in ("hunter2-not-real", "abc123-not-real", "pw-not-real"):
-        assert secret not in line
-    assert "'host': 'box'" in line
-    assert plugin.calls[0][1]["props"] == props, "the plugin must get the real values"
-
-
-def test_a_value_that_cannot_be_checked_is_not_logged(rig, monkeypatch):
-    from mcp_server.common import device_props
-
-    def _boom(value, *a, **k):
-        raise RuntimeError("no")
-    monkeypatch.setattr(device_props, "mask_tree", _boom)
-    rig.install(None)
-    rig.handler.execute_device_action("configure", plugin_id="com.acme.rules",
-                                      props={"cfg": {"x": "secret-shaped-not-real"}})
-    line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
-    assert "secret-shaped-not-real" not in line
-    assert "could not be checked" in line
 
 
 def test_the_note_points_at_the_reply_when_there_is_one(rig):

@@ -4,7 +4,7 @@ System tools handler for ClaudeBridge MCP server.
 Provides Mac Mini system health reporting and Indigo housekeeping tools:
   - system_health          : disk, RAM, uptime, macOS/Python versions
   - list_python_scripts    : enumerate Python Scripts folder
-  - find_orphaned_scripts  : scripts referencing device/variable IDs that no longer exist
+  - find_orphaned_scripts  : scripts naming ids that nothing in Indigo has any more
   - find_orphaned_plugin_data : Preferences/Plugins entries (dirs AND .indiPref files) with
                                 no matching installed plugin, plus stale LaunchAgents
   - find_large_files       : files over a size threshold in a given path
@@ -19,13 +19,12 @@ call time — no hardcoded paths.
 import logging
 import os
 import plistlib
-import re
 import shutil
 import subprocess
 import platform
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import indigo
@@ -34,6 +33,8 @@ except ImportError:
 
 from ..base_handler import BaseToolHandler
 from ...common import delete_effects, names
+from ...common.script_refs import (
+    LiveIds, iter_script_files, judge, possible_lines, sort_ids)
 from ..script_tools.script_tools_handler import is_protected_script
 from typing import TYPE_CHECKING
 
@@ -138,6 +139,8 @@ def _parse_ram() -> Dict[str, Any]:
     /usr/sbin, so a bare "sysctl" raises FileNotFoundError, _run() swallows it,
     and the total silently drops to the fallback estimate — which is exactly
     what shipped in 2.16.1 and read 7.5 GB on an 8 GB Mac.
+
+    A figure that could not be read is None, never 0: "0% used" is an answer.
     """
     out = _run([_VM_STAT])
     page_size = 4096
@@ -170,6 +173,7 @@ def _parse_ram() -> Dict[str, Any]:
     except ValueError:
         total_bytes = 0
 
+    estimated = False
     if total_bytes <= 0:
         # sysctl unavailable — fall back to the page sum, this time WITH the
         # compressor and speculative buckets so the estimate lands close rather
@@ -183,19 +187,48 @@ def _parse_ram() -> Dict[str, Any]:
             + compressed
         ) * page_size
 
-    # Never report more used than installed, and never a negative free.
-    used_bytes = min(used_bytes, total_bytes)
-    free_bytes = max(total_bytes - used_bytes, 0)
+        estimated = total_bytes > 0
 
     def _gb(b: int) -> float:
         return round(b / 1_073_741_824, 1)
 
-    return {
+    # Every one of these counts is in vm_stat's answer on any Mac, so one that
+    # is missing means the answer was not read.
+    if total_bytes <= 0 or not all(k in pages for k in (
+            "Pages wired down", "Pages occupied by compressor", "Anonymous pages")):
+        return {"total_gb": _gb(total_bytes) if total_bytes > 0 else None,
+                "used_gb": None, "free_gb": None, "used_pct": None,
+                "note": "Memory use could not be read."}
+
+    # Never report more used than installed, and never a negative free.
+    used_bytes = min(used_bytes, total_bytes)
+    free_bytes = max(total_bytes - used_bytes, 0)
+
+    ram = {
         "total_gb": _gb(total_bytes),
         "used_gb":  _gb(used_bytes),
         "free_gb":  _gb(free_bytes),
-        "used_pct": round(used_bytes / total_bytes * 100, 1) if total_bytes else 0.0,
+        "used_pct": round(used_bytes / total_bytes * 100, 1),
     }
+    if estimated:
+        ram["note"] = ("The installed memory could not be read, so the total is worked out "
+                       "from the memory in use and is a little low.")
+    return ram
+
+
+def _disk_use() -> Dict[str, Any]:
+    """The start-up disk's use, or nulls and a note when it cannot be read."""
+    try:
+        disk = shutil.disk_usage("/")
+        return {
+            "total_gb": round(disk.total / 1_073_741_824, 1),
+            "used_gb":  round(disk.used  / 1_073_741_824, 1),
+            "free_gb":  round(disk.free  / 1_073_741_824, 1),
+            "used_pct": round(disk.used / disk.total * 100, 1),
+        }
+    except (OSError, ZeroDivisionError) as exc:
+        return {"total_gb": None, "used_gb": None, "free_gb": None, "used_pct": None,
+                "note": f"Disk use could not be read: {exc}"}
 
 
 # ── Plugin bundle ID helpers ─────────────────────────────────────────────────
@@ -212,31 +245,18 @@ def _bundle_id_from_plist(plugin_path: str) -> Optional[str]:
     except Exception:
         return None
 
-# Indigo's own built-ins normally DO have a bundle — as DOT-PREFIXED HIDDEN folders in
+# Indigo's own plugins normally DO have a bundle — as DOT-PREFIXED HIDDEN folders in
 # Plugins/ (".Z-Wave.indigoPlugin", ".Web Server.indigoPlugin", ".Action Collection.
-# indigoPlugin"), which a plain `ls` does not show — so they usually match as active and
-# never reach this table.  It is the fallback for an install where one is absent (Insteon
-# on a Z-Wave-only server, say), so that a core pref is never called an orphan.
-# Measured on a live 2025.2 install, 20-Aug-2026.
-_BUILTIN_PREFS_IDS = frozenset({
-    "com.indigodomo.indigoserver",
-    "com.indigodomo.webserver",
-    "com.perceptiveautomation.indigoplugin.ActionCollection",
-    "com.perceptiveautomation.indigoplugin.devicecollection",
-    "com.perceptiveautomation.indigoplugin.zwave",
-    "com.perceptiveautomation.indigoplugin.insteon",
-})
-
-_BUILTIN_PREFS_PREFIXES = (
-    "com.perceptiveautomation.indigoplugin.scriptexecutor",
-)
+# indigoPlugin"), which a plain `ls` does not show — so they usually match as active.
+# Where one is absent (Insteon on a Z-Wave-only server, say, or the script executors,
+# which have none), its settings are still Indigo's and never an orphan. Told by the
+# maker's part of the id, not by a list: a list only knows the server it was taken from.
+_INDIGO_ID_PREFIXES = ("com.perceptiveautomation.", "com.indigodomo.")
 
 
 def _is_builtin_prefs_id(bundle_id: str) -> bool:
-    """True for Indigo's own built-ins, which ship inside IndigoServer.app."""
-    if bundle_id in _BUILTIN_PREFS_IDS:
-        return True
-    return bundle_id.startswith(_BUILTIN_PREFS_PREFIXES)
+    """True for settings that belong to Indigo itself or a plugin by its makers."""
+    return bundle_id.lower().startswith(_INDIGO_ID_PREFIXES)
 
 
 def _launch_agents_dir() -> str:
@@ -272,7 +292,8 @@ def _launch_agent_paths(plist_path: str):
         exec_path = args[0] if args else None
 
     checkable = []
-    if exec_path:
+    # launchd looks a bare name up itself, so only a full path can be checked.
+    if exec_path and exec_path.startswith("/"):
         checkable.append(exec_path)
     for arg in args[1:]:
         if arg.startswith("/") and arg.endswith(_SCRIPT_SUFFIXES):
@@ -280,18 +301,37 @@ def _launch_agent_paths(plist_path: str):
     return label, exec_path, checkable
 
 
-def _installed_bundle_ids() -> set:
-    """Return CFBundleIdentifiers of all installed (active + disabled) plugins."""
-    ids: set = set()
+def _installed_bundles() -> List[Tuple[str, Optional[str]]]:
+    """(path, bundle id) for every installed plugin, active or disabled; the id
+    is None when its Info.plist cannot be read. Raises OSError when the Plugins
+    folder itself cannot be listed: that is not a server with no plugins."""
+    found: List[Tuple[str, Optional[str]]] = []
     for plugins_dir in (_plugins_dir(), _plugins_disabled_dir()):
-        if not os.path.isdir(plugins_dir):
-            continue
+        if plugins_dir != _plugins_dir() and not os.path.isdir(plugins_dir):
+            continue            # made only once a plugin has been disabled
         for entry in os.scandir(plugins_dir):
             if entry.name.endswith(".indigoPlugin") and entry.is_dir():
                 bid = _bundle_id_from_plist(entry.path)
-                if bid:
-                    ids.add(bid)
-    return ids
+                found.append((entry.path, bid if isinstance(bid, str) and bid else None))
+    return found
+
+
+def _history_db() -> Tuple[Optional[str], Optional[str]]:
+    """(where the SQL Logger keeps its history, what is wrong with that answer).
+    For PostgreSQL only the kind is named: its login is nobody's business here."""
+    from ..plugin_dev_tools import plugin_dev_tools_handler as history
+    kind = history._sql_logger_type()
+    if kind and kind != "sqlite":
+        return ("PostgreSQL (a database server, not a file)" if kind.startswith("postgres")
+                else kind), None
+    path = history._sql_logger_db()
+    if not os.path.isfile(path):
+        return None, (f"There is no history database at {path}, where the SQL Logger would "
+                      f"keep it.")
+    if kind is None:
+        return path, ("The SQL Logger's settings could not be read. This is the file it "
+                      "normally writes to.")
+    return path, None
 
 
 class SystemToolsHandler(BaseToolHandler):
@@ -313,9 +353,8 @@ class SystemToolsHandler(BaseToolHandler):
         """Return a snapshot of Mac Mini system health."""
         self.log_incoming_request("system_health", {})
         try:
-            disk  = shutil.disk_usage("/")
-            ram   = _parse_ram()
-            uname = platform.uname()
+            uname  = platform.uname()
+            uptime = _run([_UPTIME])
 
             result = {
                 "success":    True,
@@ -323,15 +362,12 @@ class SystemToolsHandler(BaseToolHandler):
                 "macos":      platform.mac_ver()[0],
                 "python":     platform.python_version(),
                 "arch":       uname.machine,
-                "disk": {
-                    "total_gb": round(disk.total / 1_073_741_824, 1),
-                    "used_gb":  round(disk.used  / 1_073_741_824, 1),
-                    "free_gb":  round(disk.free  / 1_073_741_824, 1),
-                    "used_pct": round(disk.used / disk.total * 100, 1),
-                },
-                "ram": ram,
-                "uptime": _run([_UPTIME]) or "unavailable",
+                "disk":   _disk_use(),
+                "ram":    _parse_ram(),
+                "uptime": uptime or None,
             }
+            if not uptime:
+                result["uptime_note"] = "The time since the Mac started could not be read."
             self.log_tool_outcome("system_health", True, "Health snapshot retrieved")
             return result
         except Exception as exc:
@@ -385,88 +421,77 @@ class SystemToolsHandler(BaseToolHandler):
 
     def find_orphaned_scripts(self) -> Dict[str, Any]:
         """
-        Scan Python Scripts folder for scripts that reference device or
-        variable IDs which no longer exist in Indigo.
+        Scan both script folders for scripts that name an id nothing in Indigo
+        has any more: no device, variable, action group, trigger or schedule.
 
-        Reports the script name, which IDs were found in the script, and
-        which of those IDs are no longer present.
+        Which numbers are ids is decided by script_refs.ids_in_script. Numbers
+        that only might be are listed apart, and so are the scripts and the
+        collections that could not be read, so a short list is not mistaken
+        for a clean one.
         """
         self.log_incoming_request("find_orphaned_scripts", {})
         try:
-            # Gather live Indigo IDs
-            live_device_ids  = {dev["id"] for dev in
-                                 (self.data_provider.get_all_devices_unfiltered() or [])}
-            live_var_ids     = {v["id"]   for v in
-                                 (self.data_provider.get_all_variables_unfiltered() or [])}
-            live_ids         = live_device_ids | live_var_ids
-            # Also treat action-group / schedule / trigger IDs as live so a
-            # script referencing one is not mis-flagged as orphaned. Best-effort
-            # — only included if the data provider exposes the getter.
-            for _getter in ("get_all_actions", "get_all_action_groups",
-                            "get_all_schedules", "get_all_triggers"):
-                _fn = getattr(self.data_provider, _getter, None)
-                if callable(_fn):
-                    try:
-                        live_ids |= {x["id"] for x in (_fn() or [])
-                                     if isinstance(x, dict) and "id" in x}
-                    except Exception:
-                        pass
-
             all_dirs = _all_scripts_dirs()
             if not all_dirs:
-                return {"success": True, "orphaned": [],
-                        "note": "No scripts folders found"}
+                return {"success": False,
+                        "error": "No Indigo script folder was found, so nothing was checked."}
 
-            # Match an 8–12 digit number ONLY in an ID-ish context — e.g.
-            # indigo.devices[NNN], DEVICE_ID = NNN, id=NNN. A bare digit run
-            # (epoch timestamp, port, hash fragment) is no longer treated as a
-            # device ID, which previously produced false "dead ID" positives.
-            id_pattern = re.compile(
-                r"(?:indigo\.(?:devices|variables|actionGroups|schedules|triggers)\s*\[\s*"
-                r"|(?:device|variable|var|dev|action|schedule|trigger)[_ ]?id\w*\s*[=:]\s*"
-                r"|\bid\s*[=:]\s*)"
-                r"(\d{8,12})\b",
-                re.IGNORECASE,
-            )
-
-            orphaned   = []
-            clean      = []
+            live = LiveIds(indigo)
+            orphaned:   List[Dict[str, Any]] = []
+            possible:   List[Dict[str, Any]] = []
+            not_judged: List[Dict[str, Any]] = []
+            ids_seen: set = set()
+            unknown:  set = set()
+            checked = clean = 0
 
             for scripts_dir in all_dirs:
-                for entry in sorted(os.scandir(scripts_dir), key=lambda e: e.name.lower()):
-                    if not entry.name.endswith(".py") or not entry.is_file():
+                unreadable: List[str] = []
+                for name, content in iter_script_files([scripts_dir], unreadable):
+                    found = sort_ids([(name, content)])
+                    if found["not_judged"]:
+                        not_judged.append({"folder": scripts_dir, **found["not_judged"][0]})
                         continue
-                    try:
-                        with open(entry.path, "r", encoding="utf-8", errors="replace") as fh:
-                            content = fh.read()
-                    except OSError:
-                        continue
-
-                    found_ids = {int(m) for m in id_pattern.findall(content)}
-                    dead_ids  = found_ids - live_ids
-
-                    if dead_ids:
-                        orphaned.append({
-                            "script":   entry.name,
-                            "folder":   scripts_dir,
-                            "dead_ids": sorted(dead_ids),
-                            "note":     ("Advisory — references IDs not found among live "
-                                         "devices/variables/action-groups/schedules/triggers; "
-                                         "verify (plugins may hard-code IDs) before deleting"),
-                        })
-                    elif found_ids:
-                        clean.append(entry.name)
+                    checked += 1
+                    ids_seen.update(found["ids"])
+                    dead, not_known = judge(found["ids"], live)
+                    unknown |= not_known
+                    if dead:
+                        orphaned.append({"script": name, "folder": scripts_dir,
+                                         "dead_ids": sorted(dead)})
+                    elif found["ids"] and not not_known:
+                        clean += 1
+                    lines = possible_lines(found["possible"].get(name, {}), live)
+                    if lines:
+                        possible.append({"script": name, "folder": scripts_dir,
+                                         "lines": lines})
+                not_judged += [{"script": name, "folder": scripts_dir,
+                                "why": "the file could not be read"} for name in unreadable]
 
             result = {
                 "success":          True,
-                "orphaned_count":   len(orphaned),
-                "clean_count":      len(clean),
-                "live_device_ids":  len(live_device_ids),
-                "live_var_ids":     len(live_var_ids),
+                # Null, not 0, when an id could not be looked for everywhere.
+                "orphaned_count":   None if unknown else len(orphaned),
+                "clean_count":      clean,
+                "scripts_checked":  checked,
+                "ids_checked":      len(ids_seen),
+                "live_ids":         {k: len(v) for k, v in live.by_collection.items()},
                 "orphaned":         orphaned,
+                "possible":         possible,
+                "scripts_not_judged": not_judged,
+                "note": ("dead_ids are used or named as ids in the script, and no device, "
+                         "variable, action group, trigger or schedule has them. The lines under "
+                         "possible hold a number as long as an id that Indigo does not know, but "
+                         "nothing in the script says it is an id: a colour, a phone number or a "
+                         "time looks the same. Look at the script before changing it."),
             }
+            if live.not_read:
+                result["collections_not_read"] = live.not_read
+            if unknown:
+                # Indigo could not say whether it has these.
+                result["ids_not_judged"] = sorted(unknown)
             self.log_tool_outcome("find_orphaned_scripts", True,
-                                  f"{len(orphaned)} scripts with dead IDs")
+                                  f"{len(orphaned)} scripts with dead IDs, "
+                                  f"{len(not_judged)} not judged")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "find_orphaned_scripts")
@@ -490,18 +515,25 @@ class SystemToolsHandler(BaseToolHandler):
             helper process installs an agent, and removing the bundle does NOT
             unload it: the helper keeps running with nothing driving it.
 
-        Indigo's own built-ins (Z-Wave, the web server, script executors …) have
-        prefs but no bundle in Plugins/, and are reported separately rather than
-        as orphans.
+        Settings that belong to Indigo itself, or to a plugin by its makers, are
+        reported separately rather than as orphans, bundle or no bundle.
         """
         self.log_incoming_request("find_orphaned_plugin_data", {})
         try:
             prefs_dir = _prefs_plugins_dir()
             if not os.path.isdir(prefs_dir):
-                return {"success": True, "orphaned": [],
-                        "note": f"Preferences/Plugins not found: {prefs_dir}"}
-
-            installed = _installed_bundle_ids()
+                return {"success": False,
+                        "error": f"There is no Preferences/Plugins folder at {prefs_dir}, so "
+                                 f"nothing was checked."}
+            try:
+                bundles = _installed_bundles()
+            except OSError as exc:
+                return {"success": False,
+                        "error": f"The Plugins folder could not be listed ({exc}), so which "
+                                 f"settings belong to no plugin cannot be told."}
+            # A volume that ignores case can hold the same id spelled two ways.
+            installed  = {bid.lower() for _path, bid in bundles if bid}
+            unreadable = sorted(path for path, bid in bundles if not bid)
 
             orphaned: List[Dict[str, Any]] = []
             active:   List[Dict[str, Any]] = []
@@ -511,20 +543,23 @@ class SystemToolsHandler(BaseToolHandler):
                 if entry.is_dir():
                     kind = "dir"
                     bid  = entry.name
-                    total_size = 0
-                    for dirpath, _, filenames in os.walk(entry.path):
+                    total_size: Optional[int] = 0
+                    missed: List[Any] = []
+                    for dirpath, _, filenames in os.walk(entry.path, onerror=missed.append):
                         for fname in filenames:
                             try:
-                                total_size += os.path.getsize(os.path.join(dirpath, fname))
-                            except OSError:
-                                pass
+                                total_size += os.lstat(os.path.join(dirpath, fname)).st_size
+                            except OSError as exc:
+                                missed.append(exc)
+                    if missed:
+                        total_size = None
                 elif entry.name.endswith(".indiPref"):
                     kind = "prefs_file"
                     bid  = entry.name[: -len(".indiPref")]
                     try:
                         total_size = entry.stat().st_size
                     except OSError:
-                        total_size = 0
+                        total_size = None
                 else:
                     continue
 
@@ -532,16 +567,30 @@ class SystemToolsHandler(BaseToolHandler):
                     "bundle_id": bid,
                     "kind":      kind,
                     "path":      entry.path,
-                    "size_kb":   round(total_size / 1024, 1),
+                    # Null when the size could not be read.
+                    "size_kb":   None if total_size is None else round(total_size / 1024, 1),
                 }
-                if bid in installed:
+                if bid.lower() in installed:
                     active.append(info)
                 elif _is_builtin_prefs_id(bid):
                     builtin.append(info)
                 else:
                     orphaned.append(info)
 
-            stale_agents = self._stale_launch_agents(installed)
+            agents_not_read: List[str] = []
+            stale_agents = self._stale_launch_agents(agents_not_read)
+
+            loses = ("Deleting an entry loses that plugin's settings for good: if it is ever "
+                     "installed again it starts from nothing. If you want it gone, move it "
+                     "aside first and delete it later.")
+            if unreadable:
+                advice = (f"{len(unreadable)} installed plugin(s) could not be read (see "
+                          f"unreadable_plugins), and an entry under orphaned may belong to one "
+                          f"of them. Do not delete anything from this list until that is "
+                          f"settled. {loses}")
+            else:
+                advice = (f"No plugin, installed or disabled, has the ids under orphaned. "
+                          f"{loses}")
 
             result = {
                 "success":               True,
@@ -550,16 +599,19 @@ class SystemToolsHandler(BaseToolHandler):
                 "builtin_count":         len(builtin),
                 "installed_plugins":     len(installed),
                 "orphaned":              orphaned,
-                "builtin":               builtin,
-                "active":                active,
+                "builtin":               [b["bundle_id"] for b in builtin],
                 "stale_launch_agents":       stale_agents,
                 "stale_launch_agent_count":  len(stale_agents),
-                "note": ("Orphaned prefs are safe to delete. Read a prefs file before "
+                "note": (f"{advice} Read a prefs file before "
                          "deleting it — plugins have been found storing API keys and "
                          "passwords in plain text there. A stale LaunchAgent should be "
                          "unloaded (launchctl bootout gui/$(id -u) <plist>) before its "
                          "plist is removed, or its process keeps running."),
             }
+            if unreadable:
+                result["unreadable_plugins"] = unreadable
+            if agents_not_read:
+                result["launch_agents_not_read"] = agents_not_read
             self.log_tool_outcome(
                 "find_orphaned_plugin_data", True,
                 f"{len(orphaned)} orphaned prefs entries, "
@@ -568,14 +620,15 @@ class SystemToolsHandler(BaseToolHandler):
         except Exception as exc:
             return self.handle_exception(exc, "find_orphaned_plugin_data")
 
-    def _stale_launch_agents(self, installed: set) -> List[Dict[str, Any]]:
+    def _stale_launch_agents(self, not_read: List[str]) -> List[Dict[str, Any]]:
         """LaunchAgents whose executable or script no longer exists on disk.
 
         Read-only, and deliberately narrow: an agent is reported only when a path
         it needs is genuinely absent, so a clean result means something.  It is
         NOT inferred from the label — several legitimate agents here carry a
         plugin-ish label (com.clives.claudebridge.webhookrelay) while being very
-        much alive, and a check that cries wolf is a check nobody reads.
+        much alive, and a check that cries wolf is a check nobody reads.  An agent whose
+        file cannot be read is named in `not_read`.
         """
         agents_dir = _launch_agents_dir()
         stale: List[Dict[str, Any]] = []
@@ -585,12 +638,15 @@ class SystemToolsHandler(BaseToolHandler):
         try:
             entries = sorted(os.scandir(agents_dir), key=lambda e: e.name.lower())
         except OSError:
+            not_read.append(agents_dir)
             return stale
 
         for entry in entries:
             if not entry.name.endswith(".plist") or not entry.is_file():
                 continue
             label, exec_path, checkable = _launch_agent_paths(entry.path)
+            if label is None and exec_path is None:
+                not_read.append(entry.name)
             if not checkable:
                 continue
             missing = [pth for pth in checkable if not os.path.exists(pth)]
@@ -665,8 +721,12 @@ class SystemToolsHandler(BaseToolHandler):
             deadline    = time.time() + _WALK_BUDGET_SECONDS
             scanned     = 0
             walk_capped = False
+            not_read: List[str] = []
 
-            for dirpath, dirnames, filenames in os.walk(scan_path):
+            def missed(exc: OSError) -> None:
+                not_read.append(str(getattr(exc, "filename", None) or exc))
+
+            for dirpath, dirnames, filenames in os.walk(scan_path, onerror=missed):
                 # Skip caches that are pure noise in a "what's using disk" answer.
                 dirnames[:] = [d for d in dirnames if d != "__pycache__"]
                 for fname in filenames:
@@ -683,7 +743,9 @@ class SystemToolsHandler(BaseToolHandler):
                                 "size_mb": round(size / 1_048_576, 2),
                             })
                     except OSError:
-                        pass
+                        # A link to nothing has no size; anything else was missed.
+                        if not os.path.islink(fpath):
+                            not_read.append(fpath)
                 if walk_capped:
                     break
 
@@ -701,9 +763,14 @@ class SystemToolsHandler(BaseToolHandler):
                 "files_scanned": scanned,
                 "walk_capped":   walk_capped,
             }
+            if not_read:
+                result["not_read_count"] = len(not_read)
+                result["not_read"]       = not_read[:20]
+                result["note"] = (f"{len(not_read)} file(s) or folder(s) could not be read, so a "
+                                  f"large file there is not listed.")
             if walk_capped:
                 # Never let a partial sweep read as a complete one.
-                result["note"] = (
+                result["note"] = result.get("note", "") + (" " if not_read else "") + (
                     f"Stopped after {_WALK_BUDGET_SECONDS}s and {scanned} files — the tree was "
                     f"not fully scanned, so this is NOT the complete set of large files. "
                     f"Re-run against a narrower path."
@@ -760,25 +827,36 @@ class SystemToolsHandler(BaseToolHandler):
             return self.handle_exception(exc, "get_reflector_status")
 
     def get_indigo_paths(self) -> Dict[str, Any]:
-        """Return the key filesystem paths of this Indigo install — the install
-        folder, Logs folder, and the SQL Logger history DB (file + name). Lets a
-        client locate the history DB it queries and the logs it reads without
-        hardcoding a version-specific path."""
+        """Return the key filesystem paths of this Indigo install: the install
+        folder, the Logs folder, Indigo's own database (db_file and db_name: its
+        devices, triggers and so on) and the SQL Logger's history database
+        (history_db). Lets a client find them without a version number in a
+        path. A path that could not be had is null, with the reason in errors."""
         self.log_incoming_request("get_indigo_paths", {})
         try:
-            def _try(fn):
+            errors: Dict[str, str] = {}
+
+            def _try(label, fn):
                 try:
                     return fn()
-                except Exception:
+                except Exception as exc:
+                    errors[label] = str(exc) or type(exc).__name__
                     return None
+            server = indigo.server
             paths = {
-                "install_folder": _try(indigo.server.getInstallFolderPath),
-                "logs_folder":    _try(indigo.server.getLogsFolderPath),
-                "db_file":        _try(indigo.server.getDbFilePath),
-                "db_name":        _try(indigo.server.getDbName),
+                "install_folder": _try("install_folder", lambda: server.getInstallFolderPath()),
+                "logs_folder":    _try("logs_folder", lambda: server.getLogsFolderPath()),
+                "db_file":        _try("db_file", lambda: server.getDbFilePath()),
+                "db_name":        _try("db_name", lambda: server.getDbName()),
             }
+            paths["history_db"], problem = _try("history_db", _history_db) or (None, None)
+            if problem:
+                errors["history_db"] = problem
             self.log_tool_outcome("get_indigo_paths", True, "ok")
-            return {"success": True, "paths": paths}
+            result = {"success": True, "paths": paths}
+            if errors:
+                result["errors"] = errors
+            return result
         except Exception as exc:
             return self.handle_exception(exc, "get_indigo_paths")
 

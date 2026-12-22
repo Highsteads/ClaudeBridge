@@ -63,13 +63,13 @@ def db(tmp_path, monkeypatch):
         c = real_connect(*a, **k)
         c.set_trace_callback(statements.append)
         return c
-    monkeypatch.setattr(mod.sqlite3, "connect", tracing)
+    monkeypatch.setattr(sqlite3, "connect", tracing)
     h = mod.PluginDevToolsHandler(data_provider=None)
     return SimpleNamespace(h=h, mod=mod, path=path, statements=statements, now=now)
 
 
 def _local(mod, dt):
-    return mod._utc_text_to_local(_utc(dt))
+    return mod._local(dt)
 
 
 def test_rows_are_newest_first_in_local_time_with_the_value_before(db):
@@ -91,7 +91,7 @@ def test_limit_keeps_the_newest_and_says_so(db):
 def test_a_quiet_window_says_what_the_value_has_been(db):
     out = db.h.variable_history(VID, hours=1)
     assert out["rows"] == [] and out["value_before"]["value"] == "true"
-    assert "No change in the last 1 hours" in out["note"] and "'true'" in out["note"]
+    assert "No change in this window" in out["note"] and "'true'" in out["note"]
 
 
 def test_a_variable_the_logger_never_saw_is_an_error(db):
@@ -170,8 +170,10 @@ def test_found_by_exact_name_then_ignoring_case():
     call_tool(ctx, "variable_history", variable="heating_on")
     call_tool(ctx, "variable_history", variable="HEATING_ON_LEGACY", summary=True)
     assert ctx.plugin_dev_tools_handler.calls == [
-        (1, {"hours": 24, "limit": 500, "summary": False, "name": "heating_on"}),
-        (2, {"hours": 24, "limit": 500, "summary": True, "name": "Heating_On_Legacy"}),
+        (1, {"hours": 24, "limit": 500, "summary": False, "name": "heating_on",
+             "after": None, "before": None}),
+        (2, {"hours": 24, "limit": 500, "summary": True, "name": "Heating_On_Legacy",
+             "after": None, "before": None}),
     ]
 
 

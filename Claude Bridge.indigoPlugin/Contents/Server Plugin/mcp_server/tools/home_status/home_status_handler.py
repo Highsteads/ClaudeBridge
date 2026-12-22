@@ -1,25 +1,21 @@
 """
 Home status handler for ClaudeBridge MCP server.
 
-Provides a single aggregated home status snapshot by pulling together:
-  - All Indigo device states grouped by protocol/type
-  - All Indigo variables (key values)
-  - SigenEnergyManager inverter states (battery, solar, grid, tariff)
-  - RAMSES ESP heating status (last MQTT activity, zone setpoints)
-  - Active alerts (devices in error, low battery, offline devices)
-  - Automation summary (enabled triggers/schedules count)
-
-Tools:
-  - home_status()         : full structured snapshot
-  - energy_status()       : SigenEnergyManager states only
+Answers "how is the house?" in four views and a written report:
+  - home_status()         : counts, and only the devices worth a mention
+  - energy_status()       : SigenEnergyManager's devices
   - heating_status()      : every thermostat device, with whether it is heating
-  - security_status()     : open contacts, unlocked locks, motion and alarms
+  - security_status()     : doors, windows, locks, alarms, motion and presence
+  - home_status_report()  : the same facts in sentences
+
+What a device is comes from common/device_roles.py; what is open, unlocked or
+going off comes from common/security_picture.py and from nowhere else.
 """
 
 import logging
 import re
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import indigo
@@ -31,44 +27,13 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common.battery import LOW_BATTERY_RULE_ENABLED, low_battery_devices
+from ..energy_tools.energy_tools_handler import SIGEN_PLUGIN_ID
+from ...common.battery import LOW_BATTERY_RULE_ENABLED, ZERO_NOTE, battery_pct, battery_sweep
 from ...common import device_roles
+from ...common.device_errors import brief, could_not_read, errors_among
 from ...common.device_props import redact_states
-
-
-def _security_snapshot(devices) -> Dict[str, List[Dict[str, Any]]]:
-    """Open contacts, unlocked locks, active motion and active alarms, judged
-    by what each device IS (common/device_roles.py), not by its name.
-
-    A lock, contact or alarm that is disabled or has no on state goes in
-    "unread": nobody knows whether it is open, so an all-clear must not
-    cover it. Motion sensors are left out of that list, since an unread
-    motion sensor says nothing about whether the house is secure."""
-    snap: Dict[str, List[Dict[str, Any]]] = {
-        "open_contacts": [], "unlocked_locks": [], "active_motion": [], "active_alerts": [],
-        "unread": []}
-    for dev in devices:
-        enabled = getattr(dev, "enabled", True)
-        on = device_roles.on_state(dev) if enabled else None
-        if on is None:
-            if device_roles.is_lock(dev) or device_roles.sensor_role(dev) in ("contact",
-                                                                                 "alarm"):
-                snap["unread"].append({"id": dev.id, "name": dev.name,
-                                       "why": "disabled" if not enabled else "no state"})
-            continue
-        entry = {"id": dev.id, "name": dev.name}
-        if device_roles.is_lock(dev):
-            if not on:                       # a lock's onState True means LOCKED
-                snap["unlocked_locks"].append(entry)
-            continue
-        role = device_roles.sensor_role(dev)
-        if role == "contact" and on:
-            snap["open_contacts"].append(entry)
-        elif role == "motion" and on:
-            snap["active_motion"].append(entry)
-        elif role == "alarm" and on:
-            snap["active_alerts"].append(entry)
-    return snap
+from ...common.security_picture import (alarm_sentences, matters, names_text, not_known_sentence,
+                                        security_in_words, security_picture)
 
 
 def _thermostats(devices) -> List[Any]:
@@ -76,6 +41,15 @@ def _thermostats(devices) -> List[Any]:
     picking by plugin-id words missed Z-Wave, ecobee and Nest thermostats."""
     return [d for d in devices
             if getattr(d, "enabled", True) and device_roles.is_thermostat(d)]
+
+
+def _disabled_thermostats(devices) -> List[str]:
+    return [d.name for d in devices
+            if not getattr(d, "enabled", True) and device_roles.is_thermostat(d)]
+
+
+_WORKED_OUT = ("{} not say whether the heat is on: that is taken from the set point being above "
+               "the room.")
 
 
 def _first(states, *keys):
@@ -96,17 +70,102 @@ def _first(states, *keys):
 SIGEN_INVERTER_TYPE  = "sigenergyInverter"
 SIGEN_BATTERY_TYPE   = "sigenergyBattery"
 SIGEN_MANAGER_TYPE   = "batteryManager"
+_SIGEN_SECTIONS      = {SIGEN_INVERTER_TYPE: "Inverter", SIGEN_BATTERY_TYPE: "Battery",
+                        SIGEN_MANAGER_TYPE: "batteryManager"}
+# It writes its figures about once a minute; older than this and they are old.
+SIGEN_OLD_AFTER      = timedelta(minutes=15)
 
 VALID_SECTIONS = (
     "energy", "heating", "security", "devices", "alerts", "automation"
 )
 
-# Known key variable names for status
-_KEY_VARIABLE_PATTERNS = [
+LOW_BATTERY_PCT = 20
+SUMMARY_CAP     = 5          # rows of each list in the default view
+REPORT_CAP      = 12         # names in one sentence of the report
+
+# Whole words that mark a variable as worth showing. Pieces of words are not
+# enough: "soc" is in Kitchen_Socket and "rate" is in Moderate_Rain.
+_KEY_VARIABLE_WORDS = frozenset({
     "lux", "soc", "solar", "battery", "grid", "tariff", "rate",
     "temperature", "setpoint", "mode", "state", "status", "level",
     "octopus", "export", "import", "forecast",
-]
+})
+_ENERGY_VARIABLE_WORDS = frozenset({
+    "soc", "solar", "battery", "grid", "tariff", "export", "import", "kwh",
+    "watt", "watts", "rate", "octopus", "forecast",
+})
+
+
+def _words(name: str) -> set:
+    """A variable's name as whole words: battery_soc, batterySoc and
+    "Battery SOC" all give {"battery", "soc"}."""
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    return set(re.findall(r"[a-z]+", split.lower()))
+
+
+def _every(collection) -> List[Any]:
+    """The objects of an Indigo collection, whichever way it iterates (Indigo
+    hands out the objects; indexing takes either)."""
+    return [collection[item] for item in collection]
+
+
+def _clip(text: Any, size: int = 60) -> str:
+    text = str(text)
+    return text if len(text) <= size else text[:size - 1] + "…"
+
+
+def _short(entries: List[Dict[str, Any]], name: str, cut: Dict[str, str],
+           where: str, cap: int = SUMMARY_CAP) -> List[Dict[str, Any]]:
+    """The first `cap` entries. A list that was cut says so in `cut`, with how
+    many there are and the call that gives the rest."""
+    if len(entries) > cap:
+        cut[name] = f"{cap} of {len(entries)} shown; {where} gives them all"
+    return [{k: _clip(v, 60 if k == "name" else 40) if isinstance(v, str) else v
+             for k, v in e.items()}
+            for e in entries[:cap]]
+
+
+def _changed_at(dev) -> Optional[datetime]:
+    """When the device last changed, or None. A time with a zone is turned into
+    this Mac's own, so it can be compared with now."""
+    when = getattr(dev, "lastChanged", None)
+    if not isinstance(when, datetime):
+        return None
+    return when.astimezone().replace(tzinfo=None) if when.tzinfo else when
+
+
+def _figures_time(section: Dict[str, Any]) -> str:
+    """The time a Sigenergy device's figures were read: "14:32", with the date
+    when it was not today, "" when nothing says. Its lastUpdate state is a time
+    with no date, and lastChanged also moves when the link is lost, so the time
+    comes from the first and the day from the second."""
+    changed = section.get("_changed")
+    when = changed
+    said = re.match(r"(\d{1,2}):(\d{2})", str(section["states"].get("lastUpdate", "")))
+    if said and int(said[1]) < 24 and int(said[2]) < 60:
+        if changed is None:
+            return f"{int(said[1]):02d}:{said[2]}"
+        when = changed.replace(hour=int(said[1]), minute=int(said[2]), second=0, microsecond=0)
+        if when > changed + timedelta(minutes=1):
+            when -= timedelta(days=1)       # read before midnight, link lost after it
+    if when is None:
+        return ""
+    if when.date() == datetime.now().date():
+        return when.strftime("%H:%M")
+    return when.strftime("%H:%M on ") + f"{when.day} {when.strftime('%B')}"
+
+
+def _not_live(section: Dict[str, Any]) -> str:
+    """Why a Sigenergy device's figures are not live, "" when they are."""
+    if section.get("error"):
+        return "in error"
+    linked = section["states"].get("modbusConnected")
+    if linked is not None and device_roles.text_bool(linked) is False:
+        return "not answering"
+    changed = section.get("_changed")
+    if changed is not None and datetime.now() - changed > SIGEN_OLD_AFTER:
+        return "not updated lately"
+    return ""
 
 
 def _dev_summary(dev) -> Dict[str, Any]:
@@ -126,19 +185,85 @@ def _dev_summary(dev) -> Dict[str, Any]:
         d["brightness"] = dev.brightness
     except AttributeError:
         pass
-    # Error state
-    try:
-        err = dev.errorState
-        if err:
-            d["error"] = str(err)
-    except AttributeError:
-        pass
+    in_error, not_read = errors_among([dev])
+    if in_error:
+        d["error"] = in_error[0][1]
+    elif not_read:
+        d["error_state_not_read"] = True
     return d
 
 
-def _is_key_variable(name: str) -> bool:
-    nl = name.lower()
-    return any(p in nl for p in _KEY_VARIABLE_PATTERNS)
+def _count(number: int, one: str, many: Optional[str] = None) -> str:
+    return f"{number} {one if number == 1 else many or one + 's'}"
+
+
+def _unit_of(name: str) -> str:
+    """The power unit a state's name gives: "W", "kW" or "unknown". A unit is
+    taken only from evidence; without it a figure is shown as it reads."""
+    low = name.lower()
+    if "kw" in low:
+        return "kW"
+    if "watt" in low or re.search(r"(^|[_\-\s])w$", low):
+        return "W"
+    return "unknown"
+
+
+def _state_reading(states, *keys) -> Optional[Tuple[Any, str]]:
+    for key in keys:
+        value = _first(states, key)
+        if value is not None:
+            return value, _unit_of(key)
+    return None
+
+
+def _watts(reading: Tuple[Any, str]) -> Optional[float]:
+    """Watts from a (value, unit) reading, or None when the unit is unknown or
+    the value is not a number."""
+    value, unit = reading
+    if unit not in ("W", "kW"):
+        return None
+    try:
+        return float(value) * (1000 if unit == "kW" else 1)
+    except (ValueError, TypeError):
+        return None
+
+
+def _zone(dev) -> Dict[str, Any]:
+    """One thermostat for the heating views. The _text fields are what Indigo
+    shows, unit and all; a bare number there means the unit is not known."""
+    states = device_roles.states_of(dev)
+    zone: Dict[str, Any] = {"id": dev.id, "name": dev.name,
+                            "plugin": getattr(dev, "pluginId", "")}
+    mode = device_roles.thermostat_mode(dev)
+    if mode:
+        zone["mode"] = mode
+    zone["heating"] = device_roles.thermostat_is_heating(dev)
+    if device_roles.heating_is_worked_out(dev):
+        zone["heating_from_setpoint"] = True
+    zone["cooling"] = device_roles.thermostat_is_cooling(dev)
+    why = device_roles.why_not_known(dev)
+    if why:
+        zone["why_not_known"] = why
+    for field, keys in (
+            ("temperature_text", ("temperatureInput1", "displayTemp", "temperature")),
+            ("setpoint_heat_text", ("setpointHeat", "heatSetpoint", "setpoint")),
+            ("setpoint_cool_text", ("setpointCool", "coolSetpoint"))):
+        text = device_roles.reading_text(states, *keys)
+        if text is not None:
+            zone[field] = _clip(text, 30)
+    # The numbers as they are held, then what Indigo and some plugins add.
+    for key in ("setpoint", "temperature", "heatSetpoint", "coolSetpoint", "temperatureInput1",
+                "displayTemp", "setpointHeat", "setpointCool", "hvacHeaterIsOn",
+                "hvacCoolerIsOn", "zoneMode", "heatDemand"):
+        if states.get(key) is not None:
+            zone[key] = states[key]
+    return zone
+
+
+def _tenths(text: Optional[str]) -> Optional[str]:
+    """A temperature as a person says it: "16.06 degC" is 16.1 degC and
+    "16.00 degC" is 16 degC. Any other text is left as it is."""
+    return re.sub(r"\d+\.\d+", lambda m: f"{float(m[0]):.1f}".removesuffix(".0"), text) if text else text
 
 
 class HomeStatusHandler(BaseToolHandler):
@@ -156,13 +281,14 @@ class HomeStatusHandler(BaseToolHandler):
     # home_status — full snapshot
     # ────────────────────────────────────────────────────────────────────────
 
-    def home_status(self) -> Dict[str, Any]:
+    def home_status(self, include_devices: bool = False) -> Dict[str, Any]:
         """
-        Return a comprehensive structured snapshot of the home.
-        Groups devices by protocol, surfaces key variables, energy status,
-        and active alerts. Designed for Claude to narrate as a readable report.
+        Counts, and only the devices worth a mention: alarms, open, unlocked,
+        not known, in error, low battery, lights on. Every enabled device is
+        listed only when include_devices is true, so that the reply stays short
+        in a big house.
         """
-        self.log_incoming_request("home_status", {})
+        self.log_incoming_request("home_status", {"include_devices": include_devices})
         try:
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -175,62 +301,60 @@ class HomeStatusHandler(BaseToolHandler):
                 "energy":    [],
                 "other":     [],
             }
-            errors   = []
-            enabled_devs = []
+            all_devices  = _every(indigo.devices)
+            enabled_devs = [d for d in all_devices if d.enabled]
+            lights_on    = []
+            switches_on  = 0
+            dimmers      = [device_roles.words_of_name(d) for d in enabled_devs
+                            if type(d).__name__ == "DimmerDevice"]
 
-            for did in indigo.devices:
-                dev = indigo.devices[did]
-                if not dev.enabled:
-                    continue
-                enabled_devs.append(dev)
-
-                # Error collection
-                try:
-                    if dev.errorState:
-                        errors.append({"id": dev.id, "name": dev.name,
-                                       "error": str(dev.errorState)})
-                except AttributeError:
-                    pass
-
+            for dev in enabled_devs:
                 # Grouping
                 # By device class, not plugin-id words: "shelly" put every
                 # Shelly plug under energy, and a dimmer from any other plugin
                 # was never a light.
                 cls = type(dev).__name__
                 pid = dev.pluginId.lower()
-                if cls == "DimmerDevice":
-                    groups["lights"].append(_dev_summary(dev))
+                if device_roles.is_light(dev) and not (
+                        cls == "RelayDevice" and device_roles.only_feeds_a_light(dev, dimmers)):
+                    groups["lights"].append(dev)
+                    if device_roles.on_state(dev):
+                        lights_on.append({"id": dev.id, "name": dev.name})
                 elif cls == "ThermostatDevice":
-                    groups["heating"].append(_dev_summary(dev))
+                    groups["heating"].append(dev)
                 elif any(x in pid for x in ("sigenergy", "octopus")):
-                    groups["energy"].append(_dev_summary(dev))
+                    groups["energy"].append(dev)
                 elif cls == "SensorDevice":
-                    groups["sensors"].append(_dev_summary(dev))
+                    groups["sensors"].append(dev)
                 elif cls == "RelayDevice":
-                    groups["switches"].append(_dev_summary(dev))
+                    groups["switches"].append(dev)
+                    switches_on += bool(device_roles.on_state(dev)
+                                        and not device_roles.is_lock(dev)
+                                        and not device_roles.is_door_opener(dev))
                 else:
-                    groups["other"].append(_dev_summary(dev))
+                    groups["other"].append(dev)
+
+            in_error, no_error_state = errors_among(enabled_devs)
+            errors = [{"id": dev.id, "name": dev.name, "error": err} for dev, err in in_error]
 
             # The one shared rule (common/battery.py); audit counts disabled
             # devices too, and each reply names the rule it used.
+            sweep = battery_sweep(enabled_devs, LOW_BATTERY_PCT, include_disabled=False)
             low_batt = [{"id": dev.id, "name": dev.name, "battery_pct": pct}
-                        for dev, pct in low_battery_devices(enabled_devs, 20,
-                                                            include_disabled=False)]
+                        for dev, pct in sweep["low"]]
+            zero_batt = [{"id": dev.id, "name": dev.name} for dev in sweep["zero"]]
 
             # ── Key variables ─────────────────────────────────────────────
-            key_vars = []
-            for vid in indigo.variables:
-                v = indigo.variables[vid]
-                if _is_key_variable(v.name):
-                    key_vars.append({
-                        "id":    v.id,
-                        "name":  v.name,
-                        "value": v.value,
-                    })
-            key_vars.sort(key=lambda x: x["name"].lower())
+            key_vars = sorted(({"id": v.id, "name": v.name, "value": v.value}
+                               for v in _every(indigo.variables)
+                               if _words(v.name) & _KEY_VARIABLE_WORDS),
+                              key=lambda x: x["name"].lower())
 
-            # ── Energy snapshot ───────────────────────────────────────────
-            energy = self._sigen_snapshot()
+            # ── Security ──────────────────────────────────────────────────
+            picture   = security_picture(all_devices)
+            not_known = [e for e in picture["unread"] if matters(e)]
+            cut: Dict[str, str] = {}
+            full_view = "home_status section='security'"
 
             # ── Automation summary ────────────────────────────────────────
             enabled_triggers  = sum(1 for t in indigo.triggers
@@ -238,19 +362,48 @@ class HomeStatusHandler(BaseToolHandler):
             enabled_schedules = sum(1 for s in indigo.schedules
                                     if indigo.schedules[s].enabled)
 
+            alerts: Dict[str, Any] = {
+                "alarms_going_off":        _short(picture["active_alerts"], "alarms_going_off",
+                                                  cut, full_view),
+                "alarms_going_off_total":  len(picture["active_alerts"]),
+                "alarm_sensors_looked_at": picture["looked_at"]["alarms"]["total"],
+                "devices_in_error":        _short(errors, "devices_in_error", cut,
+                                                  "audit check='errors'"),
+                "devices_in_error_total":  len(errors),
+                "low_battery":             _short(low_batt, "low_battery", cut,
+                                                  "audit check='low_battery'"),
+                "low_battery_total":       len(low_batt),
+                "battery_reported_zero":   _short(zero_batt, "battery_reported_zero", cut,
+                                                  "audit check='low_battery'"),
+                "low_battery_rule":        LOW_BATTERY_RULE_ENABLED,
+            }
+            energy = self._energy_in_brief(self._sigen_snapshot())
+            if energy.get("not_live"):
+                alerts["energy_figures"] = energy["not_live"]
+
             result = {
                 "success":   True,
                 "timestamp": ts,
-                "alerts": {
-                    "devices_in_error":  errors[:10],
-                    "low_battery":       low_batt[:10],
-                    "low_battery_rule":  LOW_BATTERY_RULE_ENABLED,
+                "alerts":    alerts,
+                "security": {
+                    # Doors that keep their own state, then contacts.
+                    "open":           _short(picture["open_doors"] + picture["open_contacts"],
+                                             "security.open", cut, full_view),
+                    "unlocked":       _short(picture["unlocked_locks"], "security.unlocked",
+                                             cut, full_view),
+                    "not_known":      _short(not_known, "security.not_known", cut, full_view),
+                    "unclassified":   len(picture["unclassified"]),
+                    "looked_at":      {k: v for k, v in picture["looked_at"].items()
+                                       if k in ("doors", "contacts", "locks")},
                 },
-                "devices": {
-                    k: v for k, v in groups.items() if v
-                },
-                "device_counts": {k: len(v) for k, v in groups.items()},
-                "key_variables": key_vars[:40],
+                "lights_on": _short(lights_on, "lights_on", cut,
+                                    "list_devices state_filter={\"onState\": true} with "
+                                    "device_type='dimmer', and again with 'relay'"),
+                "lights_on_total": len(lights_on),
+                "device_counts": {**{k: len(v) for k, v in groups.items()},
+                                  "disabled": len(all_devices) - len(enabled_devs)},
+                "key_variables": _short(key_vars, "key_variables", cut, "list_variables"),
+                "key_variables_total": len(key_vars),
                 "energy":  energy,
                 "automation": {
                     "enabled_triggers":  enabled_triggers,
@@ -260,6 +413,28 @@ class HomeStatusHandler(BaseToolHandler):
                     "total_action_groups": len(list(indigo.actionGroups)),
                 },
             }
+            if switches_on:
+                result["switches_on_total"] = switches_on
+                result["switches_note"] = (
+                    ("1 other switch or plug is on" if switches_on == 1 else
+                     f"{switches_on} other switches and plugs are on")
+                    + " and not in lights_on, because the name does not say light or the light has "
+                      "a device of its own. Any of them may still feed a lamp: list_devices "
+                      "device_type='relay' state_filter={\"onState\": true} names them.")
+            if cut:
+                result["cut_lists"] = cut
+            if include_devices:
+                result["devices"] = {k: [_dev_summary(d) for d in v]
+                                     for k, v in groups.items() if v}
+            else:
+                result["devices_note"] = ("Only devices worth a mention are named. For every "
+                                          "enabled device use include_devices=true, or "
+                                          "list_devices a page at a time.")
+            # Named, so that an empty list above is not read as all well.
+            passed_over = could_not_read({"error_state": [brief(d) for d in no_error_state],
+                                          "battery": [brief(d) for d in sweep["unusable"]]}, 10)
+            if passed_over:
+                result["alerts"]["could_not_read"] = passed_over
             self.log_tool_outcome("home_status", True, "Home status snapshot complete")
             return result
         except Exception as exc:
@@ -280,248 +455,51 @@ class HomeStatusHandler(BaseToolHandler):
         """
         self.log_incoming_request("home_status_report", {"sections": sections})
         try:
-            active = (
-                [s.lower() for s in sections if s.lower() in VALID_SECTIONS]
-                if sections
-                else list(VALID_SECTIONS)
-            )
+            if isinstance(sections, str):
+                sections = [sections]
+            active = []
+            for name in sections or VALID_SECTIONS:
+                word = name.strip().lower() if isinstance(name, str) else name
+                if not isinstance(word, str) or word not in VALID_SECTIONS:
+                    message = (f"{name!r} is not a report section. The sections are "
+                               f"{', '.join(VALID_SECTIONS)}.")
+                    self.log_tool_outcome("home_status_report", False, message)
+                    return {"success": False, "error": message}
+                if word not in active:
+                    active.append(word)
 
             # Snapshot the device collection ONCE and reuse it for every
             # section that iterates devices (alerts, heating, security, devices).
             # Iterating the live indigo.devices collection separately per
             # section meant several full passes over the whole estate per call.
-            all_devices = list(indigo.devices)
+            all_devices  = _every(indigo.devices)
+            enabled_devs = [d for d in all_devices if d.enabled]
+            picture = security_picture(all_devices) if {"alerts", "security"} & set(active) else {}
+            snap    = self._sigen_snapshot() if {"alerts", "energy"} & set(active) else {}
 
             ts    = datetime.now().strftime("%A %-d %B %Y, %H:%M")
             lines: List[str] = [f"# Home Status Report\n*{ts}*\n"]
 
             # ── Alerts section ─────────────────────────────────────────────
             if "alerts" in active:
-                errors   = []
-                for dev in all_devices:
-                    if not dev.enabled:
-                        continue
-                    try:
-                        if dev.errorState:
-                            errors.append(dev.name)
-                    except AttributeError:
-                        pass
-                low_batt = [f"{dev.name} ({pct}%)" for dev, pct in
-                            low_battery_devices(all_devices, 20, include_disabled=False)]
-                lines.append("## Alerts")
-                if errors or low_batt:
-                    if errors:
-                        et = ", ".join(errors[:5]) + ("…" if len(errors) > 5 else "")
-                        lines.append(
-                            f"There are **{len(errors)} device(s) in error**: {et}."
-                        )
-                    if low_batt:
-                        bt = ", ".join(low_batt[:5]) + ("…" if len(low_batt) > 5 else "")
-                        lines.append(
-                            f"**{len(low_batt)} device(s) have low battery**: {bt}."
-                        )
-                else:
-                    lines.append("No active alerts — all devices healthy.")
-                lines.append("")
+                lines += ["## Alerts", *self._alert_lines(enabled_devs, picture, snap), ""]
 
             # ── Energy section ─────────────────────────────────────────────
             if "energy" in active:
-                snap        = self._sigen_snapshot()
-                energy_vars = snap.get("variables", {})
-                soc = decision = tariff = None
-                # Each power figure is kept with its unit: "W", "kW" or
-                # "unknown" (audit D8). A unit is taken only from evidence,
-                # a unit in the state or variable name; a figure whose unit
-                # cannot be told is shown as it reads, never converted.
-                solar = grid = None         # (value, unit)
-
-                def _unit_of(name):
-                    """The power unit a name states, None for a kWh total."""
-                    low = name.lower()
-                    if "kwh" in low:
-                        return None
-                    if "kw" in low:
-                        return "kW"
-                    if "watt" in low or re.search(r"(^|[_\-\s])w$", low):
-                        return "W"
-                    return "unknown"
-
-                def _state_reading(states, *keys):
-                    for key in keys:
-                        value = _first(states, key)
-                        if value is not None:
-                            return value, _unit_of(key)
-                    return None
-
-                for dev_key in snap:
-                    if dev_key == "variables":
-                        continue
-                    states = snap[dev_key].get("states", {})
-                    # _first, not `or`: every one of these can legitimately be 0
-                    # — a flat battery, no sun, nothing crossing the meter — and
-                    # `or` reads 0 as missing, so it fell through to the variable
-                    # name guesses below or reported the figure as unavailable.
-                    # Zero is a reading, and often the interesting one.
-                    if soc is None:
-                        soc = _first(states, "batterySOC", "soc", "batterySoc")
-                    # SigenEnergyManager's names first (pvPowerWatts and
-                    # gridPowerWatts, + import / - export); the older names
-                    # stay as fallbacks for other energy plugins.
-                    if solar is None:
-                        solar = _state_reading(states, "pvPowerWatts", "pvPower", "solarPower",
-                                               "pvWatts")
-                    if grid is None:
-                        grid = _state_reading(states, "gridPowerWatts", "gridPower", "gridWatts")
-
-                def _var_reading(name_lower, value):
-                    """A power variable's (value, unit), or None. A name holding
-                    'kwh' is an energy total or forecast, never a power reading."""
-                    if "kwh" in name_lower:
-                        return None
-                    if not ("watt" in name_lower or "power" in name_lower
-                            or "kw" in name_lower):
-                        return None
-                    return value, _unit_of(name_lower)
-
-                for k, v in energy_vars.items():
-                    kl = k.lower()
-                    if soc is None and "soc" in kl:
-                        soc = v
-                    if solar is None and ("pv" in kl or "solar" in kl):
-                        solar = _var_reading(kl, v)
-                    if grid is None and "grid" in kl:
-                        grid = _var_reading(kl, v)
-                    if decision is None and "decision" in kl:
-                        decision = v
-                    if tariff is None and ("tariff" in kl or "rate" in kl or "octopus" in kl):
-                        tariff = v
-
-                def _watts(reading):
-                    """Watts from a (value, unit) reading, or None when the
-                    unit is unknown or the value is not a number."""
-                    value, unit = reading
-                    if unit not in ("W", "kW"):
-                        return None
-                    try:
-                        return float(value) * (1000 if unit == "kW" else 1)
-                    except (ValueError, TypeError):
-                        return None
-
-                energy_parts: List[str] = []
-                if soc is not None:
-                    energy_parts.append(f"the battery is at **{soc}% SOC**")
-                if solar is not None:
-                    solar_w = _watts(solar)
-                    if solar_w is not None:
-                        energy_parts.append(f"solar is generating **{solar_w / 1000:.2f} kW**")
-                    else:
-                        energy_parts.append(f"solar reads **{solar[0]}** (unit unknown)")
-                if grid is not None:
-                    gw = _watts(grid)
-                    if gw is None:
-                        energy_parts.append(f"the grid meter reads **{grid[0]}** (unit unknown)")
-                    elif gw > 50:
-                        energy_parts.append(f"drawing **{gw:.0f} W from the grid**")
-                    elif gw < -50:
-                        energy_parts.append(f"exporting **{abs(gw):.0f} W to the grid**")
-                    else:
-                        energy_parts.append("not importing or exporting")
-
-                lines.append("## Energy")
-                if energy_parts:
-                    lines.append("Currently " + ", ".join(energy_parts) + ".")
-                else:
-                    lines.append("Energy device data is not currently available.")
-                if tariff:
-                    lines.append(f"Current tariff/rate: {tariff}.")
-                if decision:
-                    lines.append(f"Battery manager decision: *{decision}*.")
-                lines.append("")
+                lines += ["## Energy", *self._energy_lines(snap), ""]
 
             # ── Heating section ────────────────────────────────────────────
             if "heating" in active:
-                zones: List[Dict] = []
-                for dev in _thermostats(all_devices):
-                    # See _first: a room genuinely at 0.0 C, or a setpoint of 0
-                    # on an off zone, must not read as "no sensor".
-                    temp  = _first(dev.states, "temperatureInput1",
-                                   "displayTemp", "temperature")
-                    setpt = _first(dev.states, "heatSetpoint",
-                                   "setpointHeat", "setpoint")
-                    if temp is not None or setpt is not None:
-                        zones.append({"name": dev.name, "temp": temp, "setpoint": setpt,
-                                      "heating": device_roles.thermostat_is_heating(dev)})
-
-                lines.append("## Heating")
-                if zones:
-                    # Heating means heatIsOn, or a setpoint above the room. The
-                    # old "setpoint > 5.5" test counted every idle RAMSES zone
-                    # at its 8 degree frost setpoint as heating (12 of 12).
-                    active_z = [z for z in zones if z["heating"]]
-                    lines.append(
-                        f"There are **{len(zones)} zones** monitored, "
-                        f"of which **{len(active_z)} are actively heating**."
-                    )
-                    if active_z[:6]:
-                        zone_strs = [
-                            f"{z['name']} ({z['temp']}°C → {z['setpoint']}°C)"
-                            for z in active_z[:6]
-                        ]
-                        lines.append("Active zones: " + "; ".join(zone_strs) + ".")
-                else:
-                    lines.append("No heating zone data available.")
-                lines.append("")
+                lines += ["## Heating", *self._heating_lines(all_devices), ""]
 
             # ── Security section ───────────────────────────────────────────
             if "security" in active:
-                snap = _security_snapshot(all_devices)
-                open_contacts = [e["name"] for e in snap["open_contacts"]]
-                unlocked      = [e["name"] for e in snap["unlocked_locks"]]
-                active_motion = [e["name"] for e in snap["active_motion"]]
-                active_alarms = [e["name"] for e in snap["active_alerts"]]
-                unread        = [e["name"] for e in snap["unread"]]
-
-                lines.append("## Security")
-                if not open_contacts and not unlocked and not active_motion and not active_alarms:
-                    if unread:
-                        lines.append(
-                            "Every door, window and lock that could be read is shut or "
-                            "locked. No motion or alarms detected."
-                        )
-                    else:
-                        lines.append(
-                            "All doors and windows are closed and every lock is locked. "
-                            "No motion or alarms detected."
-                        )
-                else:
-                    if unlocked:
-                        lines.append(f"**Unlocked**: {', '.join(unlocked)}.")
-                    if open_contacts:
-                        lines.append(
-                            f"**{len(open_contacts)} open contact(s)**: "
-                            f"{', '.join(open_contacts[:6])}."
-                        )
-                    if active_motion:
-                        lines.append(
-                            f"**{len(active_motion)} active motion sensor(s)**: "
-                            f"{', '.join(active_motion[:6])}."
-                        )
-                    if active_alarms:
-                        lines.append(
-                            f"⚠ **Active alarm(s)**: {', '.join(active_alarms)}."
-                        )
-                if unread:
-                    lines.append(
-                        f"**{len(unread)} could not be read** (disabled or no state), so "
-                        f"they are not covered by the above: {', '.join(unread[:6])}"
-                        + ("…" if len(unread) > 6 else "") + "."
-                    )
-                lines.append("")
+                lines += ["## Security", *security_in_words(picture, REPORT_CAP), ""]
 
             # ── Devices section ────────────────────────────────────────────
             if "devices" in active:
                 total    = len(all_devices)
-                enabled  = sum(1 for d in all_devices if d.enabled)
+                enabled  = len(enabled_devs)
                 disabled = total - enabled
                 lines.append("## Devices")
                 lines.append(
@@ -556,12 +534,175 @@ class HomeStatusHandler(BaseToolHandler):
                 "timestamp": ts,
                 "sections":  active,
                 "report":    report,
+                "full_lists": ("A sentence that ends 'and N more' was cut. Every name: "
+                               "home_status section='security' or 'heating', audit "
+                               "check='errors' or 'low_battery'."),
             }
+            if " more" not in report:
+                del result["full_lists"]
             self.log_tool_outcome("home_status_report", True,
                                   f"Report generated ({', '.join(active)})")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "home_status_report")
+
+    # ── The report's sentences ───────────────────────────────────────────────
+
+    def _alert_lines(self, enabled_devs, picture, snap) -> List[str]:
+        """Alarms first, then what could not be read, errors and batteries. The
+        all-clear says only what was looked at."""
+        in_error, unread_errors = errors_among(enabled_devs)
+        errors   = [dev.name for dev, _error in in_error]
+        sweep    = battery_sweep(enabled_devs, LOW_BATTERY_PCT, include_disabled=False)
+        low_batt = [f"{dev.name} ({pct}%)" for dev, pct in sweep["low"]]
+        lines: List[str] = []
+        if picture["active_alerts"]:
+            lines += alarm_sentences(picture)
+        unread = not_known_sentence([e for e in picture["unread"] if e.get("kind") == "alarm"],
+                                    REPORT_CAP)
+        if unread:
+            lines.append(f"Alarm sensors: {unread}")
+        not_live = self._energy_in_brief(snap).get("not_live")
+        if not_live:
+            lines.append(not_live)
+        if errors:
+            lines.append(f"**{_count(len(errors), 'device')} in error**: "
+                         f"{names_text(errors, REPORT_CAP)}.")
+        if low_batt:
+            lines.append(f"**{_count(len(low_batt), 'low battery', 'low batteries')}** "
+                         f"({LOW_BATTERY_PCT}% or below): {names_text(low_batt, REPORT_CAP)}.")
+        if sweep["zero"]:
+            zero = [dev.name for dev in sweep["zero"]]
+            lines.append(f"**{_count(len(zero), 'device reports', 'devices report')} a battery "
+                         f"of 0%** ({ZERO_NOTE}): {names_text(zero, REPORT_CAP)}.")
+        for devs, what in ((unread_errors, "errors"), (sweep["unusable"], "a low battery")):
+            if devs:
+                lines.append(f"**{_count(len(devs), 'device')} could not be checked** for {what}: "
+                             f"{names_text([str(brief(d)['name']) for d in devs], REPORT_CAP)}.")
+        alarms = picture["looked_at"]["alarms"]["total"]
+        if not lines:
+            batteries = sum(1 for d in enabled_devs if battery_pct(d) is not None)
+            lines.append(
+                f"No alerts. Looked at {_count(len(enabled_devs), 'enabled device')} for "
+                f"errors, {_count(batteries, 'battery level')} for {LOW_BATTERY_PCT}% or below "
+                f"and {_count(alarms, 'smoke, leak or other alarm sensor')}.")
+        if not alarms:
+            lines.append("No smoke, leak or other alarm sensor was recognised.")
+        return lines
+
+    def _energy_lines(self, snap) -> List[str]:
+        """The figures SigenEnergyManager publishes, in a sentence. Nothing is
+        guessed from the names of variables: a house without that plugin was
+        told its battery level from a variable called Kitchen_Socket_Count."""
+        sections = {k: v for k, v in snap.items() if k != "variables"}
+        if not sections:
+            return ["No energy device was recognised. This section reads the Sigenergy Energy "
+                    "Manager plugin's devices."]
+        soc = solar = grid = None           # power is (value, unit)
+        source = None
+        for section in sections.values():
+            states = section["states"]
+            # _first, not `or`: every one of these can legitimately be 0 — a
+            # flat battery, no sun, nothing crossing the meter.
+            found = {
+                "soc":   _first(states, "batterySOC", "soc", "batterySoc"),
+                # SigenEnergyManager's names first (pvPowerWatts and
+                # gridPowerWatts, + import / - export), then older ones.
+                "solar": _state_reading(states, "pvPowerWatts", "pvPower", "solarPower",
+                                        "pvWatts"),
+                "grid":  _state_reading(states, "gridPowerWatts", "gridPower", "gridWatts"),
+            }
+            if source is None and any(v is not None for v in found.values()):
+                source = section
+            soc   = found["soc"] if soc is None else soc
+            solar = found["solar"] if solar is None else solar
+            grid  = found["grid"] if grid is None else grid
+
+        parts: List[str] = []
+        if soc is not None:
+            parts.append(f"the battery is at **{soc}%**")
+        if solar is not None:
+            watts = _watts(solar)
+            parts.append(f"solar reads **{solar[0]}** (unit unknown)" if watts is None else
+                         f"solar is generating **{watts / 1000:.2f} kW**")
+        if grid is not None:
+            watts = _watts(grid)
+            if watts is None:
+                parts.append(f"the grid meter reads **{grid[0]}** (unit unknown)")
+            elif watts > 50:
+                parts.append(f"drawing **{watts:.0f} W from the grid**")
+            elif watts < -50:
+                parts.append(f"exporting **{abs(watts):.0f} W to the grid**")
+            else:
+                parts.append("not importing or exporting")
+        if not parts:
+            lines = ["The energy devices give no battery, solar or grid figure."]
+        elif _not_live(source):
+            when = _figures_time(source)
+            lines = [f"Last known figures, {f'from {when}' if when else 'of unknown age'}: "
+                     + ", ".join(parts) + "."]
+        else:
+            lines = ["Currently " + ", ".join(parts) + "."]
+
+        # The tariff and the decision come from the manager's own states, never
+        # from the first variable with "rate" in its name.
+        manager = sections.get("batteryManager")
+        if manager:
+            states = manager["states"]
+            when = _figures_time(manager) if _not_live(manager) else None
+            old = "" if when is None else (f" (as it was at {when})" if when else
+                                           " (as last known)")
+            tariff = str(states.get("tariffActive") or "").strip()
+            if tariff and tariff.lower() != "initialising":
+                lines.append(f"The tariff is {tariff}{old}.")
+            action = str(states.get("currentAction") or "").strip()
+            reason = str(states.get("currentReason") or "").strip().rstrip(".")
+            if action:
+                lines.append(f"The battery manager's decision is *{action}*"
+                             + (f": {reason}" if reason else "") + f"{old}.")
+        return lines
+
+    @staticmethod
+    def _heating_lines(devices) -> List[str]:
+        zones = [_zone(dev) for dev in _thermostats(devices)]
+        disabled = _disabled_thermostats(devices)
+        not_looked_at = ([f"Disabled in Indigo, so not looked at: "
+                          f"{names_text(disabled, REPORT_CAP)}."] if disabled else [])
+        if not zones:
+            return not_looked_at or ["No thermostat or heating zone was recognised."]
+
+        def words(zone, target):
+            room, want = (_tenths(zone.get(key)) for key in ("temperature_text", target))
+            said = [t for t in (f"room {room}" if room else "",
+                                f"set to {want}" if want else "") if t]
+            return zone["name"] + (f" ({', '.join(said)})" if said else "")
+
+        heating = [z for z in zones if z["heating"]]
+        cooling = [z for z in zones if z["cooling"] and not z["heating"]]
+        unknown = [z["name"] for z in zones if z["heating"] is None]
+        off     = [z["name"] for z in zones if z.get("mode") == "off" and z["heating"] is False]
+        total = len(zones)
+        lines = [f"There {'is' if total == 1 else 'are'} **{_count(total, 'zone')}**: "
+                 f"**{len(heating)} heating**"
+                 + (f", {len(cooling)} cooling" if cooling else "")
+                 + (f", {len(unknown)} that could not be judged" if unknown else "") + "."]
+        if heating:
+            lines.append("Heating: " + names_text(
+                [words(z, "setpoint_heat_text") for z in heating], REPORT_CAP) + ".")
+        if cooling:
+            lines.append("Cooling: " + names_text(
+                [words(z, "setpoint_cool_text") for z in cooling], REPORT_CAP) + ".")
+        if off:
+            lines.append(f"Switched off: {names_text(off, REPORT_CAP)}.")
+        if unknown:
+            lines.append(f"Could not be judged: {names_text(unknown, REPORT_CAP)}.")
+        guessed = sum(1 for z in heating if z.get("heating_from_setpoint"))
+        if guessed:
+            one = guessed == 1
+            lines.append(_WORKED_OUT.format(
+                ("It does" if one else "They do") if guessed == len(heating) else
+                f"{guessed} of those {'does' if one else 'do'}"))
+        return lines + not_looked_at
 
     # ────────────────────────────────────────────────────────────────────────
     # energy_status
@@ -572,14 +713,23 @@ class HomeStatusHandler(BaseToolHandler):
         self.log_incoming_request("energy_status", {})
         try:
             snap = self._sigen_snapshot()
-            result = {"success": True, **snap}
-            # Section keys are the device types with "sigenergy" removed.
-            if not any(k in snap for k in ("Inverter", "Battery", "batteryManager")):
+            result: Dict[str, Any] = {"success": True}
+            for name, section in snap.items():
+                if name == "variables":
+                    result[name] = section
+                    continue
+                shown = {k: v for k, v in section.items() if not k.startswith("_")}
+                why = _not_live(section)
+                shown["figures"] = "live" if not why else "last known"
+                if why:
+                    shown["why"], shown["figures_from"] = why, _figures_time(section) or None
+                result[name] = shown
+            if not snap:
                 # This view reads SigenEnergyManager devices only; say so
                 # rather than hand another house an unexplained empty answer.
-                result["note"] = ("No SigenEnergyManager devices found. This section "
-                                  "reads that plugin's inverter, battery and manager "
-                                  "devices; for any other meter use get_device_by_id "
+                result["note"] = ("No energy device was recognised. This section reads the "
+                                  "Sigenergy Energy Manager plugin's inverter, battery and "
+                                  "manager devices; for any other meter use get_device_by_id "
                                   "or device_history.")
             self.log_tool_outcome("energy_status", True, "Energy snapshot complete")
             return result
@@ -587,63 +737,78 @@ class HomeStatusHandler(BaseToolHandler):
             return self.handle_exception(exc, "energy_status")
 
     def _sigen_snapshot(self) -> Dict[str, Any]:
-        """Read all SigenEnergyManager device states into a flat dict."""
+        """SigenEnergyManager's enabled devices by section name, each with its
+        states, error and last change. Empty in a house without them: then the
+        energy-sounding variables are left out too, since nothing says what
+        they mean."""
         snap: Dict[str, Any] = {}
-        for did in indigo.devices:
-            dev = indigo.devices[did]
-            if not dev.enabled:
+        for dev in _every(indigo.devices):
+            if not dev.enabled or getattr(dev, "deviceTypeId", "") not in _SIGEN_SECTIONS \
+                    or getattr(dev, "pluginId", "") != SIGEN_PLUGIN_ID:
                 continue
-            dtype = getattr(dev, "deviceTypeId", "")
-            if dtype in (SIGEN_INVERTER_TYPE, SIGEN_BATTERY_TYPE, SIGEN_MANAGER_TYPE):
-                section = dtype.replace("sigenergy", "").replace("battery", "battery")
-                snap[section] = {
-                    "id":     dev.id,
-                    "name":   dev.name,
-                    "states": redact_states(dev.states),
-                }
-        # Also pull key energy variables
-        energy_vars = {}
-        for vid in indigo.variables:
-            v = indigo.variables[vid]
-            vl = v.name.lower()
-            if any(x in vl for x in ("soc", "solar", "battery", "grid", "tariff",
-                                      "export", "import", "kwh", "watt", "rate",
-                                      "octopus", "forecast")):
-                energy_vars[v.name] = v.value
-        if energy_vars:
-            snap["variables"] = energy_vars
+            changed = _changed_at(dev)
+            section = {
+                "id":     dev.id,
+                "name":   dev.name,
+                "states": redact_states(device_roles.states_of(dev)),
+                "last_changed": changed.strftime("%Y-%m-%d %H:%M:%S") if changed else None,
+                "_changed": changed,
+            }
+            if device_roles.error_text(dev):
+                section["error"] = device_roles.error_text(dev)
+            snap[_SIGEN_SECTIONS[dev.deviceTypeId]] = section
+        if snap:
+            energy_vars = {v.name: v.value for v in _every(indigo.variables)
+                           if _words(v.name) & _ENERGY_VARIABLE_WORDS}
+            if energy_vars:
+                snap["variables"] = energy_vars
         return snap
+
+    def _energy_in_brief(self, snap) -> Dict[str, Any]:
+        """The energy part of the default view: the report's own sentences, and
+        a line saying which device has stopped giving live figures."""
+        brief: Dict[str, Any] = {"recognised": bool(snap), "in_words": [
+            _clip(line, 200) for line in self._energy_lines(snap)]}
+        old = [(section, _not_live(section)) for name, section in snap.items()
+               if name != "variables" and _not_live(section)]
+        if old:
+            brief["not_live"] = " ".join(
+                f"{section['name']} is {why}; its figures are "
+                + (f"from {_figures_time(section)}." if _figures_time(section)
+                   else "of unknown age.")
+                for section, why in old)
+        if snap:
+            brief["more"] = "home_status section='energy' gives every figure"
+        return brief
 
     # ────────────────────────────────────────────────────────────────────────
     # heating_status
     # ────────────────────────────────────────────────────────────────────────
 
     def heating_status(self) -> Dict[str, Any]:
-        """Return all heating/thermostat device states (Evohome TRVs via HA Agent)."""
+        """Every enabled thermostat: its mode, temperatures, setpoints and
+        whether it is heating or cooling (null where it cannot be told)."""
         self.log_incoming_request("heating_status", {})
         try:
-            zones = []
-            for dev in _thermostats(indigo.devices[did] for did in indigo.devices):
-                zone: Dict[str, Any] = {
-                    "id":     dev.id,
-                    "name":   dev.name,
-                    "plugin": dev.pluginId,
-                }
-                for state_key in ("setpoint", "temperature", "hvacMode",
-                                  "heatSetpoint", "coolSetpoint", "temperatureInput1",
-                                  "displayTemp", "setpointHeat", "onState"):
-                    val = dev.states.get(state_key)
-                    if val is not None:
-                        zone[state_key] = val
-                zone["heating"] = device_roles.thermostat_is_heating(dev)
-                zones.append(zone)
-
+            zones = [_zone(dev) for dev in _thermostats(_every(indigo.devices))]
             zones.sort(key=lambda x: x["name"].lower())
             result = {
                 "success": True,
                 "count":   len(zones),
+                "heating_count":    sum(1 for z in zones if z["heating"]),
+                "cooling_count":    sum(1 for z in zones if z["cooling"]),
+                "not_judged_count": sum(1 for z in zones if z["heating"] is None),
                 "zones":   zones,
             }
+            guessed = sum(1 for z in zones if z.get("heating_from_setpoint"))
+            if guessed:
+                result["heating_note"] = (
+                    f"{guessed} of the {len(zones)} do not say whether they call for heat "
+                    f"(heating_from_setpoint). Those are taken as heating where the set point is "
+                    f"above the room, which is likely and not certain.")
+            disabled = _disabled_thermostats(_every(indigo.devices))
+            if disabled:
+                result["disabled"] = disabled
             self.log_tool_outcome("heating_status", True, f"{len(zones)} zones")
             return result
         except Exception as exc:
@@ -654,15 +819,22 @@ class HomeStatusHandler(BaseToolHandler):
     # ────────────────────────────────────────────────────────────────────────
 
     def security_status(self) -> Dict[str, Any]:
-        """Return all contact, motion, leak, and smoke sensor states."""
+        """What is open, unlocked, going off, moving or not known, in lists
+        and in words, with how many of each kind were looked at."""
         self.log_incoming_request("security_status", {})
         try:
-            snap = _security_snapshot(indigo.devices[did] for did in indigo.devices)
+            snap = security_picture(_every(indigo.devices))
+            cut: Dict[str, str] = {}
             result = {
                 "success": True,
+                "in_words": security_in_words(snap, SUMMARY_CAP),
+                "summary": {k: len(v) for k, v in snap.items() if isinstance(v, list)},
                 **snap,
-                "summary": {k: len(v) for k, v in snap.items()},
+                "unclassified": _short(snap["unclassified"], "unclassified", cut,
+                                       "list_devices device_type='sensor'", cap=20),
             }
+            if cut:
+                result["cut_lists"] = cut
             self.log_tool_outcome("security_status", True,
                                   f"{len(snap['open_contacts'])} open contacts, "
                                   f"{len(snap['unlocked_locks'])} unlocked")

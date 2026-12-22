@@ -25,7 +25,7 @@ from mcp_server.security.secret_redactor import (SecretRedactor, credential_valu
                                                  is_credential_name)
 from mcp_server.tools.automation_detail import detail_renderer
 from test_device_action_reply import rig  # noqa: F401 (a fixture)
-from test_history_postgres import FakePg
+from test_history_postgres import fake_pg
 
 PNG = "iVBORw0KGgo" + "A" * 900
 
@@ -235,7 +235,7 @@ def test_the_event_log_line_and_the_echo(rig, name, value, hidden):  # noqa: F81
     plugin = rig.install(None)
     out = rig.handler.execute_device_action("go", plugin_id="com.acme.rules", props={name: value})
     line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
-    assert f"[{name}=" + ("***" if hidden else repr(value)) + "]" in line
+    assert line.endswith(f"[settings: {name}]"), "the line names a setting, never its value"
     assert out["props_sent"] == {name: MASK if hidden else value}
     assert plugin.calls[0][1]["props"] == {name: value}, "the plugin gets the real value"
 
@@ -275,7 +275,7 @@ def test_a_text_in_the_change_log_and_the_event_log(rig, text, left):  # noqa: F
     out = rig.handler.execute_device_action("go", plugin_id="com.acme.rules",
                                             props={"note": text})
     line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
-    assert f"note={left!r}" in line and out["props_sent"]["note"] == left
+    assert line.endswith("[settings: note]") and out["props_sent"]["note"] == left
 
 
 def test_the_change_log_keeps_the_code_that_was_run_and_nothing_else_named_code():
@@ -360,7 +360,7 @@ def history(tmp_path, monkeypatch):
         monkeypatch.setattr(mod, "_sql_logger_db", lambda: path)
         monkeypatch.setattr(mod, "_indigo_base", lambda: str(tmp_path))
         monkeypatch.setattr(mod, "_sql_logger_type", lambda: database)
-        monkeypatch.setattr(mod, "_pg_connect", lambda: FakePg(mod, path))
+        monkeypatch.setattr(mod, "_pg_connect", lambda: fake_pg(mod, path))
         return mod.PluginDevToolsHandler(data_provider=None)
 
     return build
@@ -401,6 +401,53 @@ def test_numbers_under_a_hidden_column(history, database):
         assert reply["masked_columns"] == ["userpin"]
 
 
+def _device_9(monkeypatch, *states):
+    """Indigo still has device 9, with these states."""
+    from types import SimpleNamespace
+
+    from mcp_server.tools.plugin_dev_tools import plugin_dev_tools_handler as mod
+    monkeypatch.setattr(mod, "indigo", SimpleNamespace(
+        devices={9: SimpleNamespace(states=dict.fromkeys(states, ""))}), raising=False)
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+@pytest.mark.parametrize("view", list(_VIEWS))
+@pytest.mark.parametrize("state", ["lastUserPinUsed", "frontWifiPassNow", "lastPinCount",
+                                   "userPinnedMode"])
+def test_a_column_is_judged_by_the_states_own_name_too(history, database, view, state,
+                                                       monkeypatch):
+    """In the lower case of the database a name has lost its words."""
+    column = state.lower()
+    handler = history([(column, "TEXT")], [("4821",), ("4821",), ("9999",)], database)
+    _device_9(monkeypatch, state, "onOffState")
+    reply = handler.device_history(9, hours=6, columns=[column], **_VIEWS[view])
+    shown = state in ("lastPinCount", "userPinnedMode")
+    assert ("4821" in json.dumps(reply)) is ("9999" in json.dumps(reply)) is shown, reply
+    assert (reply.get("masked_columns") == [column]) is not shown
+
+
+@pytest.mark.parametrize("column, shown", [("lastuserpinused", False), ("keypaduserpin", False),
+                                           ("userpincount", True), ("lastkeypressed", True)])
+def test_a_pin_of_a_device_that_is_gone_is_hidden_by_its_column(history, column, shown,
+                                                                monkeypatch):
+    handler = history([(column, "TEXT")], [("4821",), ("4821",), ("9999",)], "sqlite")
+    _device_9(monkeypatch, "onOffState")            # the state is no longer there
+    assert ("9999" in json.dumps(handler.device_history(9, hours=6))) is shown
+    from mcp_server.tools.plugin_dev_tools import plugin_dev_tools_handler as mod
+    monkeypatch.setattr(mod.indigo, "devices", {})      # nor is the device
+    assert ("9999" in json.dumps(handler.device_history(9, hours=6))) is shown
+
+
+@pytest.mark.parametrize("asked", ["doorState.open", "doorstate_open", "DOORSTATE_OPEN"])
+def test_a_column_can_be_named_as_the_state_is(history, asked, monkeypatch):
+    handler = history([("doorstate_open", "TEXT"), ("note", "TEXT")],
+                      [("no", "x"), ("yes", "y")], "sqlite")
+    reply = handler.device_history(9, hours=6, columns=[asked, "note"])
+    assert reply["columns"] == ["ts", "doorstate_open", "note"], reply
+    reply = handler.device_history(9, hours=6, columns=["doorState.shut"])
+    assert "doorState.shut" in reply["error"]
+
+
 def test_a_column_that_held_one_real_token_is_hidden_whole(history):
     handler = history([("tokensleft", "TEXT")], [("4",), (LONG,), ("5",)], "sqlite")
     for view in ("rows", "summary"):
@@ -417,6 +464,79 @@ def test_a_login_in_a_history_value(history, database, view):
     text = json.dumps(reply)
     assert "pw-1" not in text and f"rtsp://{MASK}@192.0.2.9/1" in text
     assert "masked_columns" not in reply
+
+
+# A made-up keypad: its code is written long before the window, and again a
+# few hours ago, so a one-hour window has nothing in it but what held before.
+KEYPAD = ([("userpin", "TEXT"), ("plainstate", "TEXT")], [("4821", "idle"), ("4821", "ready")])
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+@pytest.mark.parametrize("asked, where", [
+    ({"columns": ["userpin", "plainstate"]}, ("note", "value_before")),
+    ({}, ("last_row_before",)),
+    ({"columns": ["userpin", "plainstate"], "summary": True}, ("held_note", "value_before")),
+    ({"columns": ["userpin", "plainstate"], "bucket_minutes": 60}, ("columns",)),
+])
+def test_a_code_from_before_the_window_is_hidden_in_the_notes_too(history, database, asked, where):
+    reply = history(*KEYPAD, database).device_history(9, hours=1, **asked)
+    assert reply["success"], reply
+    assert "4821" not in json.dumps(reply), reply
+    assert reply["masked_columns"] == ["userpin"] and "userpin are hidden" in reply["masked_note"]
+    for key in where:
+        # Said in the same place as the state beside it, which can be shown.
+        assert MASK in json.dumps(reply[key]) and "ready" in json.dumps(reply[key]), reply[key]
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+@pytest.mark.parametrize("hours", [1, 6])
+def test_rows_read_for_the_plugins_own_use_are_hidden_too(history, database, hours):
+    reply = history(*KEYPAD, database).history_rows(9, hours, ["userpin", "plainstate"])
+    assert reply["success"] and "4821" not in json.dumps(reply)
+    assert reply["value_before"] == {"userpin": MASK, "plainstate": "ready" if hours == 1 else "idle"}
+    assert [r["userpin"] for r in reply["rows"]] == [MASK] * (hours == 6)
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+@pytest.mark.parametrize("view", list(_VIEWS))
+def test_a_token_from_before_the_window_hides_the_counts_after_it(history, database, view):
+    handler = history([("tokensleft", "TEXT")], [(LONG,), ("41",), ("42",)], database)
+    reply = handler.device_history(9, hours=6, columns=["tokensleft"], **_VIEWS[view])
+    text = json.dumps(reply)
+    assert LONG not in text and '"41"' not in text and '"42"' not in text
+    assert reply["masked_columns"] == ["tokensleft"]
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+def test_no_figure_is_made_from_a_hidden_number(history, database):
+    handler = history([("userpin", "INTEGER")], [(4821,), (4822,), (4823,)], database)
+    entry = handler.device_history(9, hours=6, columns=["userpin"], bucket_minutes=60)[
+        "columns"]["userpin"]
+    assert entry["kind"] == "text" and "not_counted" not in entry and "mean" not in str(entry)
+    assert MASK in str(entry["rows"]) and entry["value_at_start"] == MASK
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+def test_a_long_value_is_masked_before_it_is_cut_short(history, database):
+    # Cut first, "https://me:pw-1" would be left without the @ that gives it away.
+    value = "x" * 985 + " https://me:pw-1@example.com/x" + "y" * 500
+    handler = history([("stream", "TEXT")], [(value,)] * 90, database)
+    for reply in (handler.device_history(9, hours=6, columns=["stream"]),
+                  handler.variable_history(5, hours=6)):
+        assert "cut short" in reply["cut"], list(reply)
+        assert "me:p" not in json.dumps(reply)
+
+
+def test_what_a_variable_holds_now_is_hidden_when_nothing_is_on_record(history, monkeypatch):
+    from mcp_server.tools.plugin_dev_tools import plugin_dev_tools_handler as mod
+    handler = history([("a", "TEXT")], [], "sqlite")
+    for name, value, shown in (("alarm_pin", "4821", MASK), ("plain", "4821", "4821"),
+                               ("camera", "rtsp://me:pw-1@192.0.2.9/1",
+                                f"rtsp://{MASK}@192.0.2.9/1")):
+        monkeypatch.setattr(mod, "_current_variable_value", lambda _vid, _v=value: _v)
+        reply = handler.variable_history(5, hours=6, name=name)
+        assert reply["current_value"] == shown and reply["note"].count("current_value") == 1
+        assert (reply.get("masked") is True) is (name == "alarm_pin")
 
 
 @pytest.mark.parametrize("database", ["sqlite", "postgresql"])
@@ -507,7 +627,7 @@ def test_the_audit_compares_whole_addresses_and_shows_none_of_the_login(monkeypa
     monkeypatch.setattr(ah, "indigo", SimpleNamespace(devices=_Devices(devices), variables={},
                                                       triggers={}))
     monkeypatch.setattr(ah, "_scripts_dirs", lambda: [])
-    monkeypatch.setattr(ah, "_iter_script_files", lambda dirs: iter(()))
+    monkeypatch.setattr(ah, "_iter_script_files", lambda *_a: iter(()))
     result = ah.AuditHandler(data_provider=None, logger=logging.getLogger("t")).find_conflicts()
     shared = result["device_conflicts"]["shared_addresses"]
     assert [[d["id"] for d in s["devices"]] for s in shared] == [[1, 2]]
@@ -522,7 +642,7 @@ def test_home_statuss_battery_states_are_masked(monkeypatch):
     from test_device_props import _Devices
 
     dev = SimpleNamespace(id=1, name="Battery Manager", enabled=True,
-                          deviceTypeId=hs.SIGEN_MANAGER_TYPE,
+                          deviceTypeId=hs.SIGEN_MANAGER_TYPE, pluginId=hs.SIGEN_PLUGIN_ID,
                           states={"happyHourTokens": 4, "accessToken": LONG, "batterySoc": 71})
     monkeypatch.setattr(hs, "indigo", SimpleNamespace(devices=_Devices([dev]), variables={}),
                         raising=False)

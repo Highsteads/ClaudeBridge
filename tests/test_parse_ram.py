@@ -208,16 +208,16 @@ def test_non_numeric_memsize_does_not_raise(fake_run):
     assert sth._parse_ram()["total_gb"] == pytest.approx(7.5, abs=0.1)
 
 
-def test_empty_vm_stat_returns_zeros_without_raising(fake_run):
+def test_empty_vm_stat_returns_nulls_without_raising(fake_run):
     fake_run(vm_stat="", memsize="")
     ram = sth._parse_ram()
-    assert ram["total_gb"] == 0.0
-    assert ram["used_pct"] == 0.0
+    assert ram["total_gb"] is None
+    assert ram["used_pct"] is None
 
 
-def test_garbage_vm_stat_returns_zeros_without_raising(fake_run):
+def test_garbage_vm_stat_returns_nulls_without_raising(fake_run):
     fake_run(vm_stat="wharrgarbl\nnot: a number.\n", memsize="")
-    assert sth._parse_ram()["total_gb"] == 0.0
+    assert sth._parse_ram()["total_gb"] is None
 
 
 def test_used_never_exceeds_total(fake_run):

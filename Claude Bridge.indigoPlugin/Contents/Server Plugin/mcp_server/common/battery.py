@@ -1,6 +1,6 @@
 """Battery-level reader that covers every convention on the estate.
 
-Indigo devices carry a battery percentage in one of three places, and no single
+Indigo devices carry a battery percentage in one of four places, and no single
 one covers everything:
   - native `dev.batteryLevel` property (Z-Wave sensors)
   - a custom `batteryLevel` state
@@ -9,21 +9,22 @@ one covers everything:
     (writing a custom state called batteryLevel is silently routed to the native
     property). On this estate 43 devices report via `battery` vs only 12 via
     `batteryLevel`, so reading `batteryLevel` alone misses most of the fleet.
+  - a custom `batteryPct` state (Shelly Direct's battery sensors)
 
 Two conventions are NOT percentages and must not be read as one:
   - binary OK/LOW flags: Ecowitt and UniversalZWaveSensor publish `battery` as
     0/1 alongside a `batteryLow` bool that carries the truth (Ecowitt: 0 + False
     = OK; UZWS: 1 + True = LOW). The value alone is ambiguous — honour
     `batteryLow` whenever the reading is 0 or 1 and that state exists.
-  - a bare 0 with no `batteryLow` companion means "unknown / externally
-    powered" (z2m reports 0 for USB-fed FP300s), not a flat cell. A genuinely
-    flat battery stops reporting long before 0, and the stale-device audit is
-    what catches that case.
+  - a bare 0 with no `batteryLow` companion can mean two things: a flat cell, or
+    a device on mains power (z2m reports 0 for a USB-fed sensor, and a new
+    device starts at 0). It is not counted as low, and battery_sweep lists it
+    apart so that a flat cell is never simply left out.
 
 Returns an int percentage, or None if the device has no usable battery reading.
 """
 
-from typing import Any, Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 
 def _is_low_flag(value: Any) -> bool:
@@ -51,47 +52,79 @@ def _clamp(pct: int) -> Optional[int]:
     return pct
 
 
-def battery_pct(dev: Any) -> Optional[int]:
-    states = getattr(dev, "states", {}) or {}
-    for key in ("batteryLevel", "battery"):
-        v = states.get(key)
-        if v in (None, ""):
+def _read(dev: Any) -> Tuple[Optional[int], Optional[str]]:
+    """(percent, why there is none). The reason is "zero" for a bare 0,
+    "unusable" for a reading that is not a percentage or could not be read,
+    and None for a device with no battery reading at all."""
+    zero = unusable = False
+    try:
+        states = getattr(dev, "states", None) or {}
+        readings = [states.get(key) for key in ("batteryLevel", "battery", "batteryPct")]
+        has_flag = "batteryLow" in states
+        flag_low = _is_low_flag(states.get("batteryLow")) if has_flag else False
+    except Exception:
+        readings, has_flag, flag_low, unusable = [], False, False, True
+    try:
+        readings.append(getattr(dev, "batteryLevel", None))
+    except Exception:
+        unusable = True
+    native = len(readings) - 1
+    for place, value in enumerate(readings):
+        if value in (None, ""):
             continue
         try:
-            pct = int(float(v))
-        except (ValueError, TypeError):
+            number = float(value)
+            # Under 1% but not nought is still a reading.
+            pct = 1 if 0 < number < 1 else int(number)
+        except (ValueError, TypeError, OverflowError):
+            unusable = True
             continue
-        if pct <= 1 and "batteryLow" in states:
-            return max(pct, 1) if _is_low_flag(states.get("batteryLow")) else None
+        # The flag settles a 0 anywhere, and a 1 in a state, where it can mean
+        # "low"; Indigo's own property holds nothing but percentages.
+        if has_flag and (pct == 0 or (pct == 1 and place != native)):
+            return (1, None) if flag_low else (None, None)
         if pct == 0:
-            return None
-        return _clamp(pct)
-    nat = getattr(dev, "batteryLevel", None)
-    if nat not in (None, ""):
-        try:
-            return _clamp(int(float(nat)))
-        except (ValueError, TypeError):
-            pass
-    return None
+            zero = True         # look on: another place may hold the real figure
+            continue
+        if _clamp(pct) is None:
+            unusable = True
+            continue
+        return pct, None
+    return None, "zero" if zero else "unusable" if unusable else None
+
+
+def battery_pct(dev: Any) -> Optional[int]:
+    return _read(dev)[0]
 
 
 # One rule for "which devices count for low battery", so audit and home_status
 # cannot give two different lists for one house without saying why.
-LOW_BATTERY_RULE_ALL     = "every device, disabled ones included"
-LOW_BATTERY_RULE_ENABLED = "enabled devices only"
+_ZERO_RULE = ("; one that reports 0% with nothing to say it is low is not counted, and is "
+              "listed apart")
+LOW_BATTERY_RULE_ALL     = "every device, disabled ones included" + _ZERO_RULE
+LOW_BATTERY_RULE_ENABLED = "enabled devices only" + _ZERO_RULE
+
+ZERO_NOTE = "a battery of 0% means the cell is flat, or the device is on mains power"
 
 
-def low_battery_devices(devices: Any, threshold: int, include_disabled: bool) -> list:
-    """(device, percent) for each device at or below threshold, lowest first.
+def battery_sweep(devices: Iterable, threshold: int, include_disabled: bool) -> Dict[str, list]:
+    """{"low": [(device, percent)...], "zero": [device...], "unusable": [device...]}.
     include_disabled says whether a disabled device counts: audit lists them
     (a flat cell is worth knowing about wherever it is), home_status does not
     (it reports on the house as it runs now)."""
-    low = []
+    out: Dict[str, list] = {"low": [], "zero": [], "unusable": []}
     for dev in devices:
         if not include_disabled and not getattr(dev, "enabled", True):
             continue
-        pct = battery_pct(dev)
-        if pct is not None and pct <= threshold:
-            low.append((dev, pct))
-    low.sort(key=lambda pair: pair[1])
-    return low
+        pct, why = _read(dev)
+        if why is not None:
+            out[why].append(dev)
+        elif pct is not None and pct <= threshold:
+            out["low"].append((dev, pct))
+    out["low"].sort(key=lambda pair: pair[1])
+    return out
+
+
+def low_battery_devices(devices: Iterable, threshold: int, include_disabled: bool) -> list:
+    """(device, percent) for each device at or below threshold, lowest first."""
+    return battery_sweep(devices, threshold, include_disabled)["low"]

@@ -189,12 +189,12 @@ def test_a_plugins_answer_loses_the_fields_it_marks_secure(house):
         == {"phrase": MASK, "zone": 2}
 
 
-def test_the_event_log_line_hides_an_actions_secure_field(house):
+def test_the_reply_hides_an_actions_secure_field(house):
     from mcp_server.tools.plugin_control import plugin_control_handler as pch
     house.bundle({"Actions.xml": '<Actions><Field id="phrase" secure="true"/></Actions>'})
-    line, echo = pch._shown_props({"phrase": "opensesame", "cfg": {"phrase": "again"}}, PLUGIN)
-    assert "opensesame" not in line and "again" not in line and "phrase=***" in line
-    assert echo == {"phrase": MASK, "cfg": {"phrase": MASK}}
+    props = {"phrase": "opensesame", "cfg": {"phrase": "again"}}
+    assert pch._setting_names(props) == "settings: cfg, phrase"
+    assert pch._props_echo(props, PLUGIN) == {"phrase": MASK, "cfg": {"phrase": MASK}}
 
 
 def _status(house, monkeypatch, config):
@@ -210,8 +210,8 @@ def _status(house, monkeypatch, config):
     monkeypatch.setattr(pch, "indigo", SimpleNamespace(
         server=SimpleNamespace(getPlugin=lambda plugin_id: plugin)), raising=False)
     handler = pch.PluginControlHandler(data_provider=None)
-    monkeypatch.setattr(handler, "_get_cached_plugins",
-                        lambda include_disabled=False: [{"id": PLUGIN, "name": "Gate"}])
+    monkeypatch.setattr(handler, "_scan_plugins",
+                        lambda include_disabled: [{"id": PLUGIN, "name": "Gate"}])
     return handler.get_plugin_status(PLUGIN, include_prefs=True)
 
 

@@ -17,7 +17,6 @@ neither of those sources covers.
 
 import datetime
 import logging
-import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
@@ -34,22 +33,11 @@ from ...adapters.indidb import IndiDbStructureStore
 from ...common.delete_effects import server_dependencies
 from ...common.id_text import holds_id
 from ...common import names
-from ...common.script_refs import find_script_references, scripts_dirs
-from . import detail_renderer
+from ...common.script_refs import find_script_references, scripts_dirs, unread_note
+from . import change_engine, detail_renderer
 
 AUTOMATION_TYPES = ("trigger", "schedule", "action_group")
 REFERENCE_TYPES = ("device", "variable", "action_group")
-
-# Event-log source column values written by automation executions.
-AUTOMATION_LOG_SOURCES = {"Trigger", "Schedule", "Action Group"}
-
-# Structural-evidence scoring for investigate_event. Temporal proximity
-# contributes at most 1.0, so any structural link outranks timing alone.
-STRUCTURAL_SCORE = 3.0
-CHAIN_DECAY = 0.8
-HEURISTIC_SCORE = 1.0
-
-_QUOTED_NAME_RE = re.compile(r'"([^"]+)"')
 
 # Most entries investigate_event holds from one scan. It keeps only the lines
 # it can use (automation activity and lines naming the target), so this is a
@@ -57,19 +45,9 @@ _QUOTED_NAME_RE = re.compile(r'"([^"]+)"')
 # holds a few thousand such lines.
 INVESTIGATE_MAX_ENTRIES = 50000
 
-# A delayed action is logged by the SCHEDULER, whatever queued it:
-#   Schedule<TAB>trigger "Hall Coat Cupboard Turn On Light" (delayed action)
-# so the source column says Schedule for a trigger's delayed step. The word
-# before the quoted name is the real kind.
-_DELAYED_KIND_RE = re.compile(r'^\s*(trigger|schedule|action group)\s+"', re.IGNORECASE)
-_DELAYED_KINDS = {"trigger": "trigger", "schedule": "schedule",
-                  "action group": "action_group"}
-
-
-def _kind_from_message(message: str) -> Optional[str]:
-    """The automation kind a log line names at its start, or None."""
-    m = _DELAYED_KIND_RE.match(message or "")
-    return _DELAYED_KINDS[m.group(1).lower()] if m else None
+# around_time finds a change this near it, or says how far off the nearest is.
+AROUND_WINDOW_HOURS = 12
+AROUND_NEAR_SECONDS = 300
 
 _LIVE_COLLECTIONS = {
     "trigger":      "triggers",
@@ -82,29 +60,6 @@ _DEPENDENCY_NAMESPACES = {
     "variable":     "variable",
     "action_group": "actionGroup",
 }
-
-
-def _parse_log_timestamp(text: Any) -> Optional[datetime.datetime]:
-    if not isinstance(text, str):
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-    return None
-
-
-def _extract_element_name(message: str) -> str:
-    """
-    Automation log lines carry the element name either bare
-    ("Trigger<TAB>Sunset lights") or quoted inside a phrase
-    ('Schedule<TAB>schedule "Check lights" (delayed action)').
-    """
-    quoted = _QUOTED_NAME_RE.search(message)
-    if quoted:
-        return quoted.group(1)
-    return message.strip()
 
 
 def live_variables() -> List[Any]:
@@ -142,6 +97,9 @@ class AutomationDetailHandler(BaseToolHandler):
         # Injectable so the script scan can be driven against a temp folder in
         # tests; defaults to the real Indigo script folders.
         self.script_dirs_provider = script_dirs_provider or scripts_dirs
+        # The DeviceControlMap, which sets itself here; investigate_event uses
+        # its readers. One is made when nothing else has.
+        self.control_map = None
 
     # ── Shared resolution helpers ────────────────────────────────────────────
 
@@ -425,11 +383,14 @@ class AutomationDetailHandler(BaseToolHandler):
             return
 
         try:
-            hits = find_script_references(entity_id, target_name, script_dirs)
+            unreadable: List[str] = []
+            hits = find_script_references(entity_id, target_name, script_dirs, unreadable)
         except Exception as exc:
             notes.append(f"Script folder scan failed: {exc}")
             return
 
+        if unreadable:
+            notes.append(unread_note(unreadable))
         for hit in hits:
             lines = hit["lines"]
             shown = ", ".join(str(n) for n in lines[:5])
@@ -526,7 +487,6 @@ class AutomationDetailHandler(BaseToolHandler):
                 return {"success": False,
                         "error": "Event-log reader unavailable"}
 
-            device = None
             if device_id is not None:
                 try:
                     device_id = int(device_id)
@@ -536,10 +496,8 @@ class AutomationDetailHandler(BaseToolHandler):
                 if name is None:
                     return {"success": False,
                             "error": f"Device {device_id} not found"}
-                device = {"id": device_id, "name": name}
-                needle = f'"{name}"'
             elif search_text:
-                needle = str(search_text)
+                name = str(search_text)
             else:
                 return {"success": False,
                         "error": "Provide device_id or search_text"}
@@ -550,224 +508,148 @@ class AutomationDetailHandler(BaseToolHandler):
             lookahead_seconds = max(0, int(lookahead_seconds))
 
             now = datetime.datetime.now()
-            window_start = now - datetime.timedelta(days=search_days)
-            # Read the WHOLE window. The reader's default ceiling is the 2000
-            # newest entries (query_event_log's reply size), which here covered
-            # about a day and a half whatever search_days said. Keep only what
-            # this tool uses — automation activity and lines naming the target
-            # — and say so in the reply if even that was cut.
-            needle_lower = needle.lower()
-
-            def _useful(entry: Dict[str, Any]) -> bool:
-                return (entry.get("TypeStr") in AUTOMATION_LOG_SOURCES
-                        or needle_lower in str(entry.get("Message", "")).lower())
-
-            entries, range_meta = self.log_query_handler._read_log_range(
-                window_start, None, None, limit=INVESTIGATE_MAX_ENTRIES, keep=_useful)
-
-            around_dt = None
+            around, start, end = None, now - datetime.timedelta(days=search_days), None
+            time_note = None
             if around_time:
-                from ..log_query.log_query_handler import _parse_time_param
-                around_dt = _parse_time_param(str(around_time), now.date())
-                if around_dt is None:
+                from ..log_query.log_query_handler import (TIME_FORMS, _CLOCK_RE,
+                                                           _parse_time_param)
+                around = _parse_time_param(str(around_time), now.date())
+                if around is None:
                     return {"success": False,
                             "error": f"Could not parse around_time "
-                                     f"'{around_time}' — use HH:MM[:SS] or "
-                                     f"YYYY-MM-DD HH:MM:SS"}
+                                     f"'{around_time}' — use {TIME_FORMS}"}
+                # A time of day alone, still to come today, was yesterday's. A
+                # minute's grace is for a time rounded up.
+                if _CLOCK_RE.match(str(around_time).strip()) \
+                        and around > now + datetime.timedelta(minutes=1):
+                    around -= datetime.timedelta(days=1)
+                    time_note = (f"{around_time} is still to come today, so yesterday was "
+                                 f"looked at ({around:%Y-%m-%d %H:%M:%S}).")
+                # Look where the caller points, however long ago that is.
+                window = datetime.timedelta(hours=AROUND_WINDOW_HOURS)
+                start, end = around - window, around + window
 
-            target = self._locate_target(entries, needle, around_dt, occurrence)
-            if target is None:
-                missing = {
-                    "success": False,
-                    "error": "No matching event-log line found",
-                    "searched_for": needle,
-                    "searched_days": search_days,
-                    "hint": "The change may predate the searched window, or "
-                            "the device may log under a different name — try "
-                            "search_text with a distinctive fragment.",
-                }
-                if range_meta.get("truncated"):
-                    missing["log_scan"] = self._scan_summary(range_meta)
-                return missing
-            target_ts, target_entry = target
+            inquiry = change_engine.DeviceInquiry(
+                self._control_map(), device_id, name, start, end,
+                lookback_seconds, lookahead_seconds, INVESTIGATE_MAX_ENTRIES,
+                search_text=None if device_id is not None else name)
+            changes = (inquiry.find_changes(lambda ts, what: True) if device_id is not None
+                       else inquiry.matching_lines())
+            target, refusal = self._choose_change(changes, around, occurrence)
+            if refusal:
+                if inquiry.log_unread and not changes:
+                    refusal = {"error": inquiry.log_unread}   # not "none found"
+                refusal.update({
+                    "success": False, "searched_for": name,
+                    "searched_from": start.strftime("%Y-%m-%d %H:%M"),
+                    "searched_to": (end or now).strftime("%Y-%m-%d %H:%M"),
+                    "notes": [n for n in inquiry.closing_notes(0, 0)
+                              if n != refusal["error"]],
+                    "log_scan": self._scan_summary(inquiry.log_meta)})
+                missing = around and change_engine.log_file_missing(around.date())
+                if missing:
+                    refusal["notes"].insert(0, missing)
+                if time_note:
+                    refusal["notes"].insert(0, time_note)
+                self.log_tool_outcome("investigate_event", False, refusal["error"])
+                return refusal
 
-            candidates = [
-                (ts, entry) for ts, entry in self._timestamped(entries)
-                if entry.get("TypeStr") in AUTOMATION_LOG_SOURCES
-                and -lookahead_seconds <= (target_ts - ts).total_seconds() <= lookback_seconds
-                and entry is not target_entry
-            ]
-
-            ranked = self._rank_candidates(candidates, target_ts,
-                                           device_id if device else None,
-                                           lookback_seconds)
-            notes: List[str] = []
-            if not ranked:
-                notes.append(
-                    "No trigger/schedule/action-group activity logged in the "
-                    "window — the change was likely manual/physical control, "
-                    "an external app or voice assistant, or a plugin acting "
-                    "without an event-log line.")
-
+            # Oldest first, so that a log line which explains an earlier
+            # change is not given as the cause of this one as well.
+            for change in changes[:changes.index(target)]:
+                if (target.ts - change.ts).total_seconds() <= 2 * lookback_seconds:
+                    inquiry.explain(change)
+            found = inquiry.explain(target)
+            notes = inquiry.closing_notes(int(found["likely_cause"] is None), 1)
+            if found["likely_cause"] is None:
+                notes.insert(0, self._nothing_found(found, device_id is not None,
+                                                    bool(inquiry.log_unread)))
+            if time_note:
+                notes.append(time_note)
             result: Dict[str, Any] = {
                 "success": True,
-                "target_event": {
-                    "timestamp": target_entry.get("TimeStamp"),
-                    "source": target_entry.get("TypeStr"),
-                    "line": target_entry.get("Message"),
-                },
+                "target_event": {"timestamp": target.stamp, "source": target.source,
+                                 "line": target.line, "what": target.what},
                 "window": {"lookback_seconds": lookback_seconds,
                            "lookahead_seconds": lookahead_seconds},
-                "candidates": ranked,
+                **found,
+                "match_count": len(changes),
                 "notes": notes,
+                "structure_source": inquiry.freshness,
             }
-            if device is not None:
-                result["target_event"]["device"] = device
-            result["log_scan"] = self._scan_summary(range_meta)
-            if range_meta.get("truncated"):
-                notes.append(
-                    f"The log window held more relevant lines than this tool keeps "
-                    f"({INVESTIGATE_MAX_ENTRIES}); only the newest were searched, from "
-                    f"{result['log_scan'].get('oldest_entry')}. Use around_time or a "
-                    f"smaller search_days to look earlier.")
+            if around is not None:
+                result["target_event"]["seconds_from_around_time"] = round(
+                    (target.ts - around).total_seconds(), 1)
+            if device_id is not None:
+                result["target_event"]["device"] = {"id": device_id, "name": name}
+                result["change_source"] = inquiry.change_source
+                result["hidden_from_event_log"] = inquiry.hidden
+            result["log_scan"] = self._scan_summary(inquiry.log_meta)
             self.log_tool_outcome("investigate_event", True,
-                                  f"{len(ranked)} candidates for {needle}")
+                                  f"{len(found['candidates'])} candidates for {name}")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "investigate_event")
 
+    def _control_map(self):
+        if self.control_map is None:
+            from .device_control_map import DeviceControlMap    # it imports this package
+            DeviceControlMap(detail_handler=self, structure_store=self.structure_store,
+                             script_dirs_provider=self.script_dirs_provider, logger=self.logger)
+        return self.control_map
+
+    @staticmethod
+    def _choose_change(changes, around, occurrence):
+        """(the change asked about, None), or (None, why it cannot be given)."""
+        if not changes:
+            return None, {"error": "No matching change was found in the event log or the stored "
+                                   "history that could be read",
+                          "hint": "The change may predate the searched window: give around_time "
+                                  "a full date to look at any day. The device may also log "
+                                  "under a different name: try search_text with a distinctive "
+                                  "fragment."}
+        if around is None:
+            if occurrence > len(changes):
+                return None, {"error": f"occurrence {occurrence} was asked for, but only "
+                                       f"{len(changes)} matched in the time searched",
+                              "match_count": len(changes)}
+            return changes[-occurrence], None
+        nearest = min(changes, key=lambda c: abs((c.ts - around).total_seconds()))
+        away = abs((nearest.ts - around).total_seconds())
+        if away > AROUND_NEAR_SECONDS:
+            return None, {"error": f"Nothing matched within {AROUND_NEAR_SECONDS // 60} minutes "
+                                   f"of {around:%Y-%m-%d %H:%M:%S}. The nearest is at "
+                                   f"{nearest.stamp}, {round(away / 60)} minutes away.",
+                          "nearest": {"timestamp": nearest.stamp, "what": nearest.what},
+                          "match_count": len(changes)}
+        return nearest, None
+
+    @staticmethod
+    def _nothing_found(found: Dict[str, Any], about_a_device: bool,
+                       log_unread: bool = False) -> str:
+        if not about_a_device:
+            return ("No device was given, so what is linked to it was not looked for: give "
+                    "device_id for that. An automation set to stay out of the event log leaves "
+                    "no line here.")
+        possible = found.get("possible_causes") or []
+        if possible:
+            return (f"Nothing {'that was looked at' if log_unread else 'in the event log'} "
+                    f"is linked to this change. It may have been "
+                    f"{change_engine.may_have_been(possible)}, or something Indigo does not "
+                    f"record.")
+        return (f"Nothing that was looked at is linked to this change. It may have been "
+                f"{change_engine.UNSEEN}.")
+
     @staticmethod
     def _scan_summary(meta: Dict[str, Any]) -> Dict[str, Any]:
-        return {"scanned_from": meta.get("scanned_from"),
-                "scanned_to": meta.get("scanned_to"),
-                "relevant_lines": meta.get("matched_before_limit"),
-                "truncated": bool(meta.get("truncated")),
-                "oldest_entry": meta.get("oldest_entry")}
-
-    @staticmethod
-    def _timestamped(entries: List[Dict[str, Any]]):
-        for entry in entries:
-            ts = _parse_log_timestamp(entry.get("TimeStamp"))
-            if ts is not None:
-                yield ts, entry
-
-    def _locate_target(
-        self,
-        entries: List[Dict[str, Any]],
-        needle: str,
-        around_dt: Optional[datetime.datetime],
-        occurrence: int,
-    ) -> Optional[Tuple[datetime.datetime, Dict[str, Any]]]:
-        needle_lower = needle.lower()
-        matches = [
-            (ts, entry) for ts, entry in self._timestamped(entries)
-            if needle_lower in str(entry.get("Message", "")).lower()
-        ]
-        if not matches:
-            return None
-        if around_dt is not None:
-            return min(matches,
-                       key=lambda m: abs((m[0] - around_dt).total_seconds()))
-        # Newest first; occurrence=1 is the most recent match.
-        matches.sort(key=lambda m: m[0], reverse=True)
-        return matches[min(occurrence, len(matches)) - 1]
-
-    def _rank_candidates(
-        self,
-        candidates: List[Tuple[datetime.datetime, Dict[str, Any]]],
-        target_ts: datetime.datetime,
-        device_id: Optional[int],
-        lookback_seconds: int,
-    ) -> List[Dict[str, Any]]:
-        source_to_kind = {"Trigger": "trigger", "Schedule": "schedule",
-                          "Action Group": "action_group"}
-        references = (self.structure_store.find_references("device", device_id)
-                      if device_id else [])
-        refs_by_container: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
-        for ref in references:
-            refs_by_container.setdefault(
-                (ref["entity_type"], ref["id"]), []).append(ref)
-
-        ranked: List[Dict[str, Any]] = []
-        seen_keys = set()
-        for ts, entry in candidates:
-            kind = source_to_kind.get(entry.get("TypeStr"))
-            if kind is None:
-                continue
-            # A delayed step is logged under Schedule whatever queued it; the
-            # message names the real kind ('trigger "X" (delayed action)').
-            kind = _kind_from_message(str(entry.get("Message", ""))) or kind
-            name = _extract_element_name(str(entry.get("Message", "")))
-            elem_id = self._unique_id_for_name(kind, name)
-            key = (kind, elem_id or name, ts)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-
-            delta = (target_ts - ts).total_seconds()
-            evidence: List[str] = []
-            if delta >= 0:
-                score = max(0.0, 1.0 - delta / lookback_seconds)
-                evidence.append(f"fired {delta:.1f}s before the target event")
-            else:
-                score = 0.5 * max(0.0, 1.0 + delta / lookback_seconds)
-                evidence.append(f"logged {-delta:.1f}s after the target event")
-
-            relationship = None
-            if elem_id is not None:
-                for ref in refs_by_container.get((kind, elem_id), []):
-                    if ref["role"] in ("acts_on", "sets"):
-                        chain = ref.get("via_action_groups") or []
-                        score += STRUCTURAL_SCORE * (CHAIN_DECAY ** len(chain))
-                        relationship = {"role": ref["role"]}
-                        if chain:
-                            relationship["via_action_groups"] = chain
-                            chain_names = " -> ".join(
-                                str(c.get("name", c)) if isinstance(c, dict)
-                                else str(c) for c in chain)
-                            evidence.append(
-                                f"acts on the device through action group(s): "
-                                f"{chain_names}")
-                        else:
-                            evidence.append(
-                                f"directly {ref['role'].replace('_', ' ')} "
-                                f"the device")
-                        break
-                    if (ref["role"] in ("plugin_config_reference",
-                                        "script_reference")
-                            and relationship is None):
-                        score += HEURISTIC_SCORE
-                        relationship = {"role": ref["role"]}
-                        evidence.append(
-                            "the device id appears in this automation's "
-                            + ("embedded script"
-                               if ref["role"] == "script_reference"
-                               else "plugin configuration"))
-            if relationship is None:
-                evidence.append("temporal proximity only — no structural "
-                                "link found")
-
-            candidate: Dict[str, Any] = {
-                "entity_type": kind,
-                "name": name,
-                "score": round(score, 2),
-                "log_timestamp": entry.get("TimeStamp"),
-                "seconds_before_event": round(delta, 1),
-                "evidence": evidence,
-            }
-            if elem_id is not None:
-                candidate["id"] = elem_id
-            if relationship is not None:
-                candidate["relationship"] = relationship
-            ranked.append(candidate)
-
-        ranked.sort(key=lambda c: c["score"], reverse=True)
-        for rank, candidate in enumerate(ranked, start=1):
-            candidate["rank"] = rank
-        return ranked
-
-    def _unique_id_for_name(self, kind: str, name: str) -> Optional[int]:
-        structures = self.structure_store.get_all_structures(kind)
-        matches = [eid for eid, record in structures.items()
-                   if record.get("Name") == name]
-        return matches[0] if len(matches) == 1 else None
+        summary = {"scanned_from": meta.get("scanned_from"),
+                   "scanned_to": meta.get("scanned_to"),
+                   "relevant_lines": meta.get("matched_before_limit"),
+                   "truncated": bool(meta.get("truncated")),
+                   "oldest_entry": meta.get("oldest_entry")}
+        # What could not be looked at, when there is any.
+        for key in ("files_missing", "files_unreadable", "files_note",
+                    "stopped_early", "read_back_to"):
+            if meta.get(key):
+                summary[key] = meta[key]
+        return summary

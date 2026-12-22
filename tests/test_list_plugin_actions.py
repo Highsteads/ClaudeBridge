@@ -94,7 +94,7 @@ def setup(tmp_path, monkeypatch):
 
     handler = PluginControlHandler(data_provider=MagicMock(),
                                    logger=logging.getLogger("t"))
-    monkeypatch.setattr(handler, "_get_cached_plugins", lambda include_disabled: plugins)
+    monkeypatch.setattr(handler, "_scan_plugins", lambda include_disabled: plugins)
     ctx = SimpleNamespace(logger=logging.getLogger("t"), plugin_control_handler=handler)
     return SimpleNamespace(ctx=ctx, running=running)
 

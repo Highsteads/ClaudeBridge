@@ -31,7 +31,7 @@ def handler(monkeypatch):
     fake.server.getPlugin.side_effect = _get
     monkeypatch.setattr(pc, "indigo", fake)
     h = pc.PluginControlHandler(data_provider=MagicMock(), logger=logging.getLogger("t"))
-    monkeypatch.setattr(h, "_get_cached_plugins", lambda include_disabled: INSTALLED)
+    monkeypatch.setattr(h, "_scan_plugins", lambda include_disabled: INSTALLED)
     h.plugins = plugins
     return h
 
@@ -66,10 +66,6 @@ def test_restart_of_a_mistyped_id_says_not_found(handler):
 def test_restart_of_an_installed_plugin_goes_ahead(handler):
     p = handler.plugins.setdefault("com.example.good", MagicMock())
     p.isEnabled.return_value = True
-    out = handler.restart_plugin("com.example.good")
+    out = handler.restart_plugin("com.example.good", wait_seconds=0)
     assert out["success"] is True
     p.restart.assert_called_once_with(waitUntilDone=False)
-
-
-def test_scan_cache_is_short():
-    assert pc.PluginControlHandler.CACHE_DURATION <= 60

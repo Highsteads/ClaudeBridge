@@ -414,6 +414,13 @@ class SecretRedactor:
             return values
 
     @staticmethod
+    def blanker(values: Dict[str, str]) -> Callable[[str], str]:
+        """A function that replaces every known value in a text, for a caller
+        with many texts."""
+        spelt = _spelt(tuple(values.items()))
+        return lambda text: _blank(text, spelt)
+
+    @staticmethod
     def redact_text(text: str, values: Dict[str, str]) -> str:
         """Replace every known value, however it is spelt (see _spellings)."""
         if not text or not values:

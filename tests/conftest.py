@@ -15,6 +15,7 @@ import glob
 import os
 import sys
 import types
+import urllib.parse
 from unittest.mock import MagicMock
 from unittest.mock import _deleted as _MOCK_DELETED
 
@@ -150,7 +151,8 @@ def _house_hook(event, args):
     except TypeError:
         return
     if event == "sqlite3.connect" and text.startswith("file:"):
-        text = text[5:].split("?", 1)[0]
+        # A file address has its spaces and other marks written as %20 and so on.
+        text = urllib.parse.unquote(text[5:].split("?", 1)[0])
         text = "/" + text.lstrip("/") if text.startswith("//") else text
     full = os.path.abspath(text).lower()
     if full == _HOUSE_PREFIX[:-1] or full.startswith(_HOUSE_PREFIX):

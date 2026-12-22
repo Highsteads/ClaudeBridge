@@ -37,7 +37,7 @@ def handler(tmp_path, monkeypatch):
 
 def test_the_first_second_of_the_window_is_kept(handler):
     out = handler.query(after=f"{DAY}T07:45:00", before=f"{DAY}T07:52:00")
-    msgs = [e["Message"] for e in out["entries"]]
+    msgs = [e.split("\t", 2)[2] for e in out["entries"]]
     assert msgs[0] == "first second of the window"
     assert "before the window" not in msgs
     assert "at the end boundary" not in msgs
@@ -45,8 +45,8 @@ def test_the_first_second_of_the_window_is_kept(handler):
 
 def test_continuation_lines_stay_with_their_entry(handler):
     out = handler.query(after=f"{DAY}T07:45:00", before=f"{DAY}T07:52:00")
-    tb = next(e for e in out["entries"] if e["Message"].startswith("Traceback"))
-    assert tb["Message"].endswith("KeyError: 'k'")
+    tb = next(e for e in out["entries"] if "\tTraceback" in e)
+    assert tb.endswith("KeyError: 'k'")
 
 
 def test_whole_number_float_line_count_is_accepted(handler):

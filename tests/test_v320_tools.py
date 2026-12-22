@@ -140,26 +140,26 @@ def logs(tmp_path, monkeypatch):
 
 def test_source_filter_matches_the_plugins_error_source_too(logs):
     out = logs.query(source="sigenergy")
-    assert [e["Message"] for e in out["entries"]] == ["poll ok", "Modbus read failed"]
+    assert [e.split("\t", 2)[2] for e in out["entries"]] == ["poll ok", "Modbus read failed"]
     assert "last 24 hours" in out["range"]["window"]
 
 
 def test_contains_searches_continuation_lines(logs):
     out = logs.query(contains="keyerror")
-    assert out["count"] == 1 and out["entries"][0]["TypeStr"] == "Script Error"
+    assert out["count"] == 1 and out["entries"][0].split("\t")[1] == "Script Error"
 
 
 def test_level_errors_and_warnings(logs):
     errors = logs.query(level="errors")
-    assert [e["TypeStr"] for e in errors["entries"]] == [
+    assert [e.split("\t")[1] for e in errors["entries"]] == [
         "Sigenergy Manager Error", "Script Error", "Error (client)"]
     warnings = logs.query(level="warnings")
-    assert "Dashboards Warning" in [e["TypeStr"] for e in warnings["entries"]]
+    assert "Dashboards Warning" in [e.split("\t")[1] for e in warnings["entries"]]
 
 
 def test_line_count_takes_the_newest_matches_after_filtering(logs):
     out = logs.query(level="errors", line_count=1)
-    assert [e["TypeStr"] for e in out["entries"]] == ["Error (client)"]
+    assert [e.split("\t")[1] for e in out["entries"]] == ["Error (client)"]
 
 
 def test_bad_filters_are_refused(logs):
@@ -169,7 +169,7 @@ def test_bad_filters_are_refused(logs):
 
 def test_show_timestamp_false_is_honoured_on_the_file_path(logs):
     out = logs.query(level="errors", show_timestamp=False)
-    assert all("TimeStamp" not in e for e in out["entries"])
+    assert all(not e[:4].isdigit() for e in out["entries"]) and out["entries"]
 
 
 # ── restart_plugin's log watch ───────────────────────────────────────────────
@@ -197,6 +197,24 @@ def test_restart_watch_reads_only_what_came_after(tmp_path):
     assert got["errors"] == 1 and got["warnings"] == 0
     assert all("not ours" not in e["Message"] for e in got["log"])
     assert "Traceback line" in got["log"][2]["Message"]
+
+
+def test_a_failure_logged_in_a_restart_is_counted(tmp_path):
+    _write(tmp_path / "2026-09-24 Events.txt",
+           ["2026-09-24 09:00:00.000\tWidget Failure\tport lost",
+            '2026-09-24 09:00:01.000\tInterface Failure\tplugin "Widget 1.1" lost its port',
+            "2026-09-24 09:00:02.000\tWidget Warning\tslow"], "w")
+    got = restart_watch.summarise(
+        restart_watch.read_since(str(tmp_path), (date(2026, 9, 24), 0), date(2026, 9, 24)),
+        "Widget")
+    assert got["errors"] == 2 and got["warnings"] == 1
+
+
+def test_a_new_day_with_nothing_logged_yet_is_not_unread(tmp_path):
+    _write(tmp_path / "2026-09-24 Events.txt", ["2026-09-24 23:59:59.000\tOther\thello"], "w")
+    not_read = []
+    restart_watch.read_since(str(tmp_path), (date(2026, 9, 24), 0), date(2026, 9, 25), not_read)
+    assert not_read == []
 
 
 def test_restart_watch_not_started_and_crosses_midnight(tmp_path):
@@ -383,6 +401,9 @@ class _FakePlugin:
     def isEnabled(self):
         return True
 
+    def isRunning(self):
+        return True
+
     def restart(self, waitUntilDone=True):
         assert waitUntilDone is False
         self.restarted = True
@@ -400,7 +421,8 @@ def restarter(tmp_path, monkeypatch):
                       'Started plugin "Widget 0.9"'], "w")
     handler = pch.PluginControlHandler(None, logger=LOG)
     handler.RESTART_SETTLE = 0.05
-    monkeypatch.setattr(handler, "_is_installed", lambda pid: True)
+    monkeypatch.setattr(handler, "_scan_plugins", lambda include_disabled: [
+        {"id": "com.x.widget", "name": "Widget", "version": "1.0", "path": "", "enabled": True}])
 
     def make(lines):
         plugin = _FakePlugin(log_file, lines)

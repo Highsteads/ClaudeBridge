@@ -200,7 +200,7 @@ def test_investigate_event_ranks_structural_cause_first(store):
     # The schedule fired outside the 60s lookback — must be absent.
     assert all(c["name"] != "Nightly Lamp Off" for c in candidates)
     unrelated = [c for c in candidates if c["name"] == "Some Unrelated Group"]
-    assert unrelated and "temporal proximity only" in unrelated[0]["evidence"][-1]
+    assert unrelated and "it only ran near it" in unrelated[0]["evidence"][-1]
 
 
 def test_investigate_event_no_match(store):
@@ -264,6 +264,33 @@ def test_script_references_do_not_break_the_server_merge(script_handler):
         "device", DEV_LAMP, include_server_check=True)
     assert result["success"] is True
     assert any(r["entity_type"] == "script" for r in result["references"])
+
+
+def test_what_only_the_server_knows_of_is_listed_too(handler, monkeypatch):
+    """Indigo is asked about this one object, not the rest of a device's
+    group, and what its file does not show is marked as the server's."""
+    from types import SimpleNamespace
+
+    from mcp_server.common import delete_effects
+    asked = []
+
+    def get_dependencies(oid, includeGroupedElems=True):
+        asked.append((oid, includeGroupedElems))
+        return {"triggers": [{"ID": TRIG_MOTION, "Name": "Motion Turns On Lamp"},
+                             {"ID": 909090909, "Name": "Made a moment ago"}]}
+
+    def references(lookup):
+        monkeypatch.setattr(delete_effects, "indigo",
+                            SimpleNamespace(device=SimpleNamespace(getDependencies=lookup)))
+        return handler.find_automation_references("device", DEV_LAMP, include_scripts=False)
+    out = references(get_dependencies)
+    source = {r["id"]: r["source"] for r in out["references"]}
+    assert asked == [(DEV_LAMP, False)]
+    assert source[TRIG_MOTION] == "database_file+server" and source[909090909] == "server"
+
+    def broken(oid, includeGroupedElems=True):
+        raise OSError("no reply")
+    assert any("dependency check unavailable: no reply" in n for n in references(broken)["notes"])
 
 
 def test_include_scripts_false_suppresses_the_scan(script_handler):

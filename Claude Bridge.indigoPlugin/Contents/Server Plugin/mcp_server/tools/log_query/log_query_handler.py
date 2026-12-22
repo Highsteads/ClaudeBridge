@@ -5,8 +5,9 @@ Log query handler for MCP server.
 import logging
 import os
 import re
+import time
 from datetime import date, datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     import indigo
@@ -17,6 +18,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
+from ...common import text_filter
+from ...common.log_levels import SOURCE_LEVELS as _LEVEL_WORDS
 from ..base_handler import BaseToolHandler
 
 # ── Log-file location ────────────────────────────────────────────────────────
@@ -67,49 +70,125 @@ _MAX_SPAN_DAYS = 14
 # null, and a 14-day scan can match tens of thousands of lines.
 _MAX_ENTRIES = 2000
 
+# Longest one read may take. Indigo runs every plugin callback and web request
+# on one thread, so a long read holds all of them up.
+_READ_SECONDS = 5
+
+# Files are read from the end in blocks of this many bytes.
+_READ_BLOCK = 256 * 1024
+
+# Most lines of one entry that are kept (the last ones).
+_MAX_ENTRY_LINES = 5000
+
+# Extra entries a reply may carry past its limit because they share the exact
+# time of its oldest one: 'before' leaves out the time it names, so splitting
+# such a group would lose the rest of it on the next page.
+_SAME_TIME_EXTRA = 200
+
+# Hooks so a test can hold the clock still.
+_now       = datetime.now
+_monotonic = time.monotonic
+
+TIME_FORMS = ("'HH:MM' or 'HH:MM:SS' (today), 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DDTHH:MM:SS', "
+              "'YYYY-MM-DD' (from midnight), or '-10m', '-2h', '-1d' back from now")
+
+_CLOCK_RE    = re.compile(r"^\d{1,2}:\d{2}(:\d{2}(\.\d{1,6})?)?$")
+_RELATIVE_RE = re.compile(r"^-(\d{1,6})([smhd])$", re.I)
+_LOOSE_FORMS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d")
+_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
 
 def _parse_time_param(value: str, today: date) -> Optional[datetime]:
-    """Parse a time string into a datetime.
-
-    Accepts:
-      - "HH:MM:SS" or "HH:MM"              → today's date assumed
-      - "YYYY-MM-DDTHH:MM:SS" or variants  → full datetime
-      - "YYYY-MM-DD HH:MM:SS" or variants
-    """
+    """Parse a time string into a local datetime, or None. TIME_FORMS lists
+    what is taken. A fraction of a second is kept, because the times these
+    tools print carry one and are given back to page further."""
     value = value.strip()
-    # Detect time-only by absence of date prefix
-    if len(value) <= 8 and re.match(r'^\d{1,2}:\d{2}', value):
-        for fmt in ("%H:%M:%S", "%H:%M"):
+    relative = _RELATIVE_RE.match(value)
+    if relative:
+        seconds = int(relative.group(1)) * _UNIT_SECONDS[relative.group(2).lower()]
+        try:
+            # Through the epoch, so the count is of real seconds when the
+            # clocks change in between.
+            return datetime.fromtimestamp(_now().timestamp() - seconds)
+        except (ValueError, OverflowError, OSError):
+            return None
+    if _CLOCK_RE.match(value):
+        for fmt in ("%H:%M:%S.%f", "%H:%M:%S", "%H:%M"):
             try:
                 return datetime.combine(today, datetime.strptime(value, fmt).time())
             except ValueError:
                 continue
         return None
-    # Full datetime
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ):
-        try:
-            return datetime.strptime(value, fmt)
-        except ValueError:
-            continue
-    return None
+    if not re.match(r"^\d{4}-\d{1,2}-\d{1,2}", value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        # One-figure months, days and hours ("2026-9-5 7:45"), which
+        # fromisoformat does not take.
+        for fmt in _LOOSE_FORMS:
+            try:
+                return datetime.strptime(value.replace("T", " "), fmt)
+            except ValueError:
+                continue
+        return None
+    try:
+        # A time with a zone is turned into this Mac's own time, which is what
+        # the log is written in.
+        return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _resolve_times(after: Optional[str], before: Optional[str], now: datetime):
+    """Turn after/before into datetimes. Returns (after_dt, before_dt, notes,
+    problem); a problem means the call is refused.
+
+    A clock time with no date means today. One more than twelve hours ahead
+    ("23:30" asked at ten past midnight) can only sensibly be last night's, and
+    is taken as that and said so; one a little ahead is more likely a slip, and
+    a start that has not happened yet would answer "nothing found" whatever the
+    log holds, so it is refused.
+    """
+    notes: List[str] = []
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    parsed: Dict[str, Optional[datetime]] = {}
+    for label, value in (("after", after), ("before", before)):
+        parsed[label] = None if value is None else _parse_time_param(value, now.date())
+        if value is not None and parsed[label] is None:
+            return None, None, notes, (f"Could not parse '{label}' value: {value!r}. "
+                                       f"Use {TIME_FORMS}.")
+
+    def last_night(label: str, value: str) -> bool:
+        ahead = parsed[label] - now
+        if not _CLOCK_RE.match(value.strip()) or ahead <= timedelta(hours=12):
+            return False
+        parsed[label] -= timedelta(days=1)
+        notes.append(f"'{label}' {value.strip()} is later than the time now ({stamp}), so it "
+                     f"was read as yesterday's: {parsed[label].isoformat(sep=' ')}.")
+        return True
+
+    if parsed["after"] is not None and parsed["after"] > now:
+        if not last_night("after", after):
+            return None, None, notes, (
+                f"'after' ({parsed['after'].isoformat(sep=' ')}) is later than the time now "
+                f"({stamp}), so no entry could match. For the last ten minutes use "
+                f"after='-10m'; for another day give the date as well.")
+    if parsed["before"] is not None and parsed["before"] > now:
+        from_today = parsed["after"] is not None and parsed["after"].date() >= now.date()
+        if from_today or not last_night("before", before):
+            notes.append(f"'before' is later than the time now ({stamp}), so the search ran "
+                         f"up to now.")
+    return parsed["after"], parsed["before"], notes, None
 
 
 # How far back a filtered query looks when it is given no after/before.
 _FILTER_DEFAULT_HOURS = 24
 
-_LEVEL_WORDS = {
-    "errors":   re.compile(r"\berror\b", re.I),
-    "warnings": re.compile(r"\b(error|warning)\b", re.I),
-}
-
-
-def _entry_filter(source, contains, level):
+def _entry_filter(source, contains, level, hide=None):
     """Build the whole-entry predicate for the source/contains/level filters.
+    hide, when given, blanks what the caller may not see: the filter tests the
+    blanked text, so a guess at a hidden value never finds its line.
 
     Returns (predicate or None, problem or None). None for every filter means
     no predicate at all, so an unfiltered query keeps its old path.
@@ -127,15 +206,110 @@ def _entry_filter(source, contains, level):
 
     def _match(entry: Dict[str, Any]) -> bool:
         kind = str(entry.get("TypeStr", ""))
-        if want_source and want_source not in kind.lower():
-            return False
         if level_re and not level_re.search(kind):
             return False
-        if want_text and want_text not in str(entry.get("Message", "")).lower():
+        if want_source and not text_filter.holds(kind, want_source, hide):
             return False
-        return True
+        return not want_text or text_filter.holds(str(entry.get("Message", "")), want_text, hide)
 
     return _match, None
+
+
+# ── Reading a day's file from its end ────────────────────────────────────────
+
+class _OutOfTime(Exception):
+    """The read used up _READ_SECONDS."""
+
+
+def _lines_newest_first(path: str) -> Iterator[bytes]:
+    """The lines of a file, last one first, read a block at a time."""
+    with open(path, "rb") as fh:
+        pos = fh.seek(0, os.SEEK_END)
+        pieces: List[bytes] = []          # the line being gathered, last piece first
+        at_end = True
+        while pos > 0:
+            size = min(_READ_BLOCK, pos)
+            pos -= size
+            fh.seek(pos)
+            parts = fh.read(size).split(b"\n")
+            if len(parts) > 1:
+                pieces.append(parts[-1])
+                line = b"".join(reversed(pieces))
+                if line or not at_end:    # nothing follows the file's last newline
+                    yield line
+                at_end = False
+                yield from reversed(parts[1:-1])
+                pieces = []
+            pieces.append(parts[0])
+        if pieces:
+            yield b"".join(reversed(pieces))
+
+
+def _entries_newest_first(path: str, check_time: Callable[[], None]
+                          ) -> Iterator[Tuple[str, str, str, List[str]]]:
+    """(time, source, first line, further lines) for each entry, newest first.
+    Lines with no time of their own belong to the entry above them."""
+    tail: List[str] = []
+    for count, raw in enumerate(_lines_newest_first(path), start=1):
+        if count % 1000 == 0:
+            check_time()
+        line = raw.decode("utf-8", errors="replace").rstrip("\r")
+        m = _LOG_LINE_RE.match(line)
+        if m is None:
+            if len(tail) < _MAX_ENTRY_LINES:
+                tail.append(line)
+            continue
+        yield m.group(1), m.group(2), m.group(3), tail[::-1]
+        tail = []
+
+
+def _dates(names: List[str]) -> str:
+    """'2026-12-20 and 2026-12-21' from day-file names, oldest first."""
+    days = sorted(n.split(" ")[0] for n in names)
+    if len(days) > 4:
+        return f"{len(days)} days from {days[0]} to {days[-1]}"
+    return days[0] if len(days) == 1 else f"{', '.join(days[:-1])} and {days[-1]}"
+
+
+def scan_problem(meta: Dict[str, Any]) -> Optional[str]:
+    """Why a log read says nothing about its window, or None when at least one
+    file was read. Every tool that reads the log asks this before it answers
+    "nothing found"."""
+    if meta.get("files_read") != [] or meta.get("nothing_logged_yet"):
+        return None
+    missing, unreadable = meta.get("files_missing"), meta.get("files_unreadable")
+    if not missing and not unreadable:
+        return None
+    if meta.get("folder_missing"):
+        why = "the Logs folder is not where Indigo says it is"
+    else:
+        reasons = []
+        if unreadable:
+            reasons.append(f"the log for {_dates(unreadable)} could not be read")
+        if missing:
+            reasons.append(f"there is no log file for {_dates(missing)}")
+        why = " and ".join(reasons)
+    return (f"The event log could not be searched: {why}. This does not mean that nothing "
+            f"was logged.")
+
+
+def _entry_format(show_timestamp: bool) -> str:
+    return ("time<TAB>" if show_timestamp else "") + (
+        "source<TAB>message, as in Indigo's log file; a source ending in Error or Warning "
+        "gives the level")
+
+
+def _entry_line(entry: Any, show_timestamp: bool) -> str:
+    """One entry as one string."""
+    if isinstance(entry, str):
+        return entry
+    line = f"{entry.get('TypeStr', '')}\t{entry.get('Message', '')}"
+    if not show_timestamp:
+        return line
+    stamp = entry.get("TimeStamp", "")
+    if isinstance(stamp, datetime):
+        stamp = stamp.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return f"{stamp}\t{line}"
 
 
 class LogQueryHandler(BaseToolHandler):
@@ -162,49 +336,64 @@ class LogQueryHandler(BaseToolHandler):
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Read log file(s) from disk and return entries in the time range.
 
-        Entries are returned as dicts matching the format from
+        Entries are returned oldest first, as dicts matching the format from
         indigo.server.getEventLogList():
           {"TimeStamp": str, "TypeStr": str, "Message": str}
 
-        line_count limits the LAST N matching entries (most recent first).
+        The files are read newest first and from the end, and reading stops
+        once the newest entries asked for are found, so a wide window costs no
+        more than the answer needs.
+
+        line_count is how many of the newest matching entries to return.
 
         limit is the ceiling line_count cannot exceed: _MAX_ENTRIES (read at
         call time) unless given, for the query_event_log tool, whose reply
-        carries every entry. None means no ceiling. investigate_event needs the whole window — with the 2000 cap
-        it saw only the newest day and a half whatever search_days said.
+        carries every entry. None means no ceiling. investigate_event needs the
+        whole window — with the 2000 cap it saw only the newest day and a half
+        whatever search_days said.
 
         keep, when given, decides per entry (on its first line) whether it is
         kept at all, so a caller that needs only some lines does not hold a
         fortnight of log in memory to find them.
 
         match, when given, decides on the WHOLE entry, continuation lines
-        included, and runs before line_count trims — so a traceback whose
-        interesting line is the last one is still found, and the newest N are
-        the newest N that match rather than N lines that then get filtered.
+        included, before anything is counted — so a traceback whose interesting
+        line is the last one is still found, and the newest N are the newest N
+        that match rather than N lines that then get filtered.
 
-        Returns (entries, meta). ``meta`` reports the day window actually
-        scanned and whether it was clamped, so a caller can tell a genuine
-        "nothing matched" from a truncated search.
+        Returns (entries, meta). ``meta`` reports the window, the files read,
+        missing and unreadable, and whether older entries were left unread, so
+        a caller can tell "nothing matched" from "could not look"; ask
+        scan_problem(meta) before saying the first.
         """
         # Anchor on the END of the range, then derive the start. An absent
         # `before` means "up to now"; an absent `after` means "the _MAX_SPAN_DAYS
         # leading up to `before`" — NOT "from today", which used to invert the
         # window and silently return nothing whenever `before` was in the past.
-        end_date   = (before_dt or datetime.now()).date()
-        start_date = after_dt.date() if after_dt else (
-            end_date - timedelta(days=_MAX_SPAN_DAYS - 1)
-        )
+        now        = _now()
+        end_date   = min(before_dt or now, now).date()
+        # By day number, held at 1: the calendar has no day before that.
+        first_day  = date.fromordinal(max(1, end_date.toordinal() - (_MAX_SPAN_DAYS - 1)))
+        start_date = after_dt.date() if after_dt else first_day
 
         span_clamped = False
         if (end_date - start_date).days > _MAX_SPAN_DAYS - 1:
-            start_date   = end_date - timedelta(days=_MAX_SPAN_DAYS - 1)
+            start_date   = first_day
             span_clamped = True
 
+        read: List[str]        = []
+        missing: List[str]     = []
+        unreadable: List[str]  = []
+        not_reached: List[str] = []
         meta = {
+            "time_now":     now.strftime("%Y-%m-%d %H:%M:%S"),
             "scanned_from": start_date.isoformat(),
             "scanned_to":   end_date.isoformat(),
             "span_days":    (end_date - start_date).days + 1,
             "span_clamped": span_clamped,
+            "files_read":   read,
+            "files_missing": missing,
+            "files_unreadable": unreadable,
         }
         if span_clamped:
             meta["span_note"] = (
@@ -213,82 +402,120 @@ class LogQueryHandler(BaseToolHandler):
                 f"'before' to search an earlier window."
             )
 
-        results: List[Dict[str, Any]] = []
-        current = start_date
-        while current <= end_date:
-            log_file = os.path.join(
-                _log_root(), f"{current.strftime('%Y-%m-%d')} Events.txt"
-            )
-            if os.path.exists(log_file):
-                try:
-                    with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
-                        # last_kept tracks the entry the most recent matched line
-                        # produced (None if that entry was filtered out). Lines
-                        # that do not match the timestamp prefix are continuation
-                        # lines of a multi-line message (tracebacks, status
-                        # blocks) — append them to the current entry rather than
-                        # dropping them.
-                        last_kept: Optional[Dict[str, Any]] = None
-                        for line in fh:
-                            stripped = line.rstrip("\n")
-                            m = _LOG_LINE_RE.match(stripped)
-                            if not m:
-                                # Continuation of the previous (kept) entry.
-                                if last_kept is not None:
-                                    last_kept["Message"] += "\n" + stripped
-                                continue
-                            ts_str, source, message = (
-                                m.group(1), m.group(2), m.group(3)
-                            )
-                            # Keep the fraction of a second. Cut to whole
-                            # seconds, 07:45:00.312 compared equal to 07:45:00,
-                            # so after="07:45:00" dropped the whole first
-                            # second of the window it was asked for.
-                            try:
-                                ts = datetime.strptime(ts_str[:26], "%Y-%m-%d %H:%M:%S.%f")
-                            except ValueError:
-                                try:
-                                    ts = datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S")
-                                except ValueError:
-                                    last_kept = None
-                                    continue
-                            if after_dt  and ts < after_dt:
-                                last_kept = None
-                                continue
-                            if before_dt and ts >= before_dt:
-                                last_kept = None
-                                continue
-                            entry = {
-                                "TimeStamp": ts_str,
-                                "TypeStr":   source,
-                                "Message":   message,
-                            }
-                            if keep is not None and not keep(entry):
-                                last_kept = None
-                                continue
-                            results.append(entry)
-                            last_kept = entry
-                except OSError as exc:
-                    self.logger.warning(f"Could not read log file {log_file}: {exc}")
-            current += timedelta(days=1)
-
-        if match is not None:
-            results = [e for e in results if match(e)]
-        meta["matched_before_limit"] = len(results)
         if limit == "default":
             limit = _MAX_ENTRIES
-        if limit is None:
-            cap = line_count
-        else:
-            cap = min(line_count or limit, limit)
-        if cap is not None and len(results) > cap:
-            results = results[-cap:]
-            meta["truncated"] = True
+        cap = line_count if limit is None else min(line_count or limit, limit)
+
+        # Entries come newest first; once one is this far before the window the
+        # rest of its file is too. The two hours allow for the clocks going back.
+        # The calendar's first hours have no two hours before them.
+        floor     = after_dt and after_dt - min(timedelta(hours=2), after_dt - datetime.min)
+        deadline  = _monotonic() + _READ_SECONDS
+        root      = _log_root()
+        newest_first: List[Dict[str, Any]] = []
+        matched   = 0
+        read_to: Optional[str] = None      # time of the oldest entry looked at
+        stopped   = False
+
+        def check_time() -> None:
+            if _monotonic() > deadline:
+                raise _OutOfTime()
+
+        def take(path: str) -> None:
+            nonlocal matched, read_to
+            for ts_str, source, first, more in _entries_newest_first(path, check_time):
+                try:
+                    ts = datetime.fromisoformat(ts_str[:26])
+                except ValueError:
+                    continue
+                read_to = ts_str
+                if before_dt and ts >= before_dt:
+                    continue
+                if after_dt and ts < after_dt:
+                    if ts < floor:
+                        return
+                    continue
+                entry = {"TimeStamp": ts_str, "TypeStr": source, "Message": first}
+                if keep is not None and not keep(entry):
+                    continue
+                if more:
+                    entry["Message"] = "\n".join([first, *more])
+                if match is not None and not match(entry):
+                    continue
+                matched += 1
+                if (cap is None or len(newest_first) < cap
+                        or (ts_str == newest_first[-1]["TimeStamp"]
+                            and len(newest_first) < cap + _SAME_TIME_EXTRA)):
+                    newest_first.append(entry)
+
+        for back in range((end_date - start_date).days + 1):
+            name = f"{(end_date - timedelta(days=back)).isoformat()} Events.txt"
+            if stopped or (cap is not None and len(newest_first) >= cap):
+                not_reached.append(name)
+                continue
+            try:
+                take(os.path.join(root, name))
+                read.append(name)
+            except _OutOfTime:
+                stopped = True
+                read.append(name)
+            except FileNotFoundError:
+                missing.append(name)
+            except OSError as exc:
+                self.logger.warning(f"Could not read log file {name}: {exc}")
+                unreadable.append(name)
+
+        results = newest_first[::-1]
+        meta["matched_before_limit"] = matched
+        self._note_files(meta, root, now)
+        if not_reached:
+            meta["files_not_reached"] = not_reached
+        if stopped:
+            meta["stopped_early"] = True
+        if stopped or not_reached or matched > len(results):
+            meta["truncated"]    = True
             meta["oldest_entry"] = results[0]["TimeStamp"] if results else None
-            meta["truncated_note"] = (
-                f"{len(results)} newest of {meta['matched_before_limit']} matching entries; "
-                f"narrow 'after'/'before' to see the earlier ones.")
+            if stopped:
+                meta["read_back_to"] = read_to
+                meta["truncated_note"] = (
+                    f"Stopped after {_READ_SECONDS} seconds of reading, back to {read_to}: "
+                    f"entries before that were not searched. Narrow 'after'/'before' to "
+                    f"reach them.")
+            else:
+                least = "at least " if not_reached else ""
+                meta["truncated_note"] = (
+                    f"{len(results)} newest of {least}{matched} matching entries; for the "
+                    f"earlier ones ask again with before='{meta['oldest_entry']}'.")
         return results, meta
+
+    @staticmethod
+    def _note_files(meta: Dict[str, Any], root: str, now: datetime) -> None:
+        """Say in words which days of the window were not looked at."""
+        missing, unreadable = meta["files_missing"], meta["files_unreadable"]
+        if not missing and not unreadable:
+            return
+        today = f"{now.date().isoformat()} Events.txt"
+        others = None
+        try:
+            others = any(n.endswith(" Events.txt") for n in os.listdir(root))
+        except FileNotFoundError:
+            meta["folder_missing"] = True
+        except OSError:
+            pass
+        notes = []
+        if missing:
+            notes.append(f"There is no log file for {_dates(missing)}, so nothing is known of "
+                         f"what was logged then.")
+        if unreadable:
+            notes.append(f"The log for {_dates(unreadable)} could not be read, so entries from "
+                         f"then may be left out.")
+        # The day's file is made by its first line, so in the first hour of a
+        # day with nothing logged yet it is rightly not there.
+        if missing == [today] and not unreadable and now.hour == 0 and others:
+            meta["nothing_logged_yet"] = True
+            notes = [f"The log file for {now.date().isoformat()} is not there yet: it is made "
+                     f"with the day's first line."]
+        meta["files_note"] = " ".join(notes)
 
     # ── Public tool method ────────────────────────────────────────────────────
 
@@ -310,12 +537,11 @@ class LogQueryHandler(BaseToolHandler):
         With ``after`` and/or ``before``: reads from the on-disk log files and
         returns all entries in that window, capped at ``line_count``.
 
-        Time formats accepted for ``after``/``before``:
-          - "HH:MM:SS" or "HH:MM"         — today assumed
-          - "YYYY-MM-DDTHH:MM:SS"         — full ISO datetime
-          - "YYYY-MM-DD HH:MM:SS"
+        TIME_FORMS lists the times ``after``/``before`` take. A start later than
+        now is refused.
 
-        Example: after="07:45:00", before="07:52:00"
+        Each entry is one string, laid out as in the log file, so its three
+        field names are not sent with every line.
 
         Filters (any mix, all must hold; each ignores case):
           - source   — part of the entry's source, e.g. "Sigenergy" matches both
@@ -339,8 +565,6 @@ class LogQueryHandler(BaseToolHandler):
         self.log_incoming_request("query", params)
 
         try:
-            today = date.today()
-
             # A whole-number float (20.0) is what some clients send for a
             # "number" schema; it was refused as "not a positive integer".
             if isinstance(line_count, float) and line_count.is_integer():
@@ -357,16 +581,16 @@ class LogQueryHandler(BaseToolHandler):
                 self.log_tool_outcome("query", False, "Invalid line_count parameter")
                 return {"error": "line_count must be a positive integer", "success": False}
 
-            match, problem = _entry_filter(source, contains, level)
+            hide = text_filter.hider() if source or contains else None
+            match, problem = _entry_filter(source, contains, level, hide)
             if problem:
                 self.log_tool_outcome("query", False, problem)
                 return {"error": problem, "success": False}
             default_window = None
             if match is not None and after is None and before is None:
-                after = (datetime.now() - timedelta(hours=_FILTER_DEFAULT_HOURS)
-                         ).strftime("%Y-%m-%dT%H:%M:%S")
+                after = f"-{_FILTER_DEFAULT_HOURS}h"
                 default_window = (f"last {_FILTER_DEFAULT_HOURS} hours (a filter with no "
-                                  f"after/before searches the log files from {after})")
+                                  f"after/before searches the log files that far back)")
 
             # ── Time-range path: read from disk ───────────────────────────────
             if after is not None or before is not None:
@@ -382,19 +606,11 @@ class LogQueryHandler(BaseToolHandler):
                             "success": False,
                         }
 
-                after_dt = _parse_time_param(after, today) if after   else None
-                before_dt = _parse_time_param(before, today) if before else None
-
-                if after is not None and after_dt is None:
-                    return {
-                        "error":   f"Could not parse 'after' value: {after!r}",
-                        "success": False,
-                    }
-                if before is not None and before_dt is None:
-                    return {
-                        "error":   f"Could not parse 'before' value: {before!r}",
-                        "success": False,
-                    }
+                after_dt, before_dt, time_notes, problem = _resolve_times(
+                    after, before, _now())
+                if problem:
+                    self.log_tool_outcome("query", False, problem)
+                    return {"error": problem, "success": False}
 
                 # An inverted range is a caller mistake, not an empty result —
                 # say so rather than returning a confident "count": 0.
@@ -413,15 +629,22 @@ class LogQueryHandler(BaseToolHandler):
                                                            match=match)
                 if default_window:
                     range_meta["window"] = default_window
-                if not show_timestamp:
-                    entries = [{k: v for k, v in e.items() if k != "TimeStamp"}
-                               for e in entries]
+                if after_dt:
+                    range_meta["after"] = after_dt.isoformat(sep=" ")
+                if before_dt:
+                    range_meta["before"] = before_dt.isoformat(sep=" ")
+                if time_notes:
+                    range_meta["time_notes"] = time_notes
+                problem = scan_problem(range_meta)
+                if problem:
+                    self.log_tool_outcome("query", False, problem)
+                    return {"success": False, "error": problem, "range": range_meta}
                 result = {
-                    "success":    True,
-                    "count":      len(entries),
-                    "entries":    entries,
-                    "parameters": params,
-                    "range":      range_meta,
+                    "success":      True,
+                    "count":        len(entries),
+                    "entry_format": _entry_format(show_timestamp),
+                    "entries":      [_entry_line(e, show_timestamp) for e in entries],
+                    "range":        range_meta,
                 }
                 self.log_tool_outcome(
                     "query", True,
@@ -440,10 +663,10 @@ class LogQueryHandler(BaseToolHandler):
                 show_timestamp=show_timestamp,
             )
             result = {
-                "success":    True,
-                "count":      len(log_entries),
-                "entries":    log_entries,
-                "parameters": params,
+                "success":      True,
+                "count":        len(log_entries),
+                "entry_format": _entry_format(show_timestamp),
+                "entries":      [_entry_line(e, show_timestamp) for e in log_entries],
             }
             self.log_tool_outcome(
                 "query", True, f"Retrieved {len(log_entries)} log entries",

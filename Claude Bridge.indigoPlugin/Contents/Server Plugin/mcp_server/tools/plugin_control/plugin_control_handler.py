@@ -6,8 +6,10 @@ Provides MCP tools for managing Indigo plugins.
 
 import json
 import logging
+import os
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
@@ -19,22 +21,21 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common import command_check, names, plugin_actions
+from ...common import command_check, names, plugin_actions, restart_watch
 from ...common.exec_lock import MAX_WAIT_SECONDS
 from ...common.indigo_plain import to_plain
 from ...common.text_safety import server_log, short_label
 from ...external_tools.discovery import runs_provider_tools
 from ..base_handler import BaseToolHandler
-from .plugin_scanner import PluginScanner
+from .plugin_scanner import PluginScanner, find_plugin, read_bundle
 
 # Restarting ClaudeBridge from within its own MCP session tears down the very
 # connection serving the request (IWS goes dark for several minutes). Refuse it.
 _OWN_PLUGIN_ID = "com.clives.indigoplugin.claudebridge"
 
-# How much of one prop value the reply echoes back and the event log line
-# shows. The plugin always gets the whole value: this only stops a large one
-# (a 250 KB automation spec, measured 07-12-2026 with Majordomo) coming back
-# in full in the reply and landing in the event log as a 250,000-character line.
+# How much of one prop value the reply echoes back. The plugin always gets the
+# whole value: this only stops a large one (a 250 KB automation spec, measured
+# 07-12-2026 with Majordomo) coming back in full in the reply.
 _ECHO_LIMIT = 200
 
 
@@ -55,52 +56,36 @@ def _echo_value(value: Any) -> Any:
             f"shortened here; the plugin got all of it)")
 
 
-def _log_value(value: Any, secure: frozenset = frozenset()) -> str:
-    """One prop value as the event log line shows it, never longer than the limit and a note.
-
-    The prop's own name is checked by the caller (_is_secret_prop). A
-    credential can also sit inside the value - {"cfg": {"password": ...}} or
-    JSON text holding an apiKey - so the value goes through the same nested
-    masker the device and settings tools use before it is printed. If that
-    check fails, the value is not printed at all.
-    """
-    from ...common import device_props
-    try:
-        value = device_props.mask_tree(value, secure,
-                                       is_secret=device_props.is_secret_action_name)
-    except Exception:                                              # noqa: BLE001
-        return "<not shown: it could not be checked for credentials>"
-    text = repr(value)
-    if len(text) <= _ECHO_LIMIT:
-        return text
-    return f"{text[:_ECHO_LIMIT]}... ({len(text)} characters)"
 
 
-def _is_secret_prop(key: Any) -> bool:
-    """A prop whose value must not be written to the event log: the shared rule
-    for an action's fields, which knows the codes locks use."""
-    from ...common.device_props import is_secret_action_name
-    return is_secret_action_name(key)
-
-
-def _shown_props(props: Any, plugin_id: str) -> Tuple[str, Dict[str, Any]]:
-    """The props of an action as the event log line shows them, and as the
-    reply echoes them, with credentials masked in both. If they cannot be
-    checked, no value is shown."""
+def _props_echo(props: Any, plugin_id: str) -> Dict[str, Any]:
+    """The props of an action as the reply shows them: long ones shortened and
+    credentials masked. If they cannot be checked, no value is shown."""
     from ...common import device_props
     props = props or {}
-    secure = device_props._secure_fields(plugin_id, "Actions.xml")
-    line = ", ".join(
-        f"{short_label(k)}=" + ("***" if str(k) in secure or (
-            _is_secret_prop(k) and not device_props.is_token_count(k, v))
-            else _log_value(v, secure))
-        for k, v in sorted(props.items()))
     try:
-        echo = {k: _echo_value(v) for k, v in
+        return {k: _echo_value(v) for k, v in
                 device_props.redact_action_props(props, plugin_id).items()}
     except Exception:                                              # noqa: BLE001
-        echo = {k: "<not shown: it could not be checked for credentials>" for k in props}
-    return line, echo
+        return {k: "<not shown: it could not be checked for credentials>" for k in props}
+
+
+def _setting_names(props: Optional[Dict[str, Any]]) -> str:
+    """The names of the settings an action was sent, for the event log.
+
+    Never their values: they can hold a message, a private address or a PIN,
+    and any key that may read the event log would see them. The change log
+    keeps the values, for an admin key."""
+    names = sorted(str(k) for k in (props or {}))
+    if not names:
+        return "no settings"
+    shown = ", ".join(short_label(n, 60) for n in names[:30])
+    return f"settings: {shown}" + (f" and {len(names) - 30} more" if len(names) > 30 else "")
+
+
+def _text(value: Any) -> str:
+    """A version or a name from Indigo as text; "" for anything else."""
+    return str(value).strip() if isinstance(value, (str, int, float)) else ""
 
 
 def _shown_reply(returned: Any, plugin_id: str) -> Any:
@@ -119,16 +104,12 @@ def _shown_reply(returned: Any, plugin_id: str) -> Any:
 class PluginControlHandler(BaseToolHandler):
     """Handler for plugin control operations"""
 
-    # Bundle scan cache. Was 60 minutes, which left a freshly installed or
-    # bumped plugin reading "not found" or its old version for up to an hour.
-    # The scan is a directory walk plus one Info.plist per bundle.
-    CACHE_DURATION = 30
-
     def __init__(
         self,
         data_provider: "IndigoDataProvider",
         logger: Optional[logging.Logger] = None,
-        provider_tools: Optional[Callable[[str, str], List[str]]] = None
+        provider_tools: Optional[Callable[[str, str], List[str]]] = None,
+        late_outcome_listener: Optional[Callable[..., None]] = None,
     ):
         """
         Initialize the plugin control handler.
@@ -138,12 +119,18 @@ class PluginControlHandler(BaseToolHandler):
             logger: Logger instance
             provider_tools: (plugin id, action id) -> the plugin-provided tools
                 that run through that action
+            late_outcome_listener: called with tool, call_id, ok, error and
+                seconds when an action whose reply had already gone back as
+                still running comes to its end
         """
         super().__init__(tool_name="plugin_control", logger=logger)
         self.data_provider = data_provider
         self.provider_tools = provider_tools or (lambda plugin_id, action_id: [])
         self.scanner = PluginScanner(logger or self.logger)
-        self._plugin_cache = {}  # {cache_key: (timestamp, data)}
+        self.late_outcome_listener = late_outcome_listener
+        # plugin id -> the last restart asked for here, so get_plugin_status
+        # can say how one that outlasted its wait came out.
+        self._restarts: Dict[str, Dict[str, Any]] = {}
         # plugin id -> the overrun action still blocked inside that plugin
         self._stuck_actions: Dict[str, Dict[str, Any]] = {}
         self._stuck_lock = threading.Lock()
@@ -159,15 +146,39 @@ class PluginControlHandler(BaseToolHandler):
             Dictionary with success status and list of plugins
         """
         try:
-            # Check cache
-            plugins = self._get_cached_plugins(include_disabled)
+            rows: List[Dict[str, Any]] = []
+            not_running, unknown, restart_needed = [], [], []
+            for entry in self._scan_plugins(include_disabled):
+                row = {k: entry.get(k) for k in ("id", "name", "version", "enabled", "path")}
+                state = self._run_state(self._plugin_info(entry["id"]), entry)
+                row["running"] = state["running"]
+                if state["running_from"]:
+                    row["running_version"] = state["running_version"]
+                    row["running_from"] = state["running_from"]
+                if state["running"] is None:
+                    unknown.append(row["name"])
+                elif not state["running"] and row["enabled"]:
+                    not_running.append(row["name"])
+                if state["restart_needed"]:
+                    row["running_version"] = state["running_version"]
+                    row["restart_needed"] = True
+                    restart_needed.append(row["name"])
+                rows.append(row)
 
-            return {
+            reply: Dict[str, Any] = {
                 "success": True,
-                "plugins": plugins,
-                "count": len(plugins),
+                "count": len(rows),
                 "include_disabled": include_disabled,
+                # Enabled, and yet not running: a plugin that is switched off
+                # on purpose is not in here.
+                "not_running": not_running,
             }
+            if unknown:
+                reply["running_not_known"] = unknown
+            if restart_needed:
+                reply["restart_needed"] = restart_needed
+            reply["plugins"] = rows
+            return reply
 
         except Exception as e:
             error_msg = f"Failed to list plugins: {e}"
@@ -186,14 +197,22 @@ class PluginControlHandler(BaseToolHandler):
     # After "Started plugin", how long to keep reading for the errors a
     # startup() that fails straight away logs just behind it.
     RESTART_SETTLE = 0.75
+    # Indigo logs "Started plugin" as startup() begins, and its documents say
+    # isRunning() is true once the plugin is "enabled, initialized, and
+    # running". So "not running" after that line, with no failure logged, is
+    # taken for a startup that is still going on for this long after the
+    # restart was asked for, and for a plugin that is down after that.
+    STARTUP_ALLOWANCE = 60.0
+    # How long get_plugin_status goes on saying how the last restart went.
+    RESTART_REMEMBERED = 600.0
 
     def restart_plugin(self, plugin_id: str, wait_seconds: Any = None) -> Dict[str, Any]:
         """
         Restart an Indigo plugin and, unless wait_seconds is 0, wait for it to
-        come back and report what it logged on the way.
+        come back and say how it went.
 
         Args:
-            plugin_id: Plugin bundle identifier
+            plugin_id: The plugin's bundle id, name or folder name
             wait_seconds: How long to wait for "Started plugin" (default 10,
                 most 20, 0 = do not wait)
 
@@ -207,25 +226,28 @@ class PluginControlHandler(BaseToolHandler):
                     "error": "Indigo module not available",
                 }
 
+            # getPlugin() returns a live-looking object for ANY string, so a
+            # mistyped id used to be reported as "not enabled". Find it among
+            # the installed bundles first, as get_plugin_status does.
+            entry, error = ((None, "") if plugin_id == _OWN_PLUGIN_ID
+                            else self._find_plugin(plugin_id))
+            if error:
+                return {
+                    "success": False,
+                    "error": error,
+                    "suggestion": "Use list_plugins to see the installed bundle ids.",
+                }
+
             # Refuse to restart ourselves — it kills the in-flight MCP session
             # mid-response and blacks out IWS for minutes.
-            if plugin_id == _OWN_PLUGIN_ID:
+            if entry is None or entry["id"] == _OWN_PLUGIN_ID:
                 return {
                     "success": False,
                     "error": ("Refusing to restart ClaudeBridge from within its own MCP "
                               "session — restart it from the Indigo Plugins menu instead."),
                 }
 
-            # getPlugin() returns a live-looking object for ANY string, so a
-            # mistyped id used to be reported as "not enabled". Check the
-            # installed bundles first, as get_plugin_status does.
-            if not self._is_installed(plugin_id):
-                return {
-                    "success": False,
-                    "error": f"Plugin '{plugin_id}' not found",
-                    "suggestion": "Use list_plugins to see the installed bundle ids.",
-                }
-
+            plugin_id = entry["id"]
             if wait_seconds is None:
                 wait = float(self.RESTART_WAIT_DEFAULT)
             else:
@@ -253,27 +275,32 @@ class PluginControlHandler(BaseToolHandler):
             # Restart the plugin (fire-and-forget — plugin.restart() defaults to
             # waitUntilDone=True, which would BLOCK this IWS request thread for the
             # whole stop+start cycle, contradicting the intent. Pass False.)
-            from ...common import restart_watch
             from ..log_query.log_query_handler import _log_root
             log_root = _log_root()
-            position = restart_watch.log_position(log_root)
+            watch: Dict[str, Any] = {
+                "asked": time.monotonic(), "log_root": log_root,
+                "position": restart_watch.log_position(log_root),
+                "path": self._bundle_in_use(plugin, entry)["path"], "names": [], "labels": [],
+            }
+            # The name and version it goes by now, and those of its bundle: an
+            # update can change both, and Indigo's lines quote them.
+            self._note_names(watch, getattr(plugin, "pluginDisplayName", ""),
+                             getattr(plugin, "pluginVersion", ""))
+            self._note_names(watch, entry.get("name"), entry.get("version"))
+            if not watch["names"]:
+                watch["names"].append(plugin_id)
             self.logger.info(f"Restarting plugin: {plugin_id}")
             plugin.restart(waitUntilDone=False)
+            self._restarts[plugin_id] = watch
 
-            # Invalidate plugin cache
-            self._invalidate_cache()
-
-            reply: Dict[str, Any] = {
-                "success": True,
-                "message": f"Plugin '{plugin_id}' restart requested",
-                "plugin_id": plugin_id,
-            }
             if wait <= 0:
-                return reply
-            reply.update(self._watch_restart(
-                log_root, position, getattr(plugin, "pluginDisplayName", "") or plugin_id,
-                wait))
-            return reply
+                return {
+                    "success": True,
+                    "message": (f"Plugin '{plugin_id}' restart requested. get_plugin_status "
+                                f"says how it went."),
+                    "plugin_id": plugin_id,
+                }
+            return self._watch_restart(plugin_id, watch, wait)
 
         except AttributeError as e:
             error_msg = f"Plugin '{plugin_id}' not found: {e}"
@@ -288,43 +315,194 @@ class PluginControlHandler(BaseToolHandler):
             self.logger.error(error_msg, exc_info=True)
             return {"success": False, "error": error_msg}
 
-    def _watch_restart(self, log_root: str, position, display_name: str,
+    @staticmethod
+    def _note_names(watch: Dict[str, Any], name: Any, version: Any) -> None:
+        name, version = _text(name), _text(version)
+        if name and name not in watch["names"]:
+            watch["names"].append(name)
+        if name and version and f"{name} {version}" not in watch["labels"]:
+            watch["labels"].append(f"{name} {version}")
+
+    def _read_restart(self, watch: Dict[str, Any]) -> Dict[str, Any]:
+        """The log since the restart was asked for, read as this plugin's. The
+        bundle is read again each time, so a new name or version put in place
+        in the meantime is recognised."""
+        if watch["path"]:
+            try:
+                now = read_bundle(watch["path"])
+                self._note_names(watch, now["name"], now["version"])
+            except Exception:                                      # noqa: BLE001
+                pass                    # half-copied bundle: the old names stand
+        not_read: List[str] = []
+        entries = restart_watch.read_since(watch["log_root"], watch["position"], not_read=not_read)
+        return {**restart_watch.summarise(entries, watch["names"], watch["labels"]),
+                "not_read": not_read}
+
+    def _watch_restart(self, plugin_id: str, watch: Dict[str, Any],
                        wait: float) -> Dict[str, Any]:
-        """Poll the log until the plugin has started (plus a short settle for
-        startup errors) or the wait runs out, and summarise its lines."""
-        from ...common import restart_watch
-        began = time.monotonic()
-        deadline = began + wait
-        settle_until = None
+        """Poll the log until the restart has come to an end (plus a short
+        settle for what follows close behind) or the wait runs out, ask Indigo
+        whether the plugin is running, and say how it went in few words."""
+        deadline = watch["asked"] + wait
+        settle_until = running = None
         while True:
-            summary = restart_watch.summarise(
-                restart_watch.read_since(log_root, position), display_name)
+            seen = self._read_restart(watch)
             now = time.monotonic()
-            if summary["started"] and settle_until is None:
+            over = seen["ignored"] or seen["stage"] in ("started", "failed")
+            if not over:
+                settle_until = None
+            elif settle_until is None:
                 settle_until = min(deadline, now + self.RESTART_SETTLE)
             if (settle_until is not None and now >= settle_until) or now >= deadline:
-                break
+                running = self._is_running(self._plugin_info(plugin_id))
+                # Started in the log and not running yet: a long startup() has
+                # what is left of the caller's own wait to finish.
+                if running is not False or seen["stage"] != "started" or seen["ignored"] \
+                        or now >= deadline:
+                    break
             time.sleep(0.25)
-        elapsed = round(time.monotonic() - began, 1)
-        out: Dict[str, Any] = {
-            "started":         summary["started"],
-            "running_version": summary["version"],
-            "errors":          summary["errors"],
-            "warnings":        summary["warnings"],
-            "waited_seconds":  elapsed,
-            "log":             summary["log"][-40:],
-        }
-        if summary["started"]:
-            out["message"] = (f"{display_name} restarted"
-                              + (f" as {summary['version']}" if summary["version"] else "")
-                              + (f", logging {summary['errors']} error(s)"
-                                 if summary["errors"] else ""))
-        else:
-            out["message"] = (f"{display_name} had not logged 'Started plugin' after "
-                              f"{elapsed}s. It may still be starting — check "
-                              f"get_plugin_status, or query_event_log with "
-                              f"source='{display_name}'.")
-        return out
+        elapsed = round(time.monotonic() - watch["asked"], 1)
+        stage = self._stage_now(seen, running, elapsed)
+        ok, message = self._restart_verdict(watch, seen, stage, running, elapsed)
+        up = stage == "started" and not seen["ignored"]
+
+        said = "message" if ok else "error"
+        reply: Dict[str, Any] = {"success": ok, "plugin_id": plugin_id, said: message}
+        reply.update(
+            started=up,
+            running_version=seen["version"] if up else None,
+            errors=seen["errors"],
+            warnings=seen["warnings"],
+            waited_seconds=elapsed,
+        )
+        if seen["started"] and not seen["ignored"]:
+            # Only then is it about the new run: until it has started, Indigo
+            # is still answering for the old one.
+            reply["running"] = running
+        if seen["ignored"]:
+            reply["restart_ignored"] = True
+        elif not up:
+            reply["stage"] = stage
+        if seen["crashes"] and not seen["ignored"]:
+            reply["crashes_since_restart"] = seen["crashes"]
+        if seen["startup_error"] and not seen["ignored"]:
+            reply["startup_error"] = seen["startup_error"]
+        for key in ("errors_while_stopping", "warnings_while_stopping"):
+            if seen[key]:
+                reply[key] = seen[key]
+        if up:
+            devices = self._device_health(plugin_id)
+            if devices is None:
+                reply["devices"] = None
+                reply[said] += " Its devices could not be read."
+            else:
+                total, faults = devices
+                reply["devices"] = total
+                reply[said] += (" It has no devices." if not total else
+                                f" It has {total} device{'' if total == 1 else 's'}, "
+                                f"{len(faults) or 'none'} in error.")
+                if faults:
+                    reply["devices_in_error"] = faults[:20]
+        if seen["not_read"]:
+            # What was not read may hold the start line or an error.
+            reply["log_not_read"] = seen["not_read"]
+            for key in ("errors", "warnings", "started"):
+                reply[key] = reply[key] or None
+        clean = (ok and up and not any(e["level"] for e in seen["log"]))
+        if not clean:
+            reply.update(restart_watch.lines_that_matter(seen["log"]))
+        return reply
+
+    @classmethod
+    def _stage_now(cls, seen: Dict[str, Any], running: Any, elapsed: float) -> str:
+        """The stage the log gives, put right by Indigo's own answer: started
+        in the log and yet not running is "starting" while a startup() may
+        still be going on, and "failed" when it has been too long for that."""
+        if seen["stage"] != "started" or running is not False:
+            return seen["stage"]
+        return "starting" if elapsed <= cls.STARTUP_ALLOWANCE else "failed"
+
+    @staticmethod
+    def _restart_verdict(watch: Dict[str, Any], seen: Dict[str, Any], stage: str, running: Any,
+                         elapsed: float, waited: bool = True) -> Tuple[bool, str]:
+        """(whether nothing went wrong, a few sentences on where the restart
+        has got to). `stage` is _stage_now's. Shared by restart_plugin and by
+        get_plugin_status, which did not wait for the start and so cannot say
+        how long it took (waited False)."""
+        name = watch["names"][-1]
+        after = f"{elapsed:g} s"
+        crashes = seen["crashes"]
+        times = "once" if crashes == 1 else f"{crashes} times"
+        if seen["ignored"]:
+            return False, (f"Indigo ignored this restart, because {name} was already stopping "
+                           f"or starting from an earlier one. "
+                           + ("The earlier one has finished since. Restart it again"
+                              if stage == "started" else
+                              "Ask get_plugin_status in 10 seconds. When the earlier one has "
+                              "finished, restart it again")
+                           + " if it must load what you changed.")
+        if seen["not_read"] and stage not in ("started", "failed"):
+            return True, (f"{name} was asked to restart, but the event log could not be read, so "
+                          f"how it went is not known. "
+                          + ("Indigo says it is not running just now. " if running is False else "")
+                          + "Ask get_plugin_status in 10 seconds.")
+        if stage == "failed":
+            why = (f"Indigo's log says: {seen['reason']}." if seen["reason"] else
+                   f"It logged that it had started, but Indigo says it is not running {after} "
+                   f"after the restart was asked for." if seen["stage"] == "started" else
+                   "It started and then stopped again.")
+            return False, (f"{name} did not stay up. {why}"
+                           + (f" It has failed {times} since this restart." if crashes > 1 else ""))
+        if crashes:
+            return False, (f"{name} has failed {times} since this restart, and Indigo "
+                           + ("has started" if stage == "started" else "is starting")
+                           + f" it again. Indigo's log says: {seen['last_crash']}. Ask "
+                             f"get_plugin_status in 30 seconds to see whether it stays up.")
+        if seen["startup_error"] and stage in ("started", "starting"):
+            return False, (f"{name} restarted, but its startup() failed, so it may do nothing "
+                           f"even though Indigo calls it running: {seen['startup_error']}. "
+                           f"Mend that, then restart it again.")
+        if stage == "started":
+            logged = [f"{seen[key]} {word}{'' if seen[key] == 1 else 's'}"
+                      for key, word in (("errors", "error"), ("warnings", "warning")) if seen[key]]
+            return True, (f"{name} restarted"
+                          + (f" as {seen['version']}" if seen["version"] else "")
+                          + (f" in {after}" if waited else "")
+                          + (f", logging {' and '.join(logged)}" if logged else "")
+                          + "."
+                          + (" Indigo could not say whether it is running."
+                             if running is None else ""))
+        if stage == "starting":
+            return True, (f"{name} is still starting after {after}. "
+                          + ("It has logged that it started, but Indigo does not call it running "
+                             "yet. " if seen["stage"] == "started" else "")
+                          + "Do not restart it again; ask get_plugin_status in 5 seconds.")
+        if stage == "stopped":
+            return True, (f"{name} has stopped and has not started again after {after}. Do not "
+                          f"restart it again; ask get_plugin_status in 5 seconds.")
+        if stage == "stopping":
+            return True, (f"{name} is still shutting down after {after}. Do not restart it again; "
+                          f"ask get_plugin_status in 10 seconds.")
+        return True, (f"{name} had not logged anything about a restart after {after}, not even "
+                      f"that it was stopping. Do not restart it again yet; ask "
+                      f"get_plugin_status in 10 seconds.")
+
+    @staticmethod
+    def _device_health(plugin_id: str) -> Optional[Tuple[int, List[Dict[str, Any]]]]:
+        """(how many devices the plugin has, those in error), or None when they
+        could not be read. A device that is switched off is not a fault."""
+        try:
+            total, faults = 0, []
+            for dev in indigo.devices.iter(plugin_id):
+                if getattr(dev, "pluginId", plugin_id) != plugin_id:
+                    continue
+                total += 1
+                error = str(getattr(dev, "errorState", "") or "").strip()
+                if error and getattr(dev, "enabled", True):
+                    faults.append({"id": dev.id, "name": dev.name, "error": error})
+            return total, faults
+        except Exception:                                          # noqa: BLE001
+            return None
 
     @staticmethod
     def _is_a_tool(action_type_id: str, tools: List[str]) -> Dict[str, Any]:
@@ -393,6 +571,11 @@ class PluginControlHandler(BaseToolHandler):
                                   f"plugin_id for an action another plugin declares for "
                                   f"it, or use the built-in device tools."),
                     }
+
+            else:
+                plugin_id, err = self._plugin_id_for_action(plugin_id)
+                if err:
+                    return {"success": False, "error": err}
 
             # Claude Bridge's own actions would run on the plugin that is
             # serving this very request, and with waitUntilDone it would wait
@@ -514,15 +697,11 @@ class PluginControlHandler(BaseToolHandler):
             # ── Dispatch ───────────────────────────────────────────────────
             # Audit trail in the Indigo event log: an action fired by an AI
             # caller must be as visible afterwards as one fired from the UI.
-            target = f" on '{device.name}' ({dev_id})" if device is not None else ""
-            # Values of credential-shaped props are masked: Lock Manager's
-            # Actions.xml has a userPin field, and this line lands in the event
-            # log file on disk, where query_event_log and Log_Error_Watch read it.
-            prop_desc, props_echo = _shown_props(props, plugin_id)
-            server_log(
-                f"execute_device_action: '{action_type_id}'{target} via {plugin_id}"
-                + (f" [{prop_desc}]" if prop_desc else " [no props]")
-            )
+            # The settings are named and their values left out: see _setting_names.
+            target = f" on '{short_label(device.name)}' ({dev_id})" if device is not None else ""
+            action_name = short_label(action_type_id)
+            server_log(f"execute_device_action: '{action_name}'{target} via {plugin_id} "
+                       f"[{_setting_names(props)}]")
 
             kwargs: Dict[str, Any] = {"waitUntilDone": bool(wait_until_done)}
             if dev_id is not None:
@@ -531,7 +710,7 @@ class PluginControlHandler(BaseToolHandler):
                 kwargs["props"] = props
 
             finished, returned, overrun = self._execute_with_deadline(
-                plugin, action_type_id, kwargs, f"{plugin_id}:{action_type_id}{target}",
+                plugin, action_type_id, kwargs, f"{plugin_id}:{action_name}{target}",
                 plugin_id=plugin_id)
             if not finished:
                 return overrun
@@ -542,7 +721,7 @@ class PluginControlHandler(BaseToolHandler):
                 "action_type_id": action_type_id,
                 "device_id": dev_id,
                 "device_name": device.name if device is not None else None,
-                "props_sent": props_echo,
+                "props_sent": _props_echo(props, plugin_id),
                 "wait_until_done": bool(wait_until_done),
                 "validated_against_actions_xml": validated,
                 # Most actions return nothing. A None here means "the plugin's
@@ -629,13 +808,8 @@ class PluginControlHandler(BaseToolHandler):
             return {"success": False,
                     "error": "Pass plugin_id (bundle id or name) or device_id."}
 
-        try:
-            plugins = self._get_cached_plugins(include_disabled=True)
-        except Exception as exc:                                   # noqa: BLE001
-            return {"success": False, "error": f"Could not list installed plugins: {exc}"}
-
         if plugin_id:
-            entry, err = self._match_plugin(plugins, str(plugin_id).strip())
+            entry, err = self._find_plugin(plugin_id)
             if err:
                 return {"success": False, "error": err,
                         "suggestion": "Use list_plugins to see installed plugin ids"}
@@ -643,6 +817,11 @@ class PluginControlHandler(BaseToolHandler):
             # are declared for Indigo's own devices or another plugin's, and
             # each is judged below by its deviceFilter.
         else:
+            try:
+                plugins = self._scan_plugins(include_disabled=True)
+            except Exception as exc:                               # noqa: BLE001
+                return {"success": False,
+                        "error": f"Could not list installed plugins: {exc}"}
             entry = next((p for p in plugins if p["id"] == device.pluginId), None)
             if entry is None:
                 return {"success": False,
@@ -652,7 +831,8 @@ class PluginControlHandler(BaseToolHandler):
 
         pid = entry["id"]
         plugin = indigo.server.getPlugin(pid)
-        running = self._is_running(plugin)
+        state = self._run_state(plugin, entry)
+        running = state["running"]
         try:
             enabled = bool(plugin.isEnabled())
         except Exception:                                          # noqa: BLE001
@@ -667,6 +847,10 @@ class PluginControlHandler(BaseToolHandler):
             "running": running,
         }
         notes: List[str] = []
+        if state["restart_needed"]:
+            reply["running_version"] = state["running_version"]
+            notes.append(self._restart_needed_note(state)
+                         + " The actions below are read from the bundle on disk.")
         if running is False:
             notes.append("The plugin is not running, so execute_device_action will refuse "
                          "these until it is started.")
@@ -675,7 +859,11 @@ class PluginControlHandler(BaseToolHandler):
                          "refuses them, because they would run inside the plugin answering "
                          "the request.")
 
-        declared = plugin_actions.read_plugin_actions(entry.get("path", ""))
+        # The copy that runs is the one an action is sent to. A server that runs
+        # a plugin from elsewhere may keep no Actions.xml there.
+        declared = plugin_actions.read_plugin_actions(self._bundle_in_use(plugin, entry)["path"])
+        if not declared["available"]:
+            declared = plugin_actions.read_plugin_actions(entry.get("path", ""))
         if not declared["available"]:
             if declared["reason"] == "the plugin declares no Actions.xml":
                 reply.update(count=0, actions=[], reason="The plugin declares no actions.")
@@ -759,30 +947,6 @@ class PluginControlHandler(BaseToolHandler):
         reply["notes"] = notes
         return reply
 
-    @staticmethod
-    def _match_plugin(plugins: List[Dict], wanted: str):
-        """Bundle id, or a display name: exact first, then one partial match.
-        Returns (entry, error); two or more partial matches is a refusal."""
-        for p in plugins:
-            if p["id"] == wanted:
-                return p, ""
-        low = wanted.strip().lower()
-        same = ([p for p in plugins if p["id"].lower() == low]
-                or names.called(plugins, wanted))
-        if len(same) == 1:
-            return same[0], ""
-        if same:
-            return None, (f"{len(same)} plugins are called '{wanted}': "
-                          f"{', '.join(sorted(p['id'] for p in same))}. Give the bundle id.")
-        hits = [p for p in plugins if low in str(p.get("name", "")).lower()
-                or low in p["id"].lower()]
-        if len(hits) == 1:
-            return hits[0], ""
-        if hits:
-            listed = ", ".join(sorted(f"{p.get('name')} ({p['id']})" for p in hits))
-            return None, f"'{wanted}' matches several plugins: {listed}. Give the bundle id."
-        return None, f"No installed plugin matches '{wanted}'."
-
     # How long the request thread waits for a plugin action. It is Indigo's
     # web-server thread too, so the same cap as a plugin-provided tool's call
     # (external_tools/dispatch.py) and a long Python run (exec_lock).
@@ -831,6 +995,7 @@ class PluginControlHandler(BaseToolHandler):
         reply). An action still going at the deadline cannot be cancelled: it
         is left to finish, and its outcome is logged when it lands."""
         slot: Dict[str, Any] = {}
+        call_id = f"act-{uuid.uuid4().hex[:12]}"
         handoff = threading.Lock()
         started = time.monotonic()
 
@@ -859,6 +1024,18 @@ class PluginControlHandler(BaseToolHandler):
                                    f"{elapsed:.0f}s, after its reply had gone back")
                 except Exception:             # noqa: BLE001 — never kill the thread
                     pass
+                # The change log has this call down as still running: give it
+                # its end, and drop the cached reads the action may have changed.
+                if self.late_outcome_listener is not None:
+                    try:
+                        failure = slot.get("exception")
+                        self.late_outcome_listener(
+                            tool="execute_device_action", call_id=call_id,
+                            ok=failure is None,
+                            error=None if failure is None else str(failure) or repr(failure),
+                            seconds=time.monotonic() - started)
+                    except Exception as exc:  # noqa: BLE001
+                        self.logger.debug(f"Could not record the end of {label}: {exc}")
 
         worker = threading.Thread(target=_run, name=f"device-action-{action_type_id}",
                                   daemon=True)
@@ -877,15 +1054,17 @@ class PluginControlHandler(BaseToolHandler):
                                 f"{deadline:g}s — replying now so the web server is not held")
             return False, None, {
                 "success": False,
+                "status": "running",
+                "call_id": call_id,
                 "timed_out": True,
                 "still_running": True,
                 "elapsed_seconds": round(time.monotonic() - started, 1),
                 "error": (f"The action did not finish within {deadline:g}s, so Claude Bridge "
                           f"stopped waiting rather than hold Indigo's web server. It may "
                           f"still be running inside the plugin and cannot be cancelled, so "
-                          f"its effect may yet land. Its outcome is written to the Claude "
-                          f"Bridge event log when it finishes; check that, or re-read the "
-                          f"device, before trying again."),
+                          f"its effect may yet land. Its outcome is written to the event "
+                          f"log and to the change log (change_log) when it finishes; check "
+                          f"that, or re-read the device, before trying again."),
             }
         if "exception" in slot:
             raise slot["exception"]
@@ -914,7 +1093,7 @@ class PluginControlHandler(BaseToolHandler):
         Get detailed plugin status.
 
         Args:
-            plugin_id: Plugin bundle identifier
+            plugin_id: The plugin's bundle id, name or folder name
             include_prefs: Also return the plugin's saved settings, with
                 credential values hidden (common/plugin_prefs.py)
 
@@ -934,38 +1113,48 @@ class PluginControlHandler(BaseToolHandler):
             # displayName "Unknown" — indistinguishable from a plugin that really
             # is installed and disabled. Same check the old get_plugin_by_id gained in
             # v2.10.1; this sibling was missed.
-            installed = None
-            try:
-                for p in self._get_cached_plugins(include_disabled=True):
-                    if p["id"] == plugin_id:
-                        installed = p
-                        break
-            except Exception:
-                installed = None
-
-            if installed is None:
+            installed, error = self._find_plugin(plugin_id)
+            if error:
                 return {
                     "success": False,
-                    "error": f"Plugin '{plugin_id}' not found",
+                    "error": error,
                     "suggestion": "Use list_plugins to see the installed bundle ids.",
                 }
+            plugin_id = installed["id"]
 
             # Get plugin from Indigo API
             plugin = indigo.server.getPlugin(plugin_id)
+            state = self._run_state(plugin, installed)
 
             # Extract status information
             status = {
                 "id": plugin_id,
                 "enabled": plugin.isEnabled(),
-                # enabled only says it SHOULD run; a plugin that died in
-                # startup() is still enabled. This is the field that answers
-                # "did the restart work" (2.27.3).
-                "running": self._is_running(plugin),
+                # enabled only says it SHOULD run, and running that its process
+                # is up. A plugin whose startup() failed is still both (measured
+                # on Indigo 2026.1): last_restart reads the log for that.
+                "running": state["running"],
                 "displayName": getattr(plugin, "pluginDisplayName", "Unknown"),
+                # `version` is the bundle on disk, as it always was here; the
+                # code that is running can be older until a restart.
                 "version": installed.get("version", "Unknown"),
+                "running_version": state["running_version"],
+                "restart_needed": state["restart_needed"],
                 "path": installed.get("path", "Unknown"),
             }
             status["name"] = installed.get("name", status["displayName"])
+            notes = []
+            if state["running_from"]:
+                status["running_from"] = state["running_from"]
+                notes.append("This server runs the plugin from another folder (running_from); "
+                             "version and path are those of the copy in Plugins.")
+            if state["restart_needed"]:
+                notes.append(self._restart_needed_note(state))
+            if notes:
+                status["note"] = " ".join(notes)
+            restart = self._last_restart(plugin_id, state["running"], status["enabled"])
+            if restart:
+                status["last_restart"] = restart
 
             reply: Dict[str, Any] = {"success": True, "status": status}
             if include_prefs:
@@ -1008,45 +1197,133 @@ class PluginControlHandler(BaseToolHandler):
         except Exception:
             return None
 
-    def _is_installed(self, plugin_id: str) -> bool:
+    @staticmethod
+    def _plugin_info(plugin_id: str) -> Any:
+        """Indigo's answer about a plugin as it is now (the object is a
+        snapshot, so ask each time), or None when it gives none."""
         try:
-            return any(p["id"] == plugin_id
-                       for p in self._get_cached_plugins(include_disabled=True))
-        except Exception:
-            return True   # cannot tell: let Indigo's own call decide
+            return indigo.server.getPlugin(plugin_id)
+        except Exception:                                          # noqa: BLE001
+            return None
 
-    # Private methods for caching
+    @classmethod
+    def _run_state(cls, plugin: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """running (None when unknown), the version that is running, and
+        whether the bundle a restart would load is a different one.
+        restart_needed is None when either version is not known, and
+        running_from is "" unless the plugin runs from another folder than the
+        installed bundle's."""
+        running = cls._is_running(plugin)
+        in_use = cls._bundle_in_use(plugin, entry)
+        try:
+            loaded = _text(plugin.pluginVersion) if running else ""
+        except Exception:                                          # noqa: BLE001
+            loaded = ""
+        disk = _text(in_use["version"])
+        disk = "" if disk == "Unknown" else disk
+        if running is False:
+            needed: Optional[bool] = False
+        else:
+            needed = (loaded != disk) if loaded and disk else None
+        return {"running": running, "running_version": loaded or None,
+                "restart_needed": needed, "version_on_disk": disk,
+                "running_from": in_use["path"] if in_use["elsewhere"] and running else ""}
 
-    def _get_cached_plugins(self, include_disabled: bool) -> List[Dict]:
-        """
-        Get plugins from cache or scan file system.
+    @staticmethod
+    def _bundle_in_use(plugin: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """The path and version of the bundle a restart loads: the installed
+        one, unless the server says it runs the plugin from another folder.
+        Comparing that running copy with the one in Plugins asked for a restart
+        that would change nothing."""
+        path = entry.get("path") or ""
+        used = _text(getattr(plugin, "pluginFolderPath", ""))
+        if not used or not path or os.path.realpath(used) == os.path.realpath(path):
+            return {"path": path, "version": entry.get("version"), "elsewhere": False}
+        try:
+            version = read_bundle(used)["version"]
+        except Exception:                                          # noqa: BLE001
+            version = ""
+        return {"path": used, "version": version, "elsewhere": True}
 
-        Args:
-            include_disabled: Whether to include disabled plugins
+    @staticmethod
+    def _restart_needed_note(state: Dict[str, Any]) -> str:
+        return (f"Version {state['running_version']} is running and {state['version_on_disk']} is "
+                f"on disk: it needs a restart to load it.")
 
-        Returns:
-            List of plugin dictionaries
-        """
-        cache_key = f"plugins_{include_disabled}"
+    def _last_restart(self, plugin_id: str, running: Any,
+                      enabled: Any) -> Optional[Dict[str, Any]]:
+        """How the last restart asked for here has gone, while it is recent,
+        with what the plugin has logged and how often it has died since."""
+        watch = self._restarts.get(plugin_id)
+        if watch is None:
+            return None
+        ago = time.monotonic() - watch["asked"]
+        if ago > self.RESTART_REMEMBERED:
+            self._restarts.pop(plugin_id, None)
+            return None
+        try:
+            seen = self._read_restart(watch)
+        except Exception:                                          # noqa: BLE001
+            return {"asked_seconds_ago": round(ago),
+                    "message": "The event log could not be read to see how it went."}
+        stage = self._stage_now(seen, running, ago)
+        out: Dict[str, Any] = {"asked_seconds_ago": round(ago), "stage": stage}
+        if seen["ignored"]:
+            out["restart_ignored"] = True
+        else:
+            out.update(errors=seen["errors"], warnings=seen["warnings"])
+            if seen["not_read"]:
+                out.update(errors=seen["errors"] or None, warnings=seen["warnings"] or None,
+                           log_not_read=seen["not_read"])
+            if seen["crashes"]:
+                out["crashes_since_restart"] = seen["crashes"]
+            if seen["startup_error"]:
+                out["startup_error"] = seen["startup_error"]
+        if not enabled:
+            # Only an enabled plugin can be restarted, so this came after it.
+            out["stage"] = "switched off"
+            out["message"] = f"{watch['names'][-1]} has been switched off since this restart."
+        elif stage != "started" or seen["ignored"] or seen["errors"] or seen["warnings"] \
+                or seen["crashes"] or seen["not_read"]:
+            out["message"] = self._restart_verdict(watch, seen, stage, running, round(ago),
+                                                   waited=False)[1]
+            if seen["errors"] or seen["warnings"]:
+                out["message"] += (f" query_event_log with source '{watch['names'][-1]}' and level "
+                                   f"'warnings' shows what it logged.")
+        return out
 
-        # Check cache
-        if cache_key in self._plugin_cache:
-            timestamp, data = self._plugin_cache[cache_key]
-            age = time.time() - timestamp
+    def _find_plugin(self, wanted: Any, partial: bool = True) -> Tuple[Optional[Dict], str]:
+        """(the installed plugin meant, "") or (None, why): find_plugin over a
+        fresh look at both plugin folders. When the folders cannot be read,
+        Indigo is asked about the id instead, so that is never "not found"."""
+        try:
+            plugins = self._scan_plugins(include_disabled=True)
+            why = "" if plugins else "no plugin was found in Indigo's folders"
+        except Exception as exc:                                   # noqa: BLE001
+            plugins, why = [], str(exc)
+        if not why:
+            return find_plugin(plugins, wanted, partial=partial)
+        plugin = self._plugin_info(str(wanted).strip())
+        path = _text(getattr(plugin, "pluginFolderPath", ""))
+        if not path:
+            return None, (f"Could not look '{wanted}' up, because the installed plugins could "
+                          f"not be read ({why}).")
+        return {"id": str(wanted).strip(), "name": _text(getattr(plugin, "pluginDisplayName", "")),
+                "version": "Unknown", "path": path}, ""
 
-            if age < self.CACHE_DURATION:
-                self.logger.debug(f"Using cached plugin list (age: {age:.1f}s)")
-                return data
-            else:
-                self.logger.debug("Plugin cache expired, rescanning file system")
-
-        # Cache miss or expired - scan file system
-        data = self._scan_plugins(include_disabled)
-
-        # Store in cache
-        self._plugin_cache[cache_key] = (time.time(), data)
-
-        return data
+    def _plugin_id_for_action(self, plugin_id: Any) -> Tuple[str, str]:
+        """(bundle id, "") for execute_device_action's plugin_id, which may be a
+        name. Exact names only, since this drives hardware. Something that
+        fits no plugin goes back unchanged, for the caller's own check."""
+        text = str(plugin_id).strip()
+        if text.lower() == _OWN_PLUGIN_ID:
+            return _OWN_PLUGIN_ID, ""
+        if _text(getattr(self._plugin_info(text), "pluginFolderPath", "")):
+            return text, ""
+        entry, error = self._find_plugin(text, partial=False)
+        if entry:
+            return entry["id"], ""
+        return text, error if "matches several" in error else ""
 
     def _scan_plugins(self, include_disabled: bool) -> List[Dict]:
         """
@@ -1063,9 +1340,3 @@ class PluginControlHandler(BaseToolHandler):
 
         install_path = indigo.server.getInstallFolderPath()
         return self.scanner.scan_plugins(install_path, include_disabled)
-
-    def _invalidate_cache(self):
-        """Invalidate all plugin caches."""
-        if self._plugin_cache:
-            self.logger.debug("Plugin cache invalidated due to restart operation")
-            self._plugin_cache.clear()

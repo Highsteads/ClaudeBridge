@@ -7,7 +7,7 @@ Provides configuration health checks and housekeeping analysis:
   - find_low_battery      : devices with battery level below threshold
   - find_stale_devices    : devices with no state change in N days
   - audit_variables       : variables with empty/null values or no script references
-  - dependency_map        : everything that references a given device or variable
+  - find_conflicts        : duplicate names, shared addresses, scripts naming deleted ids
 """
 
 import logging
@@ -26,11 +26,17 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common.battery import LOW_BATTERY_RULE_ALL, low_battery_devices
+from ...common.device_errors import brief as _brief, could_not_read, errors_among
+from ...common.battery import LOW_BATTERY_RULE_ALL, ZERO_NOTE, battery_sweep
+from ...common.indigo_plain import deps_to_plain
 from ...common.script_refs import (
+    LiveIds,
+    judge,
+    possible_lines,
     scripts_dirs as _scripts_dirs,
     iter_script_files as _iter_script_files,
     scan_scripts_for_ids as _scan_scripts_for_ids,
+    sort_ids,
 )
 
 
@@ -41,18 +47,12 @@ def _safe_len(collection) -> Optional[int]:
         return None
 
 
-def _exists_directly(iid: int) -> bool:
-    """True when Indigo has a device or variable with this id, asked directly.
-    Iterating indigo.devices skips a device whose config was never saved
-    (measured on Indigo 2025.2, 26-08-2026), so a script
-    naming one was reported as an orphaned reference."""
-    for coll in (indigo.devices, indigo.variables):
-        try:
-            if iid in coll:
-                return True
-        except Exception:
-            pass
-    return False
+def _never_changed(ts) -> bool:
+    """True for the date Indigo keeps for a device that has never changed: its
+    clock starts at 1 January 2000, so a stored nought reads as that day."""
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return ts < 1009843200          # 1 January 2002, as a Unix time
+    return getattr(ts, "year", 9999) <= 2001
 
 
 def _days_since(ts) -> Optional[float]:
@@ -107,9 +107,12 @@ class AuditHandler(BaseToolHandler):
         """
         self.log_incoming_request("audit_home", {})
         try:
-            errors     = self._collect_device_errors()
+            no_error_state: List[Dict[str, Any]] = []
+            no_last_change: List[Dict[str, Any]] = []
+            errors     = self._collect_device_errors(no_error_state)
             batteries  = self._collect_low_battery(threshold=20)
-            stale      = self._collect_stale_devices(days=7)
+            stale      = self._collect_stale_devices(7, no_last_change)
+            doubtful   = self._collect_doubtful_batteries()
 
             # Variables with empty or "null" values.
             # "false" is NOT one of them: every boolean flag in the estate sits
@@ -138,14 +141,19 @@ class AuditHandler(BaseToolHandler):
                     disabled_schedules.append({"id": s.id, "name": s.name})
 
             # Script count (across both Indigo script folders)
-            script_count = sum(1 for _name, _content in _iter_script_files(_scripts_dirs()))
+            unreadable: List[str] = []
+            folders      = _scripts_dirs()
+            script_count = (sum(1 for _ in _iter_script_files(folders, unreadable))
+                            + len(unreadable)) if folders else None
 
             result = {
                 "success": True,
                 "summary": {
                     "devices_in_error":    len(errors),
                     "low_battery_devices": len(batteries),
+                    "battery_reported_zero": len(doubtful["zero"]),
                     "stale_devices_7d":    len(stale),
+                    "never_changed":       sum(1 for d in stale if d.get("never_changed")),
                     "empty_variables":     len(empty_vars),
                     "disabled_triggers":   len(disabled_triggers),
                     "disabled_schedules":  len(disabled_schedules),
@@ -162,11 +170,21 @@ class AuditHandler(BaseToolHandler):
                 "devices_in_error":   errors[:20],
                 "low_battery":        batteries[:20],
                 "low_battery_rule":   LOW_BATTERY_RULE_ALL,
+                "battery_reported_zero": doubtful["zero"][:20],
                 "stale_devices":      stale[:20],
                 "empty_variables":    empty_vars[:20],
                 "disabled_triggers":  disabled_triggers[:20],
                 "disabled_schedules": disabled_schedules[:20],
             }
+            # Devices each check had to pass over, so a short list is not read
+            # as a clean bill of health.
+            passed_over = could_not_read(
+                {"error_state": no_error_state, "last_changed": no_last_change,
+                 "battery": doubtful["unusable"]}, 20)
+            if passed_over:
+                result["could_not_read"] = passed_over
+            if not folders:
+                result["scripts_note"] = "No Indigo script folder was found."
             self.log_tool_outcome("audit_home", True, "Home audit complete")
             return result
         except Exception as exc:
@@ -180,42 +198,43 @@ class AuditHandler(BaseToolHandler):
         """Return all devices currently in error or offline state."""
         self.log_incoming_request("find_devices_in_error", {})
         try:
-            errors = self._collect_device_errors()
+            skipped: List[Dict[str, Any]] = []
+            errors = self._collect_device_errors(skipped)
             result = {
                 "success": True,
                 "count":   len(errors),
                 "devices": errors,
             }
+            if skipped:
+                result["could_not_read"] = skipped
+                result["note"] = (f"The error state of {len(skipped)} device(s) could not be "
+                                  f"read, so they are neither in error nor clear of it.")
             self.log_tool_outcome("find_devices_in_error", True,
                                   f"{len(errors)} devices in error")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "find_devices_in_error")
 
-    def _collect_device_errors(self) -> List[Dict[str, Any]]:
-        errors = []
-        for did in indigo.devices:
-            dev = indigo.devices[did]
-            try:
-                err = dev.errorState
-            except AttributeError:
-                err = None
-            if err:
-                errors.append({
-                    "id":         dev.id,
-                    "name":       dev.name,
-                    "error":      str(err),
-                    "plugin_id":  dev.pluginId,
-                    "enabled":    dev.enabled,
-                })
-        return errors
+    def _collect_device_errors(self, skipped: Optional[list] = None) -> List[Dict[str, Any]]:
+        """Devices in error; one whose error state cannot be read goes in `skipped`."""
+        errors, not_read = errors_among(indigo.devices[did] for did in indigo.devices)
+        if skipped is not None:
+            skipped += [_brief(dev) for dev in not_read]
+        return [{
+            "id":         dev.id,
+            "name":       dev.name,
+            "error":      err,
+            "plugin_id":  dev.pluginId,
+            "enabled":    dev.enabled,
+        } for dev, err in errors]
 
     # ────────────────────────────────────────────────────────────────────────
     # find_low_battery
     # ────────────────────────────────────────────────────────────────────────
 
     def find_low_battery(self, threshold: int = 20) -> Dict[str, Any]:
-        """Return devices with a batteryLevel state below the given threshold (%)."""
+        """Return devices whose battery reads at or below the threshold (%), and
+        apart from them the ones that report 0% or a figure that means nothing."""
         self.log_incoming_request("find_low_battery", {"threshold": threshold})
         try:
             try:
@@ -233,6 +252,17 @@ class AuditHandler(BaseToolHandler):
                 "devices":   low,
                 "rule":      LOW_BATTERY_RULE_ALL,
             }
+            doubtful = self._collect_doubtful_batteries()
+            result["reported_zero_count"] = len(doubtful["zero"])
+            if doubtful["zero"]:
+                result["reported_zero"]      = doubtful["zero"]
+                result["reported_zero_note"] = (
+                    f"{ZERO_NOTE[0].upper()}{ZERO_NOTE[1:]}. Which it is cannot be told from "
+                    f"here: look at when the device last reported.")
+            if doubtful["unusable"]:
+                result["unusable_reading"]      = doubtful["unusable"]
+                result["unusable_reading_note"] = ("The battery figure could not be read, or is "
+                                                   "not a percentage.")
             self.log_tool_outcome("find_low_battery", True,
                                   f"{len(low)} devices below {threshold}%")
             return result
@@ -249,7 +279,14 @@ class AuditHandler(BaseToolHandler):
             "battery_pct":  pct,
             "plugin_id":    dev.pluginId,
             "enabled":      bool(getattr(dev, "enabled", True)),
-        } for dev, pct in low_battery_devices(devices, threshold, include_disabled=True)]
+        } for dev, pct in battery_sweep(devices, threshold, include_disabled=True)["low"]]
+
+    def _collect_doubtful_batteries(self) -> Dict[str, List[Dict[str, Any]]]:
+        """{"zero": [...], "unusable": [...]}: the devices the low-battery list
+        leaves out although it cannot say their batteries are well."""
+        devices = (indigo.devices[did] for did in indigo.devices)
+        sweep = battery_sweep(devices, 0, include_disabled=True)
+        return {key: [_brief(dev) for dev in sweep[key]] for key in ("zero", "unusable")}
 
     # ────────────────────────────────────────────────────────────────────────
     # find_stale_devices
@@ -269,28 +306,53 @@ class AuditHandler(BaseToolHandler):
                     f"find_stale_devices: non-numeric days {days!r}; using 7"
                 )
                 days = 7
-            stale = self._collect_stale_devices(days)
+            skipped: List[Dict[str, Any]] = []
+            stale = self._collect_stale_devices(days, skipped)
             result = {
                 "success":   True,
                 "threshold_days": days,
                 "count":     len(stale),
+                "never_changed_count": sum(1 for d in stale if d.get("never_changed")),
                 "devices":   stale,
             }
+            if skipped:
+                result["could_not_read"] = skipped
+                result["note"] = (f"When {len(skipped)} device(s) last changed could not be "
+                                  f"read, so they may be stale too.")
             self.log_tool_outcome("find_stale_devices", True,
                                   f"{len(stale)} devices stale > {days}d")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "find_stale_devices")
 
-    def _collect_stale_devices(self, days: int = 7) -> List[Dict[str, Any]]:
-        stale = []
+    def _collect_stale_devices(self, days: int = 7,
+                               skipped: Optional[list] = None) -> List[Dict[str, Any]]:
+        """Longest unchanged first, then the devices with no change on record.
+        One whose last change cannot be read goes in `skipped`."""
+        stale, never = [], []
         for did in indigo.devices:
             dev = indigo.devices[did]
             if not dev.enabled:
                 continue
-            lc = getattr(dev, "lastChanged", None)
+            try:
+                lc = dev.lastChanged
+            except Exception:
+                lc = None
+            if _never_changed(lc):
+                never.append({
+                    "id":           dev.id,
+                    "name":         dev.name,
+                    "days_since_change": None,
+                    "last_changed": None,
+                    "never_changed": True,
+                    "plugin_id":    dev.pluginId,
+                })
+                continue
             age = _days_since(lc)
-            if age is not None and age > days:
+            if age is None:
+                if skipped is not None:
+                    skipped.append(_brief(dev))
+            elif age > days:
                 stale.append({
                     "id":           dev.id,
                     "name":         dev.name,
@@ -299,7 +361,7 @@ class AuditHandler(BaseToolHandler):
                     "plugin_id":    dev.pluginId,
                 })
         stale.sort(key=lambda x: x["days_since_change"], reverse=True)
-        return stale
+        return stale + never
 
     # ────────────────────────────────────────────────────────────────────────
     # audit_variables
@@ -330,7 +392,9 @@ class AuditHandler(BaseToolHandler):
             script_dirs = _scripts_dirs()
             id_map      = _scan_scripts_for_ids(script_dirs)
             # One corpus for name-based detection (read each file once).
-            corpus = "\n".join(content for _name, content in _iter_script_files(script_dirs))
+            not_read: List[str] = []
+            corpus = "\n".join(content for _name, content
+                               in _iter_script_files(script_dirs, not_read))
             # ...and one token set over it. The per-variable `\b<name>\b` regex
             # rescanned the ENTIRE corpus once per variable — O(variables ×
             # corpus), seconds of frozen dispatch thread on a large estate. Indigo
@@ -341,10 +405,12 @@ class AuditHandler(BaseToolHandler):
 
             unused      = []
             problematic = []
+            total = failed = 0
 
             for vid in indigo.variables:
                 v   = indigo.variables[vid]
                 val = str(v.value).strip().lower()
+                total += 1
 
                 in_scripts = id_map.get(v.id, [])
                 if not v.name:
@@ -358,19 +424,26 @@ class AuditHandler(BaseToolHandler):
 
                 # Authoritative reverse-dependency check (the data behind Indigo's
                 # own "used by…" delete warning).
-                dep_categories: List[str] = []
-                dep_check_failed = False
+                # Only the question to Indigo is inside the try: a mistake of our
+                # own in there once looked like a failed check for every variable,
+                # and the list was always empty.
                 try:
-                    deps = self._deps_to_dict(indigo.variable.getDependencies(v.id))
-                    dep_categories = [c for c, items in deps.items() if items]
-                except Exception:
+                    deps = indigo.variable.getDependencies(v.id)
+                    if deps is None:
+                        raise ValueError("no answer")
+                except Exception as exc:
                     # Fail CLOSED: if we couldn't determine dependencies, do NOT
                     # imply the variable is unreferenced — flagging a referenced
                     # var as a deletion candidate is the dangerous direction.
-                    dep_check_failed = True
+                    self.logger.debug(f"[audit]: getDependencies({v.id}) failed: {exc}")
+                    failed += 1
+                    dep_check_failed, linked = True, False
+                else:
+                    dep_check_failed = False
+                    linked = any(deps_to_plain(deps).values())
 
                 if (not in_scripts and not name_ref
-                        and not dep_categories and not dep_check_failed):
+                        and not linked and not dep_check_failed):
                     unused.append({
                         "id":    v.id,
                         "name":  v.name,
@@ -387,19 +460,35 @@ class AuditHandler(BaseToolHandler):
 
             result = {
                 "success":              True,
-                "total_variables":      len(list(indigo.variables)),
-                "unreferenced_count":   len(unused),
+                "total_variables":      total,
+                # Null, not 0, when Indigo could not be asked about any of them.
+                "unreferenced_count":   None if total and failed == total else len(unused),
+                "dependency_check_failed": failed,
                 "problematic_count":    len(problematic),
                 "note": (
                     "'unreferenced' = no reference found by ID OR name in either "
                     "script folder (Scripts + Python Scripts) AND no getDependencies "
                     "link. This is a CANDIDATE list, NOT 'safe to delete' — a plugin "
-                    "that hard-codes the ID in its own source cannot be detected here. "
+                    "that hard-codes the ID in its own source, or holds %%v:ID%% in its "
+                    "settings, cannot be detected here. "
                     "Always re-check (e.g. find_automation_references) immediately before deleting."
                 ),
                 "unreferenced": unused,
                 "problematic":  problematic,
             }
+            gaps = []
+            if failed:
+                gaps.append(f"Indigo could not say what uses {failed} of the {total} "
+                            f"variables, so none of those is listed")
+            if not script_dirs:
+                gaps.append("no Indigo script folder was found, so scripts were not searched")
+            if not_read:
+                result["scripts_not_read"] = not_read
+                gaps.append(f"{len(not_read)} script(s) could not be read, so a listed variable "
+                            f"may be used there")
+            if gaps:
+                text = "; ".join(gaps)
+                result["not_checked"] = f"{text[0].upper()}{text[1:]}."
             self.log_tool_outcome("audit_variables", True,
                                   f"{len(unused)} candidate-unreferenced, {len(problematic)} problematic")
             return result
@@ -424,17 +513,15 @@ class AuditHandler(BaseToolHandler):
 
         Automation conflicts:
           - Triggers with duplicate names
-          - Python scripts referencing IDs that belong to no device or variable
-            (orphaned references — the device/variable was likely deleted)
+          - Python scripts naming IDs that nothing in Indigo has any more
+            (orphaned references — the device or automation was likely deleted)
           - Multiple scripts writing to the same variable ID via updateValue()
             (potential race condition)
         """
         self.log_incoming_request("find_conflicts", {})
         try:
-            # ── Collect all device IDs / variable IDs ─────────────────────
-            all_dev_ids = {indigo.devices[d].id for d in indigo.devices}
-            all_var_ids = {indigo.variables[v].id for v in indigo.variables}
-            all_known   = all_dev_ids | all_var_ids
+            # ── Collect the ids Indigo has ────────────────────────────────
+            live = LiveIds(indigo)
 
             # ── Device: duplicate names ────────────────────────────────────
             name_map: Dict[str, List] = {}
@@ -486,55 +573,38 @@ class AuditHandler(BaseToolHandler):
             # ── Script analysis (across BOTH Indigo script folders) ────────
             script_dirs = _scripts_dirs()
 
-            # Orphaned-ref detection deliberately uses a NARROW, context-aware
-            # scan rather than the broad 8-12 digit scan used elsewhere: an
-            # 8-12 digit literal on its own is just as likely to be a phone
-            # number, epoch, port or magic constant as an Indigo ID. Only count
-            # a numeric literal as an entity reference when it appears inside an
-            # Indigo entity-access pattern (indigo.devices[N], indigo.variables[N],
-            # devices[N], variables[N], device(N), variable(N) and the
-            # getDependencies/by-id helper forms).
-            ref_pat = re.compile(
-                r"(?:indigo\.)?(?:devices|variables|device|variable)"
-                r"(?:\s*\[\s*|\s*\(\s*|_by_id\s*\(\s*)(\d{6,12})\b"
-            )
-            # Also catch the dominant method-call idiom the pattern above misses:
-            # indigo.device.turnOn(123), indigo.variable.updateValue(456, ...),
-            # indigo.device.getDependencies(789) — the id is the first call arg.
-            ref_pat_method = re.compile(
-                r"indigo\.(?:device|variable)\.\w+\(\s*(\d{6,12})\b"
-            )
-            # Write conflicts: multiple scripts calling updateValue(SAME_VAR_ID)
-            write_pat = re.compile(r"updateValue\s*\(\s*(\d{8,12})\s*[,)]")
+            # One pass over the script folders, and one rule for which numbers
+            # are ids (script_refs.ids_in_script), shared with the
+            # orphaned_scripts audit.
+            unreadable: List[str] = []
+            files  = list(_iter_script_files(script_dirs, unreadable))
+            sorted_ids = sort_ids(files)
+            not_judged = unreadable + [s["script"] for s in sorted_ids["not_judged"]]
 
-            ctx_id_map: Dict[int, List[str]] = {}
+            # Write conflicts: multiple scripts calling updateValue(SAME_VAR_ID)
+            write_pat = re.compile(r"updateValue\s*\(\s*(\d{6,12})\s*[,)]")
+            var_ids   = live.by_collection.get("variables", set())
             write_map: Dict[int, List[str]] = {}
-            # ONE pass over the script folders. This used to walk and re-read
-            # every .py in both folders twice — once here, once for the write
-            # scan below — on the single dispatch thread, for no benefit.
-            for name, content in _iter_script_files(script_dirs):
-                for pat in (ref_pat, ref_pat_method):
-                    for m in pat.findall(content):
-                        iid = int(m)
-                        ctx_id_map.setdefault(iid, [])
-                        if name not in ctx_id_map[iid]:
-                            ctx_id_map[iid].append(name)
+            for name, content in files:
                 for m in write_pat.findall(content):
                     iid = int(m)
-                    if iid in all_var_ids:
+                    if iid in var_ids:
                         write_map.setdefault(iid, [])
                         if name not in write_map[iid]:
                             write_map[iid].append(name)
 
-            # Orphaned: context-qualified IDs in scripts that aren't any device
-            # or variable.
+            gone, not_known = judge(sorted_ids["ids"], live)
             orphaned_refs = [
-                {"id": iid, "scripts": scripts,
-                 "note": "ID referenced via an Indigo entity accessor in scripts "
-                         "but no matching device or variable"}
-                for iid, scripts in ctx_id_map.items()
-                if iid not in all_known and not _exists_directly(iid)
+                {"id": iid, "scripts": sorted_ids["ids"][iid],
+                 "note": "Used as an id in scripts, but no device, variable, action group, "
+                         "trigger or schedule has it"}
+                for iid in sorted(gone)
             ]
+            # Numbers that may be ids are listed by line and not counted.
+            possible_refs = [{"script": name, "lines": lines}
+                             for name, numbers in sorted(sorted_ids["possible"].items())
+                             if (lines := possible_lines(numbers, live))]
+            could_judge = bool(script_dirs) and not live.not_read and not not_known
 
             write_conflicts = []
             for var_id, scripts in write_map.items():
@@ -561,8 +631,10 @@ class AuditHandler(BaseToolHandler):
                     "duplicate_device_names":   len(duplicate_names),
                     "shared_device_addresses":  len(shared_addresses),
                     "duplicate_trigger_names":  len(duplicate_trigger_names),
-                    "orphaned_script_refs":     len(orphaned_refs),
-                    "variable_write_conflicts": len(write_conflicts),
+                    "orphaned_script_refs":     len(orphaned_refs) if could_judge else None,
+                    "variable_write_conflicts": (
+                        len(write_conflicts) if script_dirs and "variables" in live.by_collection
+                        else None),
                     "total_conflicts":          total_conflicts,
                 },
                 "device_conflicts": {
@@ -572,9 +644,19 @@ class AuditHandler(BaseToolHandler):
                 "automation_conflicts": {
                     "duplicate_trigger_names":  duplicate_trigger_names[:20],
                     "orphaned_script_refs":     orphaned_refs[:30],
+                    "possible_script_refs":     possible_refs[:30],
                     "variable_write_conflicts": write_conflicts[:20],
                 },
             }
+            if not script_dirs:
+                result["scripts_note"] = "No Indigo script folder was found, so no script " \
+                                         "was checked."
+            if not_judged:
+                result["scripts_not_judged"] = not_judged
+            if live.not_read:
+                result["collections_not_read"] = live.not_read
+            if not_known:
+                result["ids_not_judged"] = sorted(not_known)
             self.log_tool_outcome("find_conflicts", True,
                                   f"{total_conflicts} potential conflicts found")
             return result

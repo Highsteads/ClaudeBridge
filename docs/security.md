@@ -447,8 +447,11 @@ states:
   including the source of any embedded script. A credential in a plugin step's settings is
   [hidden](#credentials-in-replies). One typed into a script is not, except that a key without
   admin has the known credential values blanked.
-- **The event log.** `query_event_log`, `investigate_event` and the recent-log resource return
-  the event log, which can hold whatever a plugin or script chose to write to it.
+- **The event log.** `query_event_log`, `investigate_event`, `explain_device_changes` and the
+  recent-log resource return the event log, which can hold whatever a plugin or script chose to
+  write to it. `investigate_event` and `explain_device_changes` also say when one of Claude
+  Bridge's own commands made a change: the tool and the time, and what was asked for except when
+  the call needed admin.
 - **Device and variable history.** `device_history` and `variable_history` read the SQL
   Logger's history database, including the history of a variable that has since been deleted.
   With a PostgreSQL SQL Logger they log in to that database. They take the login from the SQL
@@ -458,11 +461,12 @@ states:
   refuses any write, cancels a statement that runs past 15 seconds, and each reply says which source
   gave the login. The login needs only permission to read the history tables.
 
-For a key **without admin**, the script text, the embedded automation scripts and the event log
-lines have every credential value Claude Bridge knows about replaced with a marker such as
+For a key **without admin**, the script text, the embedded automation scripts, the event log
+lines and the replies of `audit` have every credential value Claude Bridge knows about replaced with a marker such as
 `[redacted IWS_API_KEY]`: the same values it removes from failure output (see
 [Running code](#running-code)). If those values cannot be read, the reply is withheld rather than
-sent unredacted. An admin key sees the text as it is. A secret Claude Bridge does not know about,
+sent unredacted. A search of the event log looks in the blanked text for such a key, so guessing
+at a secret a piece at a time finds nothing. An admin key sees the text as it is. A secret Claude Bridge does not know about,
 typed straight into a script, is not caught, so keep secrets in `IndigoSecrets.py`.
 
 The `/health` address shows the configured key names, their scopes, recent tool calls and the
@@ -476,7 +480,8 @@ token, a password — bear in mind that a read-only Claude Bridge token can read
 any Indigo script or control page can. Keep genuine secrets in `IndigoSecrets.py` rather than in
 a variable, and don't hand a read token to anyone you wouldn't trust with those values. (Claude
 Bridge no longer writes a variable's full value into the event log either — long values are
-shortened in the log line, though they're still returned to the caller as normal.)
+shortened in the log line, though they're still returned to the caller as normal. For a plugin
+action, the event log line gives the names of its settings and none of their values.)
 
 ## Web pages cannot use it
 
@@ -499,7 +504,9 @@ re-resolve between the two. And every message carries an HMAC-SHA256 signature o
 subscription key, so your receiver can be certain it came from your system. The three webhook
 tools are admin scope. `examples/webhook_receiver.py` verifies the signature and prints each event, and
 `examples/webhook_pushover_relay.py` turns one into a Pushover alert that works even if Indigo's
-own notifications are stuck. A webhook host with several addresses is tried address by address,
+own notifications are stuck, and says so when Pushover could not take it, so the alert is held and
+sent later. If you use a copy of it from before version 1.1, replace the copy: the older one answered
+200 whatever Pushover said, and wrote its log only after several thousand characters. A webhook host with several addresses is tried address by address,
 every one of them checked against the firewall.
 
 For many receivers (Slack, Discord, IFTTT) the path or query of the URL is itself the password, so
@@ -561,7 +568,22 @@ Five failed messages in a row switch the webhook off, and the Event Log says so 
 to try again and at what time, or switched off and why. Held messages live in memory, so a plugin
 restart or **Reload** loses them, with a line in the Event Log saying how many. Once the receiver
 has answered with a status, that is the answer: a reply that is slow to finish never makes the
-plugin send twice. A message can still arrive more than once, up to eight times, if the receiver
-acts on it and then answers late or with an error, so a receiver should answer first and act
-afterwards, and ignore an `event_id` it has seen. The webhooks take turns, so a receiver
-that does not answer holds up the others for one try, 15 seconds at most.
+plugin send twice. The webhooks take turns, so a receiver that does not answer holds up the others
+for one try, 15 seconds at most.
+
+### What a receiver of your own should answer
+
+Check the signature, do the work, and answer within ten seconds with how it went. The answer decides
+whether an alert is kept, so do not answer 200 before the message is safe.
+
+| Answer | It means | What Claude Bridge does |
+|---|---|---|
+| 200 | I have it, or I had it already | Finished with the message |
+| 503 | Not now, and I have done nothing with it | Holds it and tries again, for a day |
+| 500 | Something went wrong and I may have acted on it | Sends it eight times at most |
+| 400, 401, 404 and the like | Never send this again | Drops the message and counts a failure |
+
+The same message can arrive more than once, if you acted on it and your answer came late or was
+lost. Remember each `event_id` you have finished with, answer 200 when it comes again, and do
+nothing more. The `timestamp` in the message is when it happened, which may be hours ago if it was
+held, so say so if you pass it on. `examples/webhook_pushover_relay.py` does all of this.

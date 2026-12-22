@@ -53,7 +53,7 @@ class IndigoJSONEncoder(json.JSONEncoder):
             # subclasses, so they used to fall through to the __dict__ branch
             # below and serialise to {} — losing the whole payload SILENTLY.
             # That trap has been fixed one call site at a time (v2.10.0's
-            # _deps_to_plain, v2.18.0's to_plain); handling it here makes
+            # deps_to_plain, v2.18.0's to_plain); handling it here makes
             # safe_json_dumps correct by construction, so the next tool to
             # return a nested indigo container cannot quietly regress.
             from .indigo_plain import to_plain
