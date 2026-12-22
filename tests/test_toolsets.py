@@ -115,7 +115,7 @@ def test_device_control_refuses_an_ambiguous_name():
     ctx = _ctx(devices=[{"id": 1, "name": "Hall Lamp Left", "relevance_score": 1.0},
                         {"id": 2, "name": "Hall Lamp Right", "relevance_score": 1.0}])
     out = call_tool(ctx, "device_control", device="hall lamp", action="off")
-    assert out["success"] is False and "matches 2 devices" in out["error"]
+    assert out["success"] is False and "fits 2 devices" in out["error"]
     assert [c["id"] for c in out["candidates"]] == [1, 2]
     _nothing_called(ctx)
 
@@ -323,7 +323,7 @@ def test_set_enabled_routes_and_keeps_the_timing(kind, enabled, method):
     ctx = _ctx()
     call_tool(ctx, "set_enabled", kind=kind, id=3, enabled=enabled, duration_seconds=1800)
     assert _only_call(ctx.schedule_control_handler) == (
-        method, (3,), {"delay_seconds": None, "duration_seconds": 1800})
+        method, (3,), {"delay_seconds": 0, "duration_seconds": 1800})
 
 
 @pytest.mark.parametrize("kind", ["trigger", "schedule", "action_group"])

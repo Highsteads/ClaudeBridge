@@ -9,11 +9,12 @@
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..common import device_capabilities
+from ..common import device_capabilities, names
 from ..common.paging import paged_reply, paging_args
 from ..common.state_filter import (REGEX_MAX_COUNT, REGEX_MAX_PATTERN, REGEX_MAX_VALUE,
                                   check_conditions)
 from ..common.indigo_device_types import DeviceTypeResolver, IndigoDeviceType, IndigoEntityType
+from ..common.arg_coercion import whole_number, whole_seconds
 from ..registry import tool
 from ..tools.device_control.color_names import parse_color
 from ._schema import (DELAY, DEVICE, DURATION, bad_choice, boolean, coerce_bool, enum,
@@ -46,15 +47,15 @@ def enrich_device_capabilities(device):
 def device_group(device_id) -> Optional[List[Dict[str, Any]]]:
     """Every device in this one's Indigo group, itself included (a
     multi-endpoint Z-Wave node, a camera's detection sensors), oldest — the
-    group's root — first. None when the device stands alone or the group
-    cannot be read."""
+    group's root — first. Empty when the device stands alone, None when the
+    group cannot be read."""
     try:
         import indigo
         ids = list(indigo.device.getGroupList(int(device_id)))
     except Exception:
         return None
     if len(ids) < 2:
-        return None
+        return []
     members = []
     for member in ids:
         try:
@@ -108,12 +109,15 @@ def present_device(device: Any, detail: Optional[str]) -> Any:
         group = device_group(device["id"])
         if group:
             device["group"] = group
+        elif group is None:
+            device["group_note"] = "Claude Bridge could not read this device's group."
     return device if detail == "full" else compact_device(device)
 
 
-# The lowest score that means every word of the name was found in the device's
-# name: 1.0 for the whole phrase, 0.95 for all the words in any order. Anything
-# lower is a spelling-similarity or synonym guess, and a guess never switches a
+# The lowest score that means every word of the name is a whole word of the
+# device's name, with each number after the same word (common/words.py): 1.0 for
+# the whole phrase, 0.95 for all the words in any order. Anything lower is a
+# plural, part-word, look-alike or synonym guess, and a guess never switches a
 # device — asking for a "Landing Two" that does not exist must not switch
 # "Landing One" because the two names look alike.
 _CONTROL_MIN_SCORE = 0.95
@@ -135,10 +139,10 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
                  "score": d.get("relevance_score")} for d in items[:5]]
 
     def _named(items):
-        return ", ".join(f"'{d.get('name')}' (ID {d.get('id')})" for d in items[:3])
+        more = f" and {len(items) - 3} more" if len(items) > 3 else ""
+        return ", ".join(f"'{d.get('name')}' (ID {d.get('id')})" for d in items[:3]) + more
 
-    wanted = (name or "").strip().lower()
-    exact = [d for d in devices if str(d.get("name", "")).strip().lower() == wanted]
+    exact = names.called(devices, name or "")
     if len(exact) == 1:
         return exact[0], None
     if not exact:
@@ -151,8 +155,8 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
         exact = folded
     if len(exact) > 1:
         return None, {"success": False,
-                      "error": f"{len(exact)} devices are called '{name}'; "
-                               f"use the device id instead",
+                      "error": f"{names.shared_name(exact, name, 'device')}. Nothing was "
+                               f"switched; use the device id instead.",
                       "candidates": _cands(exact)}
     confident = [d for d in devices if (d.get("relevance_score") or 0) >= 0.5]
     if len(confident) == 1:
@@ -178,10 +182,18 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
                                f"switched. The nearest: {_named(devices)}.",
                       "suggestions": [d.get("name") for d in devices[:3]],
                       "candidates": _cands(devices)}
+    full = [d for d in confident if (d.get("relevance_score") or 0) >= _CONTROL_MIN_SCORE
+            and not d.get("partial_match")]
+    if len(full) == 1:
+        others = [d for d in confident if d is not full[0]]
+        why = (f"No device is called '{name}'. {_named(full)} has every word of it, but "
+               f"{_named(others)} {'is' if len(others) == 1 else 'are'} close")
+    elif full:
+        why = f"'{name}' fits {len(full)} devices: {_named(full)}"
+    else:
+        why = f"No device is called '{name}'. The nearest are {_named(confident)}"
     return None, {"success": False,
-                  "error": f"'{name}' matches {len(confident)} devices; nothing "
-                           f"was switched. Use the full name or the device id. The "
-                           f"nearest: {_named(confident)}.",
+                  "error": f"{why}. Nothing was switched. Use the full name or the device id.",
                   "candidates": _cands(confident)}
 
 
@@ -235,8 +247,9 @@ def resolve_device(ctx, device) -> Tuple[Optional[int], Dict[str, Any], Optional
             return int(device), {}, None
         return None, {}, refuse(f"device id must be a whole number, got {device!r}")
     text = str(device).strip()
-    if text.lstrip("-").isdigit():
-        return int(text), {}, None
+    device_id = names.as_id(text, signed=True)
+    if device_id is not None:
+        return device_id, {}, None
     # A fixed top_k: without it, words in the NAME ("one", "all", "list"...)
     # set the result count, and "Landing One" came back as one hit that could
     # be "Landing One Nightlight" instead of the device called exactly that.
@@ -334,7 +347,8 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
         if invalid:
             return refuse(f"Invalid entity types: {invalid} | "
                           f"Valid types: {IndigoEntityType.get_all_types()}", query=query)
-    ctx.logger.info(f"[search_entities]: query: '{query}', device_types: {device_types}, "
+    # The search refuses a very long query; the log need not carry it either.
+    ctx.logger.info(f"[search_entities]: query: '{str(query)[:names.MAX_QUERY]}', device_types: {device_types}, "
                     f"entity_types: {entity_types}, state_filter: {state_filter}")
     return ctx.search_handler.search(query, device_types, entity_types, state_filter,
                                      detail=detail)
@@ -488,9 +502,10 @@ def get_device_by_id(ctx, device_id, detail=None):
 
 @tool("get_device_by_name", scope="read",
       description=("Find a device by name and return its full state in one round trip. Tries "
-                   "exact match, then case-insensitive, then partial match. Returns all device "
+                   "the exact name, then without case, then whole words of one device's name. "
+                   "Returns all device "
                    "states, properties, and current values, like get_device_by_id."),
-      properties={"name": string("Device name (exact, partial, or case-insensitive)"),
+      properties={"name": string("Device name, or whole words from it"),
                   "detail": _ONE_DEVICE_DETAIL},
       required=["name"])
 def get_device_by_name(ctx, name, detail=None):
@@ -570,7 +585,9 @@ _ACTION_ARGS = {
       action_scopes={"reset_energy": "admin"},
       description=(
           "Control one device, by id or by name. action: on / off (optional delay, and "
-          "duration to revert automatically — 'fan on for 10 minutes' is duration=600), "
+          "duration to turn it to the opposite after a time: 'fan on for 10 minutes' is "
+          "duration=600; a later plain on or off does not cancel that timer, "
+          "remove_delayed_actions does), "
           "toggle, brightness (value 0-100), brighten / dim (value = percentage points, "
           "more than 0), "
           "color (a 'color' hex code or CSS name such as 'dodgerblue', or red/green/blue "
@@ -579,7 +596,8 @@ _ACTION_ARGS = {
           "the kWh total — the old total is returned but cannot be restored). A name must "
           "match exactly or match one device confidently, otherwise nothing is switched and "
           "the candidates come back. Switching a lock this way is locking or unlocking it, so "
-          "it needs the admin scope, as lock_control does."),
+          "it needs the admin scope, as lock_control does. A disabled device, one whose "
+          "plugin is stopped, or on/off for a sensor is refused and nothing is sent."),
       properties={
           "device": DEVICE,
           "action": enum(_DEVICE_ACTIONS, "What to do"),
@@ -620,6 +638,11 @@ def device_control(ctx, device, action, value=None, color=None, red=None, green=
             return refuse(f"device_control: {action} needs a positive value in percentage "
                           f"points, got {value!r} — use {other} to go the other way")
 
+    try:
+        delay, duration = whole_seconds(delay, "delay"), whole_seconds(duration, "duration")
+    except ValueError as bad:
+        return refuse(f"device_control: {bad}")
+
     device_id, match, refusal = resolve_device(ctx, device)
     if refusal:
         return refusal
@@ -627,9 +650,9 @@ def device_control(ctx, device, action, value=None, color=None, red=None, green=
     dc = ctx.device_control_handler
     ext = ctx.extended_tools_handler
     if action == "on":
-        result = dc.turn_on(device_id, delay=delay or 0, duration=duration or 0)
+        result = dc.turn_on(device_id, delay=delay, duration=duration)
     elif action == "off":
-        result = dc.turn_off(device_id, delay=delay or 0, duration=duration or 0)
+        result = dc.turn_off(device_id, delay=delay, duration=duration)
     elif action == "toggle":
         # Indigo decides the direction. The search snapshot is rebuilt on a 300 s
         # interval, so deciding here could invert the command for five minutes.
@@ -732,7 +755,11 @@ def thermostat_control(ctx, device, heat_setpoint=None, cool_setpoint=None, heat
                                 "error": f"{key} failed: {_error_text(result)}",
                                 "done": done[:-1], "failed": done[-1],
                                 "not_attempted": [k for k, _ in steps[i + 1:]]}, match)
-    return _with_match({"success": True, "device_id": device_id, "done": done}, match)
+    reply = {"success": True, "device_id": device_id, "done": done}
+    results = [step["result"] for step in done]
+    if all(isinstance(r, dict) and "confirmed" in r for r in results):
+        reply["confirmed"] = all(r["confirmed"] for r in results)
+    return _with_match(reply, match)
 
 
 @tool("speed_control", scope="write", invalidates={"device"}, actuates="device",
@@ -744,8 +771,8 @@ def thermostat_control(ctx, device, heat_setpoint=None, cool_setpoint=None, heat
       properties={
           "device": DEVICE,
           "level": number("Speed level 0-100"),
-          "index": number("Speed index, 0 up to the device's speedIndexCount minus one"),
-          "step": number("+1 for one index faster, -1 for one slower"),
+          "index": integer("Speed index, 0 up to the device's speedIndexCount minus one"),
+          "step": integer("+1 for one index faster, -1 for one slower"),
       },
       required=["device"])
 def speed_control(ctx, device, level=None, index=None, step=None):
@@ -753,6 +780,11 @@ def speed_control(ctx, device, level=None, index=None, step=None):
     if len(given) != 1:
         return refuse("speed_control: give exactly one of level, index or step"
                       + (f" — got {', '.join(given)}" if given else ""))
+    try:
+        index = None if index is None else whole_number(index, "index")
+        step = None if step is None else whole_number(step, "step")
+    except ValueError as bad:
+        return refuse(f"speed_control: {bad}")
     if step is not None and step not in (1, -1):
         return refuse(f"speed_control: step must be +1 or -1, got {step!r}")
     device_id, match, refusal = resolve_device(ctx, device)
@@ -775,11 +807,13 @@ _SPRINKLER_ACTIONS = ("run", "stop", "pause", "resume", "next_zone", "previous_z
 
 @tool("sprinkler_control", scope="write", invalidates={"device"}, actuates="device",
       description=("Drive a sprinkler device: run the programme, stop, pause, resume, "
-                   "next_zone, previous_zone, or set_zone with zone (1-based)."),
+                   "next_zone, previous_zone, or set_zone with zone (1-based). confirmed says "
+                   "whether the device read back as asked; it is left out where the device "
+                   "does not show it, and the note says so."),
       properties={
           "device": DEVICE,
           "action": enum(_SPRINKLER_ACTIONS, "What to do"),
-          "zone": number("Zone number, 1 up to the device's zone count (set_zone only)"),
+          "zone": integer("Zone number, 1 up to the device's zone count (set_zone only)"),
       },
       required=["device", "action"])
 def sprinkler_control(ctx, device, action, zone=None):
@@ -791,6 +825,10 @@ def sprinkler_control(ctx, device, action, zone=None):
         return stray
     if action == "set_zone" and zone is None:
         return refuse("sprinkler_control: set_zone needs zone")
+    try:
+        zone = None if zone is None else whole_number(zone, "zone")
+    except ValueError as bad:
+        return refuse(f"sprinkler_control: {bad}")
     device_id, match, refusal = resolve_device(ctx, device)
     if refusal:
         return refusal
@@ -848,7 +886,7 @@ def lock_control(ctx, device, action):
       description=("Enable or disable a device's communication. NOT the same as on/off — this "
                    "controls whether Indigo polls/listens to the device at all."),
       properties={
-          "device_id": id_or_name("The device ID"),
+          "device_id": id_or_name("The device's id or exact name"),
           "value": boolean("True to enable, False to disable (default True)"),
           "enable": boolean("Alias of value — the name callers naturally reach for"),
       },
@@ -862,21 +900,21 @@ def enable_device(ctx, device_id, value=None, enable=None):
 
 @tool("rename_device", scope="write", invalidates={"device"}, refresh_search=True,
       description="Rename a device.",
-      properties={"device_id": id_or_name("The device ID"),
+      properties={"device_id": id_or_name("The device's id or exact name"),
                   "new_name": string("New device name")},
       required=["device_id", "new_name"])
 def rename_device(ctx, device_id, new_name):
     return ctx.extended_tools_handler.rename_device(device_id, new_name)
 
 
-@tool("delete_device", scope="admin", invalidates={"device"}, refresh_search=True,
+@tool("delete_device", scope="admin", refresh_search=True,
+      invalidates={"device", "trigger", "schedule", "action_group"},
       destructive=True,
-      description=("Permanently delete a device. Destructive — cannot be undone. Indigo also "
-                   "deletes every trigger that watches the device, and any trigger, schedule "
-                   "or action group that acts on it or tests it. A refusal for want of "
-                   "confirm names the watching triggers; the reply lists in also_deleted "
-                   "every automation that went with it."),
-      properties={"device_id": id_or_name("Device ID")},
+      description=("Permanently delete a device. Destructive — cannot be undone. Other devices "
+                   "in its group stay. Triggers, schedules and action groups that use it go "
+                   "too, or lose a step: the refusal that asks for confirm=true names them, "
+                   "and the reply lists in also_deleted what went."),
+      properties={"device_id": id_or_name("The device's id or exact name")},
       required=["device_id"])
 def delete_device(ctx, device_id):
     return ctx.extended_tools_handler.delete_device(device_id)

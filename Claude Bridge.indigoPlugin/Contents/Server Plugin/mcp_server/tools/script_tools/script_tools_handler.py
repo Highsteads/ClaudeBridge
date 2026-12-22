@@ -30,7 +30,7 @@ import stat as _stat
 import sys
 import tempfile
 import traceback as _traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import Counter
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -42,6 +42,7 @@ except ImportError:
 from ...client_setup import PROXY_NAME, scripts_dir_for
 from ...common import exec_lock
 from ...common.output_clip import clip_into
+from ...common.text_safety import server_log
 from ..base_handler import BaseToolHandler, CallerError
 from typing import TYPE_CHECKING
 
@@ -50,7 +51,10 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
 from ...common.log_levels import resolve as resolve_level
 
 BACKUP_DIR_NAME = "_backups"
+# A backup goes only when it is neither one of the newest five nor from the
+# last 30 days. By count alone, six quick edits pushed out the last good copy.
 MAX_BACKUPS_PER_SCRIPT = 5
+KEEP_BACKUP_DAYS = 30
 NEW_SCRIPT_MODE = 0o644
 
 
@@ -62,7 +66,7 @@ def _backup_name_re(stem: str) -> "re.Pattern":
     'foo' would sweep up 'foo.bar' backups)."""
     # Case-blind, like the disk (APFS): backups written under two spellings
     # of one script's name are one script's backups (finding 90).
-    return re.compile(r"^" + re.escape(stem) + r"\.\d{8}_\d{6}(?:_\d+)?\.py$", re.IGNORECASE)
+    return re.compile(r"^" + re.escape(stem) + r"\.(\d{8}_\d{6}(?:_\d+)?)\.py$", re.IGNORECASE)
 
 
 def _script_stem(name: str) -> str:
@@ -220,6 +224,10 @@ class ProtectedScriptError(CallerError):
             f"archive or run it. It is rewritten every time the plugin starts.")
 
 
+class ScriptFolderError(CallerError):
+    """A script name with a folder part the script tools do not reach."""
+
+
 def _deployed_proxy_path() -> str:
     """Where client_setup deploys the proxy: <PA base>/Scripts/indigo_mcp_proxy.py."""
     return str(scripts_dir_for(indigo.server.getInstallFolderPath()) / PROXY_NAME)
@@ -245,26 +253,67 @@ def is_protected_script(path: str) -> bool:
         return False
 
 
-def _resolve(name: str) -> str:
+def _same_folder(a: str, b: str) -> bool:
+    """Whether two paths are one folder. By identity where both exist, as the
+    disk is usually case-blind and either path may go through a link."""
+    try:
+        return os.path.realpath(a) == os.path.realpath(b) or os.path.samefile(a, b)
+    except (OSError, ValueError):       # not there, or no path at all (a zero byte)
+        return False
+
+
+def _split_name(name: str) -> Tuple[str, str]:
+    """A caller's script name as (folder part, file name). "./x.py" has no
+    folder part: a dot names no folder."""
+    folder, base = os.path.split((name or "").strip())
+    if not folder.startswith("/") and all(part in ("", ".") for part in folder.split("/")):
+        folder = ""
+    return folder, base
+
+
+def _folder_for(folder: str, name: str, allow_backups: bool = False) -> str:
+    """The script folder that the folder part of a caller's script name means.
+
+    "Python Scripts/x.py", "Scripts/x.py" and a full path to either are fine.
+    Any other folder is refused by name. It used to be dropped, so a script
+    asked for in one place was read, overwritten or run in another."""
+    pa_base = os.path.dirname(indigo.server.getInstallFolderPath())
+    scripts_dirs = _all_scripts_dirs() or [_scripts_dir()]
+    accepted = list(scripts_dirs)
+    if allow_backups:
+        accepted.append(_backup_dir())
+    wanted = os.path.join(pa_base, folder)      # a full path is left as it is
+    if folder.rstrip("/") == BACKUP_DIR_NAME:
+        wanted = _backup_dir()
+    for known in accepted:
+        if _same_folder(wanted, known):
+            return known
+    raise ScriptFolderError(
+        f"'{name}' is in the folder '{folder}', and the script tools only reach a file "
+        f"directly inside {' or '.join(repr(d) for d in accepted)}. Nothing was done. "
+        f"Give the script's name on its own, or with one of those folders.")
+
+
+def _resolve(name: str, allow_backups: bool = False) -> str:
     """
     Return full path for a script name (adds .py if missing).
 
-    The client-supplied name is forced to a flat basename so it can never
-    traverse out of the script folders ('../../etc/foo', an absolute path, or a
-    nested subdir all collapse to the leaf name), and the resolved real path is
-    asserted to live inside one of the allowed folders as belt-and-braces
-    (catches a symlink pointing outside). Searches Python Scripts first, then
-    Scripts; falls back to the primary folder for new file paths.
+    A name on its own is looked for in Python Scripts first, then Scripts, and
+    falls back to the primary folder for a new file. A name with a folder part
+    must mean a file directly inside one of those folders (_folder_for), or
+    inside _backups when allow_backups is set; it is never tried under its bare
+    file name instead. Either way the real path is asserted to live inside an
+    allowed folder, which catches a symlink pointing outside.
     """
-    # Strip directory components — defends against path traversal and
-    # absolute-path injection from the MCP client.
-    name = os.path.basename((name or "").strip())
-    if not name or name in (".", ".."):
+    folder, name = _split_name(name)
+    if not name or name in (".", "..") or "\0" in name:
         raise ValueError("Invalid script name")
     if not name.endswith(".py"):
         name = name + ".py"
     if is_protected_script(name):
         raise ProtectedScriptError(name)
+    if folder:
+        return _resolve_in(folder, name, allow_backups)
 
     allowed = [os.path.realpath(d) for d in (_all_scripts_dirs() + [_scripts_dir()])]
 
@@ -285,6 +334,21 @@ def _resolve(name: str) -> str:
     if is_protected_script(target):
         raise ProtectedScriptError(name)
     return target
+
+
+def _resolve_in(folder: str, name: str, allow_backups: bool) -> str:
+    """The path of a script named together with its folder."""
+    home = _folder_for(folder, os.path.join(folder, name), allow_backups)
+    path = os.path.join(home, _on_disk_name(home, name))
+    # A backup of the proxy would hold the access key as the proxy does.
+    if is_protected_script(path) or \
+            name.casefold().startswith(PROXY_NAME.casefold()[:-3] + "."):
+        raise ProtectedScriptError(name)
+    if not _same_folder(os.path.dirname(os.path.realpath(path)), home):
+        raise ScriptFolderError(f"'{name}' in '{home}' is a link that leads to another "
+                                f"folder, so the script tools leave it alone. Nothing was "
+                                f"done.")
+    return path
 
 
 def _on_disk_name(folder: str, name: str) -> str:
@@ -317,10 +381,31 @@ def _content_problem(content: Any) -> Optional[str]:
     return None
 
 
+def _holds_already(path: str, content: str) -> bool:
+    """Whether the file is byte for byte what `content` would be written as.
+    A file that cannot be read counts as different, so the write goes on."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read() == content.encode("utf-8")
+    except OSError:
+        return False
+
+
+def _backup_time(stamp: str) -> Optional[datetime]:
+    """When a backup was taken, from the time in its name. The file's own date
+    is the script's, copied with it. None for a name that holds no real time,
+    and such a file is never removed."""
+    try:
+        return datetime.strptime(stamp[:15], "%Y%m%d_%H%M%S")
+    except ValueError:
+        return None
+
+
 def _make_backup(script_path: str) -> Optional[str]:
     """
     Copy script_path to _backups/<name>.YYYYMMDD_HHMMSS.py.
-    Prunes oldest backups beyond MAX_BACKUPS_PER_SCRIPT.
+    Then removes backups that are both past the newest MAX_BACKUPS_PER_SCRIPT
+    and more than KEEP_BACKUP_DAYS old.
     Returns backup path or None on failure.
     """
     backup_dir = _backup_dir()
@@ -346,13 +431,16 @@ def _make_backup(script_path: str) -> Optional[str]:
     try:
         ts_re = _backup_name_re(stem)
         backups = sorted(
-            [e.path for e in os.scandir(backup_dir) if ts_re.match(e.name)],
-        )
-        while len(backups) > MAX_BACKUPS_PER_SCRIPT:
-            try:
-                os.remove(backups.pop(0))
-            except OSError:
-                break
+            ((ts_re.match(e.name).group(1), e.path) for e in os.scandir(backup_dir)
+             if ts_re.match(e.name)), reverse=True)
+        oldest_kept = datetime.now() - timedelta(days=KEEP_BACKUP_DAYS)
+        for stamp, path in backups[MAX_BACKUPS_PER_SCRIPT:]:
+            taken = _backup_time(stamp)
+            if taken is not None and taken < oldest_kept:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -377,12 +465,15 @@ class ScriptToolsHandler(BaseToolHandler):
         self.data_provider = data_provider
 
     def handle_exception(self, e: Exception, context: str = "") -> dict:
-        """As the base class, but a refusal to touch the deployed proxy is
-        marked, so the dispatcher's error scrub for write_script still lets the
-        caller see why (the text is the plugin's own, never file content)."""
+        """As the base class, but a refusal to touch the deployed proxy, or a
+        folder out of reach, is marked, so the dispatcher's error scrub for
+        write_script still lets the caller see why (the text is the plugin's
+        own, never file content)."""
         result = super().handle_exception(e, context)
         if isinstance(e, ProtectedScriptError):
             result["protected_script"] = True
+        elif isinstance(e, ScriptFolderError):
+            result["argument_refused"] = True
         return result
 
     # ────────────────────────────────────────────────────────────────────────
@@ -393,7 +484,7 @@ class ScriptToolsHandler(BaseToolHandler):
         """Return the full content of a Python script by name."""
         self.log_incoming_request("read_script", {"name": name})
         try:
-            path = _resolve(name)
+            path = _resolve(name, allow_backups=True)
             if not os.path.isfile(path):
                 return {"success": False,
                         "error": f"Script '{name}' not found at {path}"}
@@ -423,7 +514,8 @@ class ScriptToolsHandler(BaseToolHandler):
     def write_script(self, name: str, content: str) -> Dict[str, Any]:
         """
         Overwrite an existing script with new content.
-        A timestamped backup is created in _backups/ before writing.
+        A timestamped backup is created in _backups/ before writing. When the
+        new content is what the file holds already, neither is done.
         Fails if the script does not already exist — write_script(create=true) makes new ones.
         """
         self.log_incoming_request("write_script", {"name": name})
@@ -436,6 +528,14 @@ class ScriptToolsHandler(BaseToolHandler):
                 return {"success": False,
                         "error": (f"Script '{name}' does not exist. To create a new "
                                   f"script, call write_script with create=true.")}
+
+            if _holds_already(path, content):
+                message = (f"'{path}' already holds exactly this text, so nothing was "
+                           f"written and no backup was taken.")
+                self.log_tool_outcome("write_script", True, message)
+                return {"success": True, "name": os.path.basename(path), "path": path,
+                        "lines": content.count("\n") + 1, "unchanged": True,
+                        "message": message}
 
             # Refuse to overwrite a live script if the pre-write backup failed —
             # the whole point of the auto-backup is to make this reversible. A
@@ -657,8 +757,10 @@ class ScriptToolsHandler(BaseToolHandler):
                 failed = error_msg is not None
                 result = {"success": not failed,
                           "name": os.path.basename(path), "path": path}
-                clip_into(result, "stdout", captured_out.getvalue(), 4000, failed=failed)
-                clip_into(result, "stderr", captured_err.getvalue(), 2000, failed=failed)
+                clip_into(result, "stdout", captured_out.getvalue(), 4000,
+                          failed=failed, total=captured_out.total)
+                clip_into(result, "stderr", captured_err.getvalue(), 2000,
+                          failed=failed, total=captured_err.total)
                 if error_msg:
                     result["error"] = error_msg
                     clip_into(result, "traceback", tb_text, 4000, keep="tail", failed=True)
@@ -690,9 +792,14 @@ class ScriptToolsHandler(BaseToolHandler):
         Write a message to the Indigo on-screen event log.
 
         Level can be: INFO (default), WARNING, ERROR, DEBUG.
-        The message appears immediately in the Indigo Log Viewer.
+        The message appears immediately in the Indigo Log Viewer, as one entry:
+        lines after the first are indented (common/text_safety.one_entry).
         """
         self.log_incoming_request("log_message", {"message": message, "level": level})
+        if not isinstance(message, str):
+            return {"success": False,
+                    "error": (f"message must be text (a string), got {type(message).__name__}. "
+                              f"Nothing was logged.")}
         # An unknown level used to be logged at Info and echoed back as if
         # honoured, and a number raised (finding 87). Refuse both by name.
         if level is None:
@@ -712,9 +819,9 @@ class ScriptToolsHandler(BaseToolHandler):
             # echoed back as honoured while the log line was actually Info.
             level_int = resolve_level(level_upper)
             if level_int >= logging.ERROR:
-                indigo.server.log(message, level=level_int, isError=True)
+                server_log(message, level=level_int, isError=True)
             else:
-                indigo.server.log(message, level=level_int)
+                server_log(message, level=level_int)
             result = {"success": True, "message": message, "level": level_upper}
             self.log_tool_outcome("log_message", True, f"Logged [{level_upper}] {message[:60]}")
             return result
@@ -731,6 +838,9 @@ class ScriptToolsHandler(BaseToolHandler):
         try:
             if is_protected_script(_script_stem(name) + ".py"):
                 raise ProtectedScriptError(name)
+            folder, _base = _split_name(name)
+            if folder:
+                _folder_for(folder, name)       # refuses any but a script folder
             backup_dir = _backup_dir()
             ts_re      = _backup_name_re(_script_stem(name))
 

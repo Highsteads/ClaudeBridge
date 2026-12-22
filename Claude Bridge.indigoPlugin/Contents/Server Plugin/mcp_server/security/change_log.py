@@ -55,16 +55,23 @@ admin calls without their arguments or error text (withhold_admin_args).
 import json
 import os
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from ..common.device_props import is_token_count, mask_text
+from ..common.text_safety import whole_text
 from .egress_guard import display_url
 from .secret_redactor import SecretRedactor, is_credential_name
 
 FILE_PREFIX = "changes-"
 FILE_SUFFIX = ".jsonl"
+# The months this log writes. Any other changes-*.jsonl in the folder (a copy
+# somebody kept) is not part of it: it would be read as extra entries, or
+# sorted as the newest month.
+_MONTH_FILE_RE = re.compile(r"^changes-\d{4}-(?:0[1-9]|1[0-2])\.jsonl$")
 MAX_STRING_CHARS = 64 * 1024        # a whole script or block of Python fits
 MAX_ERROR_CHARS = 500
 QUEUE_MAX = 2000
@@ -99,18 +106,29 @@ def _cap(text: str, limit: int) -> str:
     return text[:limit] + f"... [{len(text) - limit} more characters not kept]"
 
 
-def redact_args(args: Any, values: Dict[str, str], name: str = "") -> Any:
-    """Arguments as they are kept: a credential-named argument replaced, every
-    other string with known secret values blanked, long strings capped."""
-    if name and is_credential_name(name) and args not in (None, "", [], {}):
+# Arguments whose name reads as a credential and which are not one.
+_NOT_CREDENTIALS = {"execute_indigo_python": frozenset({"code"})}
+
+
+def redact_args(args: Any, values: Dict[str, str], name: str = "", tool: str = "") -> Any:
+    """Arguments as they are kept: a credential-named argument replaced (a lock
+    code included), every other string with the credentials inside it and the
+    known secret values blanked, long strings capped. Names are judged by the
+    wide rule, because nothing ever deletes the log. `tool` is given for a
+    call's own arguments, so that the Python it ran is kept."""
+    if name and is_credential_name(name) and not is_token_count(name, args) \
+            and args not in (None, "", [], {}):
         return REDACTED_ARG
     if name == "webhook_url" and isinstance(args, str):
         # The path of a Slack/Discord/IFTTT hook is its credential.
         return display_url(args)
     if isinstance(args, str):
+        args = mask_text(args, is_credential_name)
         return _cap(SecretRedactor.redact_text(args, values), MAX_STRING_CHARS)
     if isinstance(args, dict):
-        return {str(k): redact_args(v, values, str(k)) for k, v in args.items()}
+        kept = _NOT_CREDENTIALS.get(tool, frozenset())
+        return {str(k): redact_args(v, values, "" if k in kept else str(k))
+                for k, v in args.items()}
     if isinstance(args, (list, tuple)):
         return [redact_args(v, values) for v in args]
     if isinstance(args, (int, float, bool)) or args is None:
@@ -271,9 +289,10 @@ class ChangeLog:
         try:
             values = self._secret_values() or {}
             if "args" in entry:
-                entry["args"] = redact_args(entry["args"], values)
+                entry["args"] = redact_args(entry["args"], values,
+                                            tool=str(entry.get("tool", "")))
             if "error" in entry:
-                entry["error"] = _cap(SecretRedactor.redact_text(entry["error"], values),
+                entry["error"] = _cap(SecretRedactor.redact_text(mask_text(entry["error"]), values),
                                       MAX_ERROR_CHARS)
         except Exception as exc:                # noqa: BLE001 — fail closed
             entry.pop("args", None)
@@ -295,10 +314,15 @@ class ChangeLog:
     def _write(self, out: Dict[str, Any]) -> None:
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
         path = self._path_for(datetime.fromisoformat(out["time"]))
-        line = json.dumps(out, ensure_ascii=False, default=str) + "\n"
-        data = line.encode("utf-8")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        data = _line_for(out)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
         try:
+            # A line cut off part-way (a full disk, a power cut) has no line
+            # end, and this entry would join it and be unreadable with it. End
+            # that line first. Nothing already in the file is ever removed.
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                data = b"\n" + data
             while data:                       # a short write (disk nearly full) is finished
                 written = os.write(fd, data)
                 if written <= 0:
@@ -327,16 +351,33 @@ class ChangeLog:
 
     # ── reading ────────────────────────────────────────────────────────────
     def files(self) -> List[str]:
+        """The log's own monthly files, oldest first."""
+        return [os.path.join(self.folder, n) for n in self._names() if _MONTH_FILE_RE.match(n)]
+
+    def files_passed_over(self) -> List[str]:
+        """Names of other changes-*.jsonl files in the folder, which are not read."""
+        return [n for n in self._names() if not _MONTH_FILE_RE.match(n)]
+
+    def _names(self) -> List[str]:
         try:
-            names = sorted(n for n in os.listdir(self.folder)
-                           if n.startswith(FILE_PREFIX) and n.endswith(FILE_SUFFIX))
+            return sorted(n for n in os.listdir(self.folder)
+                          if n.startswith(FILE_PREFIX) and n.endswith(FILE_SUFFIX))
         except OSError:
             return []
-        return [os.path.join(self.folder, n) for n in names]
 
     def read(self, *, limit: int = 20, since: Optional[str] = None,
              tool: Optional[str] = None, key: Optional[str] = None,
              outcome: Optional[str] = None) -> Dict[str, Any]:
+        """One page of the log (see _search), and under files_not_read the
+        names of any other changes-*.jsonl files in the folder."""
+        found = self._search(limit=limit, since=since, tool=tool, key=key, outcome=outcome)
+        others = self.files_passed_over()
+        if others:
+            found["files_not_read"] = others
+        return found
+
+    def _search(self, *, limit: int, since: Optional[str], tool: Optional[str],
+                key: Optional[str], outcome: Optional[str]) -> Dict[str, Any]:
         """Newest first. `since` is a date or date-time in ISO form; the
         filters match exactly, ignoring case. Reads files newest first and
         stops as soon as it has `limit` matches, or after MAX_LINES_SCANNED
@@ -397,6 +438,24 @@ class ChangeLog:
                     return {"entries": found, "more": True, "unreadable_lines": skipped}
                 found.append(entry)
         return {"entries": found, "more": False, "unreadable_lines": skipped}
+
+
+def _line_for(out: Dict[str, Any]) -> bytes:
+    """One entry as the line that is written. An entry that cannot be turned
+    into JSON is cut down to when, whose key, which tool and how it ended: a
+    change is never left out because of what its arguments held."""
+    try:
+        text = json.dumps(out, ensure_ascii=False, default=str)
+    except Exception as exc:                    # noqa: BLE001 - whatever it held
+        short = {k: str(out.get(k, "?")) for k in ("time", "key", "tool", "outcome")}
+        for k in ("missed_before_this", "not_written_before_this"):
+            if k in out:
+                short[k] = int(out[k])
+        short["cut_down"] = (f"the rest of this entry could not be written "
+                             f"({type(exc).__name__})")
+        text = json.dumps(short, ensure_ascii=False)
+    # Half a character has no UTF-8 form; the rest of the entry is still good.
+    return (whole_text(text) + "\n").encode("utf-8", "replace")
 
 
 def _trim(d: Dict[str, Any], most: int = 200) -> None:
@@ -488,7 +547,7 @@ def withhold_admin_args(result: Any) -> str:
                 entry.pop(k, None)
             if had:
                 entry["args_withheld"] = ADMIN_ARGS_WITHHELD
-    return json.dumps(obj, ensure_ascii=False, default=str)
+    return whole_text(json.dumps(obj, ensure_ascii=False, default=str))
 
 
 def _month_of(path: str):
@@ -563,6 +622,6 @@ def describe(entry: Dict[str, Any]) -> str:
     if entry.get("duration_ms") is not None and outcome != "running":
         line += f" in {entry['duration_ms'] / 1000:.1f} s"
     if entry.get("error"):
-        err = str(entry["error"]).replace("\n", " ")
+        err = " ".join(str(entry["error"]).splitlines())
         line += f" - {err[:120]}{'...' if len(err) > 120 else ''}"
     return line

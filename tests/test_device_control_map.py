@@ -399,8 +399,8 @@ def test_a_window_across_midnight():
     (DEV_LAMP, True), (str(DEV_LAMP), True), (f"1, {DEV_LAMP}", True),
     ([1, DEV_LAMP], True), ({"a": {"b": str(DEV_LAMP)}}, True),
     (f"{DEV_LAMP}9", False), (True, False), ("1,2", False)])
-def test_id_in_value(value, hit):
-    assert dcm.id_in_value(value, DEV_LAMP) is hit
+def test_holds_id(value, hit):
+    assert dcm.holds_id(value, DEV_LAMP) is hit
 
 
 @pytest.mark.parametrize("timing, phrase", [

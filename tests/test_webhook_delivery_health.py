@@ -33,6 +33,7 @@ from mcp_server.webhooks.subscription_manager import SubscriptionManager
 from mcp_server.webhooks.subscription_model import QUARANTINE_AFTER, Subscription
 from mcp_server.webhooks.subscription_store import SubscriptionStore
 from mcp_server.webhooks.webhook_dispatcher import WebhookDispatcher
+from webhook_rig import deliver_now
 
 _DEVICE = 503918274                       # made up
 
@@ -102,7 +103,7 @@ def test_each_failed_event_is_logged_and_the_quarantine_is_an_error(receiver, lo
                           on_quarantined=quarantined.append)
     sub = _sub(receiver["port"])
     for _ in range(QUARANTINE_AFTER):
-        d._deliver(sub, _event())
+        deliver_now(d, sub, _event())
     warnings = [m for m in log.rec.at("WARNING") if "delivery failed" in m]
     assert len(warnings) == QUARANTINE_AFTER
     assert "receiver 500" in warnings[0]
@@ -115,7 +116,7 @@ def test_each_failed_event_is_logged_and_the_quarantine_is_an_error(receiver, lo
 def test_an_oversized_body_is_logged_too(receiver, log):
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log)
     sub = _sub(receiver["port"], max_body_bytes=10)
-    d._deliver(sub, _event())
+    deliver_now(d, sub, _event())
     assert any("exceeds cap" in m for m in log.rec.at("WARNING"))
 
 
@@ -126,7 +127,7 @@ def test_rate_cap_drops_are_reported_once_a_minute(receiver, log):
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log, per_minute=1)
     sub = _sub(receiver["port"])
     for _ in range(50):
-        d._deliver(sub, _event())
+        deliver_now(d, sub, _event())
     drops = [m for m in log.rec.at("WARNING") if "rate cap" in m]
     assert len(drops) == 1 and "1 dropped" in drops[0]
 
@@ -152,7 +153,7 @@ def test_the_body_has_secrets_and_credential_keys_blanked(receiver, log):
     event = _event({"changed": ["states.userPin", "states.note"],
                     "old": {"states.userPin": "1234", "states.note": "x"},
                     "new": {"states.userPin": "9876", "states.note": f"key {secret}"}})
-    d._deliver(_sub(receiver["port"]), event)
+    deliver_now(d, _sub(receiver["port"]), event)
     body = receiver["bodies"][0].decode()
     assert secret not in body and "9876" not in body and "1234" not in body
     assert json.loads(body)["state"]["new"]["states.note"] == "key [redacted]"
@@ -163,7 +164,7 @@ def test_an_event_that_cannot_be_checked_is_not_sent(receiver, log):
         raise RuntimeError("no values")
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log, redact=broken)
     sub = _sub(receiver["port"])
-    d._deliver(sub, _event())
+    deliver_now(d, sub, _event())
     assert receiver["bodies"] == []
     assert sub.stats["consecutive_failures"] == 0          # not the receiver's fault
     assert "credentials" in sub.stats["last_error"]
@@ -176,7 +177,7 @@ def test_a_raising_allowlist_provider_is_a_recorded_failure(receiver, log):
         raise AttributeError("'int' object has no attribute 'strip'")
     d = WebhookDispatcher(allowlist_provider=broken, logger=log)
     sub = _sub(receiver["port"])
-    d._deliver(sub, _event())
+    deliver_now(d, sub, _event())
     assert sub.stats["consecutive_failures"] == 1
     assert "allow-list could not be read" in sub.stats["last_error"]
 
@@ -201,9 +202,10 @@ def test_a_header_that_cannot_be_sent_is_one_quick_failure(receiver, log):
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log, retry_base_delay=5.0)
     sub = _sub(receiver["port"], auth_token="bad\r\nX-Evil: 1")
     started = time.monotonic()
-    d._deliver(sub, _event())
+    deliver_now(d, sub, _event())
     assert time.monotonic() - started < 2               # no 1+2+4 s back-off
-    assert sub.stats["consecutive_failures"] == 1
+    assert receiver["bodies"] == []
+    assert sub.stats["consecutive_failures"] == 0       # and not the receiver's fault
     assert "after" not in sub.stats["last_error"]
 
 

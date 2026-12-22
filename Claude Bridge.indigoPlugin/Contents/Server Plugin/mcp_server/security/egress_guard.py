@@ -104,6 +104,12 @@ class EgressDenied(Exception):
     surface to the caller (it names the reason, not any secret)."""
 
 
+class EgressUnresolved(EgressDenied):
+    """The name could not be looked up just now, which says nothing about
+    whether its address is allowed. Creating a webhook refuses it like any
+    other denial; a delivery may try again."""
+
+
 # Redundant, auditable hard-block list. `is_global`/`is_private` etc. already
 # catch these, but keeping explicit nets means the control is reviewable and
 # does not silently change if a Python release revises is_global's definition.
@@ -252,7 +258,7 @@ def _resolve_with_deadline(host: str, port: int, timeout: float = RESOLVE_TIMEOU
     t.start()
     t.join(timeout)
     if t.is_alive():
-        raise EgressDenied(
+        raise EgressUnresolved(
             f"host {host!r} did not resolve within {timeout:.0f}s — refusing "
             f"rather than holding up the plugin"
         )
@@ -324,8 +330,8 @@ def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddr
         port = p.port or (443 if p.scheme == "https" else 80)
         try:
             infos = _resolve_with_deadline(host, port)
-        except socket.gaierror as e:
-            raise EgressDenied(f"host {host!r} did not resolve: {e}")
+        except OSError as e:             # gaierror, and a resolver out of sockets
+            raise EgressUnresolved(f"host {host!r} did not resolve: {e}")
         candidates = []
         for info in infos:
             try:
@@ -333,7 +339,7 @@ def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddr
             except ValueError:
                 continue
         if not candidates:
-            raise EgressDenied(f"host {host!r} resolved to no usable addresses")
+            raise EgressUnresolved(f"host {host!r} resolved to no usable addresses")
 
     vetted: List[ipaddress._BaseAddress] = []
     for ip in candidates:

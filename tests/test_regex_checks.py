@@ -82,9 +82,9 @@ def test_allowed_bounded_patterns_stay_fast():
     for pattern in (r"(\d+\.){3}\d+", r"(\d{1,2}:){2}\d{2}", r"(\w+\s){3}",
                     r"(\d+a){20}", r"((\d+\.){3}x){4}"):
         for text in ("1" * 200, "1." * 100, "a " * 100, "12:" * 66):
-            start = time.monotonic()
+            start = time.thread_time()
             re.search(pattern, text[:state_filter.REGEX_MAX_VALUE])
-            assert time.monotonic() - start < 0.05, (pattern, text[:8])
+            assert time.thread_time() - start < 0.05, (pattern, text[:8])
 
 
 # ── C4: a saved webhook refused now is reported, never silently dead ────────

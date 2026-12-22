@@ -9,6 +9,8 @@
 
 from typing import Any, Callable, Dict, Optional
 
+from .text_safety import whole_text
+
 # Set by the MCP handler: replaces every known secret value in a text. A
 # failed run's output is redacted whole BEFORE it is cut, because a secret
 # that straddles the cut would lose its end and no longer match the value the
@@ -22,23 +24,30 @@ def set_failure_redactor(redactor: Optional[Callable[[str], str]]) -> None:
 
 
 def clip_into(result: Dict[str, Any], key: str, text: str, limit: int,
-              keep: str = "head", failed: bool = False) -> None:
+              keep: str = "head", failed: bool = False,
+              total: Optional[int] = None) -> None:
     """Put `text` into result[key], cut to `limit` characters. When cut, add
     result[key + "_truncated"] with the full length. keep="tail" keeps the
     end instead (a traceback's last line is the exception itself). failed=True
     (a failed run, whose output the dispatcher redacts) redacts the whole text
-    first; if that fails, the text is withheld rather than cut unredacted."""
+    first; if that fails, the text is withheld rather than cut unredacted.
+    `total` is how much was printed, when a runaway print meant `text` holds
+    only the start of it."""
     text = text or ""
+    # Compared before anything changes the length.
+    more = total is not None and total > len(text)
+    text = whole_text(text)
     if failed and _failure_redactor is not None and text:
         try:
             text = _failure_redactor(text)
         except Exception:                       # noqa: BLE001
             text = "[withheld: could not check it for credentials; see the event log]"
-    if len(text) <= limit:
+    if len(text) <= limit and not more:
         result[key] = text
         return
     if keep == "tail":
         result[key] = "...[truncated]\n" + text[-limit:]
     else:
         result[key] = text[:limit] + "\n...[truncated]"
-    result[key + "_truncated"] = {"shown": limit, "total": len(text)}
+    result[key + "_truncated"] = {"shown": min(limit, len(text)),
+                                  "total": total if more else len(text)}

@@ -90,7 +90,7 @@ class DeviceControlHandler(BaseToolHandler):
         Args:
             device_id: The device ID to turn on
             delay:     Seconds before turning on (0 = now)
-            duration:  Seconds to stay on before auto-off (0 = stay on)
+            duration:  Seconds to stay on before auto-off (0 = no timer)
 
         Returns:
             Dictionary with operation results
@@ -130,7 +130,7 @@ class DeviceControlHandler(BaseToolHandler):
         Args:
             device_id: The device ID to turn off
             delay:     Seconds before turning off (0 = now)
-            duration:  Seconds to stay off before auto-on (0 = stay off)
+            duration:  Seconds to stay off before auto-on (0 = no timer)
 
         Returns:
             Dictionary with operation results
@@ -247,6 +247,10 @@ class DeviceControlHandler(BaseToolHandler):
             device_id = self._coerce_device_id(device_id)
             if not isinstance(device_id, int):
                 return {"error": "device_id must be an integer", "success": False}
+            refusal = self._capability_refusal(
+                device_id, "supportsHvacOperationMode", "an HVAC mode")
+            if refusal:
+                return refusal
             result = self.data_provider.set_hvac_mode(device_id, mode)
             if "error" in result:
                 self.info_log(f"❌ HVAC mode error: {result['error']}")

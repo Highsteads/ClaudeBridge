@@ -29,8 +29,8 @@ Indigo asks whether to enable the plugin. Say yes. If you missed that, use **Plu
 There is nothing to fill in. Every time it starts, the plugin:
 
 - creates a device called **Claude Bridge**, if you do not already have one, which shows whether the plugin is running (see [The device and the trigger](devices-and-triggers.md))
-- copies a small go-between program, `indigo_mcp_proxy.py`, into Indigo's `Scripts` folder, and writes your Indigo access key and the web server's address into it
-- adds an entry called **indigo-mcp** to the two files Claude Code reads its settings from, `.mcp.json` and `.claude/settings.json` in your home folder, and leaves everything else in them alone. It adds the `.claude/settings.json` entry only once, so if you take it out it stays out
+- copies a small go-between program, `indigo_mcp_proxy.py`, into Indigo's `Scripts` folder, and writes your Indigo access key and the web server's address on this Mac into it (never your Reflector's, which does not take a local key)
+- adds an entry called **indigo-mcp** to the two files Claude Code reads its settings from, `.mcp.json` and `.claude/settings.json` in your home folder, and leaves everything else in them alone. It adds the `.claude/settings.json` entry only once, so if you take it out it stays out. If you have pointed the **indigo-mcp** entry in `.mcp.json` somewhere else yourself, that is left alone as well
 
 The Indigo Event Log then says **Claude Code integration configured**, followed by **Restart Claude Code to activate the indigo-mcp tools**, or, on later starts, **Claude Code integration already up to date**.
 
@@ -38,7 +38,7 @@ If you would rather look after those files yourself, untick **Auto-configure Cla
 
 ## 3. Make sure Indigo has an access key
 
-The plugin takes the access key from Indigo's own list of **local secrets** — a file called `secrets.json` in the `Preferences` folder inside your Indigo folder. It uses the first key in that list.
+The plugin takes the access key from Indigo's own list of **local secrets** — a file called `secrets.json` in the `Preferences` folder inside your Indigo folder. It uses the first key in that list, and passes over Indigo's own `do-not-use-api-keys` marker. If that marker is all the list holds, Indigo accepts no key at all, and the Event Log says so.
 
 If the Event Log shows an error starting **No bearer token available to patch into the MCP proxy**, you do not have one yet. Do either of these:
 
@@ -47,7 +47,7 @@ If the Event Log shows an error starting **No bearer token available to patch in
   holding a list with one made-up key in it, such as `["a-long-random-phrase-of-your-own"]`. Restart the Indigo Server so its web server reads the file. The plugin picks the key up as it starts again. Indigo's own guide to local secrets is on the [Indigo web server page](https://docs.indigodomo.com/2025.2/user/remote-access/web-server/#authentication).
 - **Use an API key from your Indigo account.** Make one in the [Authorizations section of your Indigo account](https://www.indigodomo.com/account/authorizations), put it in the shared credentials file as `CLAUDEBRIDGE_BEARER_TOKEN`, and reload the plugin. The [Settings](configuration.md#the-credentials-file) page explains that file.
 
-The key in `secrets.json` wins if both are there.
+The key in `secrets.json` wins if both are there. If `secrets.json` is there but cannot be read, the plugin keeps the key it is already using and says so in the Event Log.
 
 ## 4. Check it works
 
@@ -84,7 +84,7 @@ I develop and test with Claude Code. The desktop app should work the same way, b
 
 Chat can answer questions about the house and control devices, but it cannot act on the Mac itself, so it will not write a script to disk or check its own work the way Claude Code does. The comparison is on the Dashboards site's [beginner's page](https://highsteads.github.io/Dashboards/no-coding-needed.html#can-i-use-claude-chat-instead-of-claude-code).
 
-**Plugins → Claude Bridge → Print MCP Client Connection Information** writes three more ready-made desktop-app settings to the Event Log — one through your Indigo Reflector for use away from home, and two for your home network. Those use a helper called `mcp-remote`, which needs Node.js installed on the Mac, and they take the access key in the settings themselves.
+**Plugins → Claude Bridge → Print MCP Client Connection Information** prints that entry with the right path for your Mac, and the settings for the desktop app on another machine: one for your home network and, if you have an Indigo Reflector, one for use away from home. Those two use a helper called `mcp-remote`, which needs Node.js on that machine, and they take the access key in the settings themselves.
 
 ## Setting Claude Code up by hand
 

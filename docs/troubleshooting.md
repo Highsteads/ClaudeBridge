@@ -36,8 +36,8 @@ Start with the Indigo Event Log. The plugin says there what it did at startup an
 
 | What you see | What it means | What to do |
 |---|---|---|
-| A search finds nothing | The search matches words in names. | Use a simple word from the name, such as "conservatory" or "lamp". A device renamed a moment ago is found under its new name at the next search. |
-| A search shows an out-of-date state | Search results can be up to five minutes old. | Ask for the device itself, which is always read live. |
+| A search finds nothing | The search matches whole words in names, descriptions, folders and kinds of device. | Use a simple word from the name, such as "conservatory" or "lamp". A device renamed a moment ago is found under its new name at the next search. |
+| Claude says a name is only a loose match and switches nothing | A device is switched by name only when every word you said is a whole word of its name, and only one device fits. | Use the name as Indigo shows it, or its id. The refusal lists the nearest devices with their ids. |
 | A delete is refused | **Allow Claude to delete devices, variables and automations** is off, which is how it starts. | Tick it in the [settings](configuration.md#deleting) while you tidy up, and untick it afterwards. |
 | A request is refused for lack of permission | The access key does not have the read, write or admin permission that tool needs. | Change the key's entry in `scopes.json` and use **Reload scopes.json** — see [Settings](configuration.md#giving-each-key-its-own-permissions). |
 | A `state_filter` or webhook condition with a `regex` is refused | The pattern runs on Indigo's one web server thread, so Claude Bridge refuses any pattern it cannot prove fast. The refusal names the reason: too long, a construct it does not allow (a back-reference, a lookahead or lookbehind, an atomic group, a possessive repeat or a conditional), a repeat of something that can match nothing, a count over 1000, or too many ways to match the same text. | Use a simpler pattern: plain text, classes, groups, alternatives and repeats, with at most one `.*` in the middle. [Security](security.md) gives the full rule. |
@@ -51,5 +51,7 @@ Start with the Indigo Event Log. The plugin says there what it did at startup an
 
 | What you see | What it means | What to do |
 |---|---|---|
-| A webhook stops sending | Its receiver failed five times in a row, so the plugin switched it off. | Fix the receiver, then use **Plugins → Claude Bridge → Re-enable Quarantined Event Webhooks**. |
+| A webhook stops sending | Five messages in a row failed, so the plugin switched it off. **Plugins → Claude Bridge → Print Event Webhook Subscriptions** says why. | If it says **waiting to try again**, it comes back by itself once the receiver answers, and sends what it has held. If it says **switched off**, the receiver refused the messages: put it right, then use **Plugins → Claude Bridge → Re-enable Quarantined Event Webhooks**. |
+| A webhook message arrives late | The receiver could not be reached when it was first sent, so it was held and tried again. | Nothing, unless it keeps happening. [When a message cannot be delivered](security.md#when-a-message-cannot-be-delivered) gives the times. |
+| The same webhook message arrives several times | The receiver acted on it but answered after more than ten seconds, or with an error, so the plugin could not tell that it had arrived. It is sent eight times at most. | Make the receiver answer first and act afterwards, and ignore an `event_id` it has already seen. |
 | Claude cannot create a webhook | **Enable Event Webhooks** is off, the address is not on the **Egress allow-list**, or the key does not have admin. | See the [event webhook settings](configuration.md#event-webhooks). |

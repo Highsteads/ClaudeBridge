@@ -270,7 +270,8 @@ def test_the_client_info_menu_points_at_the_docs_and_keeps_tls_on(monkeypatch, t
         getInstallFolderPath=lambda: str(tmp_path / "Indigo 2025.2"), version="2025.2.0",
         log=lambda text, **k: logged.append(text)))
     monkeypatch.setattr(p, "_get_mcp_client_urls", lambda: [
-        {"label": "Network (IP)", "url": "http://192.0.2.10:8176/message/x/mcp/"}])
+        {"label": "Network (IP)", "url": "https://192.0.2.10:8176/message/x/mcp/",
+         "when": "for another machine on your home network"}])
     p.show_mcp_client_info_menu()
     text = "\n".join(logged)
     assert "https://docs.indigodomo.com/2025.2/user/remote-access/web-server/" in text
@@ -296,3 +297,21 @@ def test_the_energy_prompt_is_not_tied_to_one_installation():
     from mcp_server.prompts import get_prompt
     text = get_prompt("energy_day_review", {})["messages"][0]["content"]["text"]
     assert "Sigenergy" not in text and "KPI" not in text
+
+
+# ── The plugin's own device in the debug log ─────────────────────────────────
+
+def test_a_changed_setting_of_our_own_device_is_logged_without_its_credentials(caplog):
+    p = _bare(load_plugin_module())
+    old = SimpleNamespace(name="Bridge", pluginProps={"apiToken": "old-one", "port": "1"},
+                          states={"accessToken": "a-1", "requests": 1})
+    new = SimpleNamespace(name="Bridge", pluginProps={"apiToken": "new-one", "port": "2",
+                                                      "url": "http://me:pw-1@example.com/"},
+                          states={"accessToken": "a-2", "requests": 2})
+    with caplog.at_level(logging.DEBUG, logger=_LOG.name):
+        p._handle_mcp_server_device_update(old, new)
+    said = caplog.records[-1].getMessage()
+    assert "property 'apiToken': '********' -> '********'" in said, "that it changed is still said"
+    assert "property 'port': '1' -> '2'" in said and "state 'requests': '1' -> '2'" in said
+    for hidden in ("old-one", "new-one", "a-1", "a-2", "pw-1"):
+        assert hidden not in said

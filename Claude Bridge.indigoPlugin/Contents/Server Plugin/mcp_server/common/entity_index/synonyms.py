@@ -16,6 +16,8 @@
 
 from typing import List, Set, Tuple
 
+from ..words import fold_plural
+
 # Groups of interchangeable words/phrases. Multi-word phrases allowed —
 # matching is on space-normalised lower-case text. Keep groups TIGHT: an
 # over-broad group ("kitchen" ~ "cooking") costs precision estate-wide.
@@ -56,6 +58,7 @@ SYNONYM_GROUPS: Tuple[Set[str], ...] = (
     {"doorbell", "bell", "chime"},
     {"cctv", "camera", "cam"},
     {"alarm", "siren", "sounder"},
+    {"lock", "locked", "unlocked"},
 
     # Power / energy
     {"socket", "plug", "outlet", "power point"},
@@ -76,33 +79,56 @@ SYNONYM_GROUPS: Tuple[Set[str], ...] = (
 )
 
 
+# Each variant is scored against every entity, so a question full of these
+# words must not multiply the work without limit.
+MAX_VARIANTS = 20
+
+# (group's phrases in a fixed order, each with its words folded to the singular)
+_GROUPS = tuple(
+    tuple((term, tuple(fold_plural(w) for w in term.split())) for term in sorted(group))
+    for group in SYNONYM_GROUPS)
+
+
 def variants_for_query(query: str) -> List[str]:
     """
     Alternative query strings implied by synonym membership.
 
-    For each group containing a word (or phrase) of the query, produce one
-    variant per sibling with that word swapped. "telly in the lounge" →
-    ["tv in the lounge", "television in the lounge", "living room ...", ...].
-    The original query is NOT included. Deterministic order (group order,
-    sorted siblings) so scoring is stable. Empty list when nothing matches —
-    the common case, kept cheap: one normalised containment check per group.
+    For each group containing a word (or phrase) of the query, singular or
+    plural, produce one variant per sibling with that word swapped: "telly in
+    the lounge" gives "tv in the lounge", "television in the lounge", "telly in
+    the living room" and so on. The query itself is not included, and at most
+    MAX_VARIANTS come back. Deterministic order (group order, sorted siblings)
+    so scoring is stable. Empty list when nothing matches, the common case.
     """
-    normalised = " ".join(str(query).lower().split())
-    if not normalised:
-        return []
-    padded = f" {normalised} "
+    words = [w.strip("?!.,;:\"()") for w in str(query).casefold().split()]
+    words = [w for w in words if w]
+    folded = [fold_plural(w) for w in words]
+    normalised = " ".join(words)
 
     variants: List[str] = []
-    seen: Set[str] = set()
-    for group in SYNONYM_GROUPS:
-        matched = [term for term in group if f" {term} " in padded]
-        for term in matched:
-            for sibling in sorted(group):
-                if sibling == term:
+    seen: Set[str] = {normalised}
+    for group in _GROUPS:
+        for _term, wanted in group:
+            size = len(wanted)
+            at = [i for i in range(len(folded) - size + 1)
+                  if tuple(folded[i:i + size]) == wanted]
+            if not at:
+                continue
+            for sibling, other in group:
+                if other == wanted:
                     continue
-                variant = f" {normalised} ".replace(
-                    f" {term} ", f" {sibling} ").strip()
-                if variant != normalised and variant not in seen:
+                out, i = [], 0
+                while i < len(words):
+                    if i in at:
+                        out.append(sibling)
+                        i += size
+                    else:
+                        out.append(words[i])
+                        i += 1
+                variant = " ".join(out)
+                if variant not in seen:
                     seen.add(variant)
                     variants.append(variant)
+                    if len(variants) >= MAX_VARIANTS:
+                        return variants
     return variants

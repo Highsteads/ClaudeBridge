@@ -77,7 +77,15 @@ def _fresh_stats() -> Dict[str, Any]:
         "consecutive_failures": 0,
         "errors": 0,
         "last_error": None,
+        "switched_off": None,    # why, when the dispatcher or a delete did it: see below
     }
+
+
+# stats["switched_off"]. A run of passing faults lifts itself when a trial
+# message gets through. The other two stay until a person acts.
+OFF_PASSING, OFF_REFUSED, OFF_DELETED = "passing", "refused", "deleted"
+
+_MENU = "Plugins > Claude Bridge > Re-enable Quarantined Event Webhooks"
 
 
 @dataclass
@@ -101,6 +109,12 @@ class Subscription:
     signing_key: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     created_at: str = field(default_factory=_now_iso)
     stats: Dict[str, Any] = field(default_factory=_fresh_stats)
+    # What the dispatcher is holding for this webhook. Kept in memory only.
+    retry_at: Optional[float] = None                   # wall clock time of the next try
+    held: int = 0                                      # messages waiting for it
+    # The dispatcher notes an outcome on its own thread while a delete can come
+    # from another, and nothing noted after a delete may undo it.
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     # ------------------------------------------------------------------
     # Serialisation
@@ -132,6 +146,7 @@ class Subscription:
             d["signing_key"] = self.signing_key
         else:
             d["auth_token"] = "***" if self.auth_token else ""
+            d["state"] = self.state_line()
             problem = self.conditions_problem()
             if problem:
                 d["conditions_problem"] = problem
@@ -141,6 +156,40 @@ class Subscription:
                                    f"{self.duration_seconds} seconds. A new webhook may ask "
                                    f"for 7 days at most.")
         return d
+
+    def state_line(self) -> str:
+        """How the webhook is doing and how to put it right, in plain words."""
+        failed = self.stats.get("consecutive_failures", 0)
+        error = self.stats.get("last_error") or "no reason was recorded"
+        why = self.stats.get("switched_off")
+        again = ""
+        if self.retry_at is not None:
+            again = datetime.fromtimestamp(self.retry_at).strftime("%H:%M")
+        held = "" if not self.held else (
+            " 1 message is held for it." if self.held == 1 else
+            f" {self.held} messages are held for it.")
+        if self.enabled:
+            if again:
+                return f"waiting to try again at {again}: {error}.{held}"
+            if failed:
+                return f"working, but the last message did not get through: {error}."
+            last_failure = self.stats.get("last_failure_at") or ""
+            if last_failure > (self.stats.get("last_success_at") or ""):
+                return f"working, but the last message was not sent: {error}."
+            return "working"
+        if self.waiting:
+            start = (f"waiting to try again at {again}" if again else
+                     "waiting for the next message, which will be sent as a trial")
+            return (f"{start}: switched off for now after {failed} failed messages in a row "
+                    f"({error}).{held} It comes back by itself when a message gets through. "
+                    f"To try now, choose {_MENU}.")
+        if why == OFF_DELETED:
+            return f"switched off: {error}. Delete this webhook; it cannot be put right."
+        if self.quarantined:
+            return (f"switched off after {failed} failed messages in a row ({error}). It stays "
+                    f"off until you put the receiver right and choose {_MENU}.")
+        reason = self.stats.get("last_error") or "its stored settings could not be read"
+        return f"switched off: {reason}. Delete this webhook and create it again."
 
     def conditions_problem(self) -> Optional[str]:
         """Why these conditions are refused now (a regex saved before a
@@ -179,7 +228,8 @@ class Subscription:
             entity_type=d.get("entity_type", ""),
             conditions=d.get("conditions") or {},
             entity_id=entity_id,
-            auth_token=d.get("auth_token", ""),
+            # A hand-edited number would break every message of this webhook.
+            auth_token=str(d.get("auth_token") or ""),
             verify_ssl=bool(d.get("verify_ssl", True)),
             duration_seconds=optional_whole_number(d.get("duration_seconds"), "duration_seconds",
                                                   maximum=STORED_MAX_DWELL_SECONDS),
@@ -192,7 +242,7 @@ class Subscription:
         if d.get("subscription_id"):
             sub.subscription_id = d["subscription_id"]
         if d.get("signing_key"):
-            sub.signing_key = d["signing_key"]
+            sub.signing_key = str(d["signing_key"])
         if d.get("created_at"):
             sub.created_at = d["created_at"]
         if isinstance(d.get("stats"), dict):
@@ -203,18 +253,31 @@ class Subscription:
     # Delivery-health bookkeeping
     # ------------------------------------------------------------------
 
-    def record_success(self, http_status: int) -> None:
+    def record_success(self, http_status: int, counted: bool = False) -> None:
+        """A message got through. counted: it had already been recorded as a
+        failed one, so it is not a second message. A switch-off by passing
+        faults ends here."""
         now = _now_iso()
-        self.stats["fires"] += 1
+        if not counted:
+            self.stats["fires"] += 1
+        with self._lock:
+            if self.waiting:                  # not one deleted or refused meanwhile
+                self.enabled = True
+                self.stats["switched_off"] = None
         self.stats["successful_fires"] += 1   # only successes count toward max_fires
         self.stats["last_fired_at"] = now
         self.stats["last_success_at"] = now
         self.stats["last_http_status"] = http_status
         self.stats["consecutive_failures"] = 0
 
-    def record_failure(self, error: str, http_status: Optional[int] = None) -> None:
+    def record_failure(self, error: str, http_status: Optional[int] = None,
+                       passing: bool = False, counted: bool = False) -> None:
+        """One failed message. passing: the fault may clear by itself (no
+        network, a busy receiver), as opposed to a refusal. counted: it is
+        already in the number of messages."""
         now = _now_iso()
-        self.stats["fires"] += 1
+        if not counted:
+            self.stats["fires"] += 1
         self.stats["last_fired_at"] = now
         self.stats["last_failure_at"] = now
         self.stats["errors"] += 1
@@ -224,25 +287,56 @@ class Subscription:
             self.stats["last_http_status"] = http_status
         # Auto-quarantine a persistently-failing target so a hostile or dead
         # receiver can't churn the delivery worker indefinitely.
-        if self.stats["consecutive_failures"] >= QUARANTINE_AFTER:
-            self.enabled = False
+        with self._lock:
+            if (self.stats["consecutive_failures"] >= QUARANTINE_AFTER
+                    and self.stats.get("switched_off") != OFF_DELETED):
+                self.enabled = False
+                self.stats["switched_off"] = OFF_PASSING if passing else OFF_REFUSED
+
+    def record_retry_failed(self, error: str, http_status: Optional[int] = None) -> None:
+        """A message already recorded as failed has failed again."""
+        self.stats["last_failure_at"] = _now_iso()
+        self.stats["last_error"] = error
+        if http_status is not None:
+            self.stats["last_http_status"] = http_status
+
+    @property
+    def waiting(self) -> bool:
+        """Switched off by passing faults, so it is tried again by itself."""
+        return not self.enabled and self.stats.get("switched_off") == OFF_PASSING
+
+    @property
+    def listening(self) -> bool:
+        """Whether changes in the house still concern it. One that is waiting
+        does listen: its messages are held rather than lost."""
+        return self.enabled or self.waiting
 
     @property
     def quarantined(self) -> bool:
         """Switched off by the failure count, as opposed to off for another
         reason (a corrupt stored entity id fails closed the same way, and
         must stay off)."""
-        return (not self.enabled
+        return (not self.enabled and self.stats.get("switched_off") != OFF_DELETED
                 and self.stats.get("consecutive_failures", 0) >= QUARANTINE_AFTER)
+
+    def switch_off_for_good(self, reason: Optional[str] = None) -> None:
+        """Deleted, or what it watched was. Nothing brings it back."""
+        with self._lock:
+            self.enabled = False
+            self.stats["switched_off"] = OFF_DELETED
+            if reason:
+                self.stats["last_error"] = reason
 
     def reenable(self) -> None:
         """Lift a quarantine: back on, with a clean failure run."""
         self.enabled = True
         self.stats["consecutive_failures"] = 0
+        self.stats["switched_off"] = None
 
     def record_dropped(self, reason: str) -> None:
-        """Record a pre-send DROP that is NOT attributable to this subscription's
-        own target — e.g. the GLOBAL webhook rate cap. Updates diagnostics only
+        """Record a message that was not sent for a reason that is NOT this
+        subscription's target: the GLOBAL webhook rate cap, or a message that
+        is too large or cannot be put into a request. Updates diagnostics only
         and deliberately does NOT touch consecutive_failures, so one busy
         subscription saturating the shared cap can never auto-quarantine an
         otherwise-healthy subscription (that would be a self-inflicted outage)."""

@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
+from ..common.text_safety import half_character_in
+
 MANIFEST_VERSION          = 1
 MANIFEST_FILENAME         = "mcp-manifest.json"
 DEFAULT_INVOKE_ACTION_ID  = "mcp_tool_invoke"
@@ -98,6 +100,11 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
         raise ManifestError(f"not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ManifestError("manifest root must be a JSON object")
+    # The action id and the tool names go to Indigo on every call, and half a
+    # character in one would stop this plugin.
+    half = half_character_in(data)
+    if half:
+        raise ManifestError(f"the text at {half} holds half of an emoji or other character")
 
     version = data.get("manifest_version")
     if version != MANIFEST_VERSION:

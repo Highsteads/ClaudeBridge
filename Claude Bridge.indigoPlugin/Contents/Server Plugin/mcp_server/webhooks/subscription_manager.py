@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..common.state_filter import StateFilter
 from ..security.egress_guard import display_url
+from .blanking import REDACTED, blank, blank_conditions, fingerprint, is_hidden, marker
 from .event_model import Event
 from .subscription_model import Subscription
 from .subscription_store import SubscriptionStore
@@ -84,7 +85,7 @@ class SubscriptionManager:
         """A dwell timer ran out. Send only if the subscription is still on,
         the entity still exists and the condition still holds, with the state
         as it is now."""
-        if not sub.enabled or self.get(sub.subscription_id) is not sub:
+        if not sub.listening or self.get(sub.subscription_id) is not sub:
             return
         event = pending.armed_event
         if self._entity_reader is not None:
@@ -114,7 +115,7 @@ class SubscriptionManager:
     def _rebuild_watch_locked(self) -> None:
         watch: Dict[str, Tuple[set, bool]] = {}
         for s in self._subs.values():
-            if not s.enabled:
+            if not s.listening:
                 continue
             ids, wildcard = watch.get(s.entity_type, (set(), False))
             if s.entity_id is None:
@@ -125,7 +126,8 @@ class SubscriptionManager:
         self._watch = {k: (frozenset(ids), wc) for k, (ids, wc) in watch.items()}
 
     def watches(self, entity_type: str, entity_id: Any) -> bool:
-        """True if an enabled subscription could fire for this entity."""
+        """True if a subscription that is on, or waiting to be tried again,
+        could fire for this entity."""
         ids, wildcard = self._watch.get(entity_type, (frozenset(), False))
         return wildcard or entity_id in ids
 
@@ -153,7 +155,7 @@ class SubscriptionManager:
         # without this a revoked subscription keeps being signed and POSTed to
         # its target after the operator has deleted it. The max_fires/on_expired
         # path pops the same way and is covered by the same line.
-        sub.enabled = False
+        sub.switch_off_for_good()
         # Cancel ALL of this subscription's dwell timers (covers wildcard subs
         # whose timers are keyed by the per-event entity id, not sub.entity_id).
         if self._dwell:
@@ -190,10 +192,12 @@ class SubscriptionManager:
         return [s.subscription_id for s in lifted]
 
     def note_quarantined(self, sub: Subscription) -> None:
-        """The dispatcher switched a subscription off after repeated failures:
-        drop its pending dwell timers (their events may be stale by the time
-        it is switched back on) and stop watching for it."""
-        if self._dwell:
+        """The dispatcher switched a subscription off after repeated failures.
+        If it will be tried again by itself, keep watching and keep its dwell
+        timers, so nothing that happens meanwhile is missed. Otherwise drop the
+        timers (their events may be stale by the time it is switched back on)
+        and stop watching for it."""
+        if self._dwell and not sub.waiting:
             self._dwell.cancel_subscription(sub.subscription_id)
         with self._lock:
             self._rebuild_watch_locked()
@@ -210,10 +214,10 @@ class SubscriptionManager:
             return []
         with self._lock:
             subs = [s for s in self._subs.values() if s.entity_type == entity_type]
-            orphaned = [s for s in subs if s.entity_id == entity_id and s.enabled]
+            orphaned = [s for s in subs if s.entity_id == entity_id and s.listening]
             for s in orphaned:
-                s.enabled = False
-                s.stats["last_error"] = f"entity deleted: {entity_type} {entity_id} no longer exists"
+                s.switch_off_for_good(
+                    f"entity deleted: {entity_type} {entity_id} no longer exists")
             if orphaned:
                 self._rebuild_watch_locked()
         if self._dwell:
@@ -285,7 +289,7 @@ class SubscriptionManager:
         device_id = new_dev.get("id")
         with self._lock:
             subs = [s for s in self._subs.values()
-                    if s.enabled and s.entity_type == "device"]
+                    if s.listening and s.entity_type == "device"]
         # A condition may name any top-level field (errorState, enabled ...),
         # so a change to a field some subscription names counts as a change.
         watched = self._condition_fields(subs)
@@ -313,7 +317,7 @@ class SubscriptionManager:
         var_id = new_var.get("id")
         with self._lock:
             subs = [s for s in self._subs.values()
-                    if s.enabled and s.entity_type == "variable"]
+                    if s.listening and s.entity_type == "variable"]
         return self._evaluate(subs, orig_var, new_var, var_id, self._build_variable_event)
 
     def _evaluate(self, subs, orig, new, entity_id, build_event):
@@ -376,7 +380,8 @@ class SubscriptionManager:
                 changed.append(key)
         o_states = orig.get("states", {}) or {}
         n_states = new.get("states", {}) or {}
-        for key in set(o_states) | set(n_states):
+        # In the device's own order, so the first one named is always the same.
+        for key in [*n_states, *(k for k in o_states if k not in n_states)]:
             if _differs(o_states.get(key), n_states.get(key)):
                 changed.append(f"states.{key}")
         return changed
@@ -395,14 +400,19 @@ class SubscriptionManager:
                 old_state[key] = orig.get(key)
                 new_state[key] = new.get(key)
         primary = changed[0] if changed else "state"
+        mark = marker(new_state.get(primary, ""), primary, "device", device_id, primary)
+        # Blanked before any text is made from them, so the summary cannot say
+        # what the state block hides.
+        old_state, new_state = blank(old_state), blank(new_state)
         summary = ", ".join(f"{k}={new_state.get(k)}" for k in changed[:3])
         return Event(
             event_type="device.state_changed",
-            dedupe_key=f"indigo:device:{device_id}:{primary}:{new_state.get(primary, '')}",
+            dedupe_key=f"indigo:device:{device_id}:{primary}:{mark}",
             entity={"kind": "device", "id": device_id, "name": name,
                     "device_type": new.get("deviceTypeId", "device")},
             state={"changed": changed, "old": old_state, "new": new_state},
-            trigger={"subscription_id": sub.subscription_id, "conditions": sub.conditions},
+            trigger={"subscription_id": sub.subscription_id,
+                     "conditions": blank_conditions(sub.conditions)},
             human={"title": f"{name} changed", "summary": f"{name}: {summary}"},
         )
 
@@ -411,12 +421,21 @@ class SubscriptionManager:
         name = new.get("name", "Unknown")
         old_value = orig.get("value")
         new_value = new.get("value")
+        # A variable's own name says whether its value is a secret.
+        if is_hidden(name, new_value) or is_hidden(name, old_value):
+            mark = fingerprint("variable", var_id, new_value)
+            old_value, new_value = (REDACTED if v not in (None, "") else v
+                                    for v in (old_value, new_value))
+        else:
+            mark = marker(new_value, name, "variable", var_id)
+            old_value, new_value = blank(old_value), blank(new_value)
         return Event(
             event_type="variable.value_changed",
-            dedupe_key=f"indigo:variable:{var_id}:value:{new_value}",
+            dedupe_key=f"indigo:variable:{var_id}:value:{mark}",
             entity={"kind": "variable", "id": var_id, "name": name},
             state={"changed": ["value"], "old": {"value": old_value}, "new": {"value": new_value}},
-            trigger={"subscription_id": sub.subscription_id, "conditions": sub.conditions},
+            trigger={"subscription_id": sub.subscription_id,
+                     "conditions": blank_conditions(sub.conditions, value_name=name)},
             human={"title": f"{name} changed", "summary": f"{name}: {old_value} -> {new_value}"},
         )
 

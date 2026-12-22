@@ -21,7 +21,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler
-from ...common.device_props import device_address
+from ...common.device_props import device_address, mask_text
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
@@ -452,9 +452,10 @@ class AuditHandler(BaseToolHandler):
                 addr = device_address(dev)
                 if addr:
                     # Keyed by plugin as well: Z-Wave node "41" and another
-                    # plugin's "41" are different things (3.0.2).
+                    # plugin's "41" are different things (3.0.2). Compared as it
+                    # is, shown without the login it may hold.
                     addr_map.setdefault((dev.pluginId, addr), []).append(
-                        {"id": dev.id, "name": dev.name, "address": addr,
+                        {"id": dev.id, "name": dev.name, "address": mask_text(addr),
                          "addressSource": ("native"
                                            if (getattr(dev, "address", "") or "").strip()
                                            else "pluginProps")}
@@ -465,7 +466,7 @@ class AuditHandler(BaseToolHandler):
                 for devs in name_map.values() if len(devs) > 1
             ]
             shared_addresses = [
-                {"address": key[1], "plugin_id": key[0], "devices": devs}
+                {"address": mask_text(key[1]), "plugin_id": key[0], "devices": devs}
                 for key, devs in addr_map.items()
                 if len(devs) > 1 and not _one_device_group([d["id"] for d in devs])
             ]

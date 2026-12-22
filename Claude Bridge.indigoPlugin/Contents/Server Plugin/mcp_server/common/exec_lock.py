@@ -83,6 +83,8 @@ import time
 import traceback
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
+from .text_safety import whole_text
+
 # The request thread is Indigo's web server thread too, so every second spent
 # waiting here is a second every dashboard stands still (measured live 24-09-2026:
 # a collect that waited 4 s held a /public request 3.7 s). Keep both short.
@@ -90,6 +92,10 @@ DEFAULT_WAIT_SECONDS = 5
 MAX_WAIT_SECONDS = 20
 RESULT_TTL_SECONDS = 600
 HARD_CEILING_SECONDS = 1800
+# How much of what a run prints is kept, for each of stdout and stderr. A reply
+# shows a few thousand characters, but a loop that prints for ever used to fill
+# the plugin host's memory. The rest is counted, not kept.
+MAX_KEPT_CHARS = 1024 * 1024
 
 RELOAD_ADVICE = ("Python cannot kill a running thread, so clearing this needs a plugin "
                  "reload from the Indigo Plugins menu (do NOT restart Claude Bridge from "
@@ -117,6 +123,55 @@ def reset_caller(token: "contextvars.Token") -> None:
 
 _ROUTES = threading.local()
 _INSTALL_LOCK = threading.Lock()
+
+
+class BoundedText:
+    """A text buffer that keeps the first `limit` characters written to it and
+    counts the rest. Written by the run's own threads at once, so every write
+    takes the lock.
+
+    The lock is one the same thread may take again. Python can tidy away an
+    object in the middle of a write, and if that object's clean-up prints, the
+    print comes back in here on the same thread; with a plain lock the run
+    would wait for itself for ever. Such a print may take the text a little
+    past the limit, which does no harm."""
+
+    def __init__(self, limit: Optional[int] = None):
+        self._limit = MAX_KEPT_CHARS if limit is None else limit
+        self._kept = io.StringIO()
+        self._room = self._limit
+        self._total = 0
+        self._guard = threading.RLock()
+
+    def write(self, text: str) -> int:
+        if not isinstance(text, str):       # as io.StringIO does
+            raise TypeError(f"string argument expected, got {type(text).__name__!r}")
+        size = len(text)
+        with self._guard:
+            self._total += size
+            if self._room > 0:
+                part = text[:self._room]
+                taken = len(part)
+                self._room -= taken
+                self._kept.write(part)
+        return size
+
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        """Nothing is held back, so there is nothing to flush."""
+
+    def getvalue(self) -> str:
+        with self._guard:
+            return self._kept.getvalue()
+
+    @property
+    def total(self) -> int:
+        """Every character written, kept or not. Read without the lock, so that
+        /health, on the web server's thread, never waits for a run's thread."""
+        return self._total
 
 
 class _Route:
@@ -152,10 +207,14 @@ class _ThreadRoutedStream:
         return buf if buf is not None else self._cb_fallback
 
     def write(self, text: str) -> int:
-        target = self._cb_target()
-        if target is None:                  # a host with no stdout at all
+        buf = _route_buffer(self._cb_which)
+        if buf is not None:
+            return buf.write(text)
+        if self._cb_fallback is None:       # a host with no stdout at all
             return len(text)
-        return target.write(text)
+        # The host's own output can end up in Indigo's log, which half a
+        # character would bring down.
+        return self._cb_fallback.write(whole_text(text))
 
     def writelines(self, lines) -> None:
         for line in lines:
@@ -286,11 +345,14 @@ def current_route() -> Any:
 
 
 @contextlib.contextmanager
-def captured_output() -> Iterator[Tuple[io.StringIO, io.StringIO]]:
+def captured_output() -> Iterator[Tuple[BoundedText, BoundedText]]:
     """(stdout buffer, stderr buffer) for what THIS thread prints inside the
-    block. Nothing else in the process is affected, and nothing is put back
+    block, the first MAX_KEPT_CHARS of each. Nothing else in the process is affected, and nothing is put back
     afterwards that another thread could be relying on."""
-    out, err = io.StringIO(), io.StringIO()
+    out, err = BoundedText(), BoundedText()
+    job = _running
+    if job is not None and job.thread is threading.current_thread():
+        job.output = (out, err)             # so status() can say how much it has printed
     _install_routing()
     route = _Route(out, err)
     _ROUTES.route = route
@@ -317,6 +379,8 @@ class Job:
         self.done = threading.Event()
         self.result: Optional[Dict[str, Any]] = None
         self.finished_at: Optional[float] = None
+        # The run's two buffers while it goes on; dropped when it ends.
+        self.output: Optional[Tuple[BoundedText, BoundedText]] = None
         # The key that started it (a hash), or None for an in-process call.
         self.owner: Optional[str] = _CALLER.get()
 
@@ -329,6 +393,11 @@ class Job:
     def elapsed(self) -> float:
         end = self.finished_at if self.finished_at is not None else _now()
         return round(end - self.started, 1)
+
+    def printed(self) -> int:
+        """How many characters the run has printed so far, kept or not."""
+        output = self.output
+        return sum(buf.total for buf in output) if output is not None else 0
 
     def describe(self) -> str:
         return f"{self.tool}" + (f" {self.label}" if self.label else "")
@@ -436,6 +505,7 @@ def start(tool: str, label: str,
             result = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
         with _lock:
             job.result = result
+            job.output = None
             job.finished_at = _now()
             if _running is job:
                 _running = None
@@ -525,6 +595,7 @@ def wedged_info() -> Optional[Dict[str, Any]]:
             return None
         return {"tool": job.tool, "job_id": job.job_id, "detail": job.label,
                 "since_local": job.started_local, "elapsed_seconds": job.elapsed(),
+                "printed_characters": job.printed(),
                 "worker_alive": bool(job.thread and job.thread.is_alive())}
 
 
@@ -536,6 +607,7 @@ def status() -> Dict[str, Any]:
         if _running is not None:
             running = {"job_id": _running.job_id, "tool": _running.tool,
                        "detail": _running.label, "elapsed_seconds": _running.elapsed(),
+                       "printed_characters": _running.printed(),
                        "wedged": _is_wedged(_running)}
         return {"running": running, "uncollected": sorted(_finished)}
 

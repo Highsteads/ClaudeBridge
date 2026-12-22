@@ -9,6 +9,9 @@
 
 from typing import Any, Dict, Iterable, Optional
 
+from ..common.arg_coercion import SECONDS_RULE
+from ..common.names import as_id
+
 ID_OR_NAME = {"anyOf": [{"type": "number"}, {"type": "string"}]}
 
 
@@ -40,8 +43,9 @@ DEVICE = id_or_name(
     "Device id, or its name. A name must match exactly, or match one device "
     "confidently; an ambiguous name is refused with the candidates."
 )
-DELAY = number("Seconds to wait before acting (default 0 = now)")
-DURATION = number("Seconds until the change reverts automatically (default 0 = stays)")
+DELAY = integer(f"Seconds to wait before acting (default 0 = now). {SECONDS_RULE}")
+DURATION = integer(f"Seconds until Indigo turns it to the opposite by itself (default 0 = this "
+                   f"command sets no timer; one set earlier still runs). {SECONDS_RULE}")
 FOLDER_ID = id_or_name("Target folder id (0 = root)")
 
 AUTOMATION_KINDS = ("trigger", "schedule", "action_group")
@@ -65,8 +69,8 @@ def numeric_id(value: Any, field: str, by_name: str) -> Any:
         return value
     if isinstance(value, float) and value.is_integer():
         return int(value)
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str) and as_id(value) is not None:
+        return as_id(value)
     return refuse(f"{field} must be a numeric id, got {value!r}. For a name use {by_name} "
                   f"or search_entities.")
 

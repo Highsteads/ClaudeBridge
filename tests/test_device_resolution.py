@@ -48,7 +48,7 @@ class _Store:
     def __init__(self, hits):
         self.hits, self.top_k = hits, None
 
-    def search(self, query, entity_types, top_k, similarity_threshold):
+    def search(self, query, entity_types, top_k, similarity_threshold, by_name=False):
         self.top_k = top_k
         hits = [dict(h) for h in self.hits][:top_k]
         return hits, {"total_found": len(self.hits), "total_returned": len(hits),
@@ -59,16 +59,16 @@ def _hit(i, name):
     return {"id": i, "name": name, "_entity_type": "device", "_similarity_score": 1.0}
 
 
-def test_a_word_in_the_query_no_longer_sets_the_count_when_top_k_is_given():
+def test_a_word_in_the_query_never_sets_the_count():
     store = _Store([_hit(1, "Landing One Nightlight"), _hit(2, "Landing One")])
     names = {1: "Landing One Nightlight", 2: "Landing One"}
     provider = MagicMock()
     provider.get_device = lambda i: {"id": i, "name": names[i]}
     handler = SearchEntitiesHandler(provider, store, logger=logging.getLogger("t"))
-    handler.search("Landing One", entity_types=["devices"], top_k=50)
-    assert store.top_k == 50
-    handler.search("Landing One", entity_types=["devices"])
-    assert store.top_k == 1, "without the override the parser still reads 'one'"
+    for limit in ({"top_k": 50}, {}):
+        reply = handler.search("Landing One", entity_types=["devices"], **limit)
+        assert [d["id"] for d in reply["results"]["devices"]] == [2], limit
+        assert store.top_k > 1000, "the index gives every match; the cut comes after"
 
 
 def test_resolve_device_asks_for_a_fixed_count_and_finds_the_exact_name():

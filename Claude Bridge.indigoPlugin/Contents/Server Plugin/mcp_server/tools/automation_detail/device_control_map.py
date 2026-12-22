@@ -50,9 +50,11 @@ except ImportError:
 from ..base_handler import BaseToolHandler
 from ...adapters.indidb import schema
 from ...common import plugin_prefs
+from ...common.id_text import holds_id, ids_in
 from ...common.script_refs import find_script_references, scripts_dirs
 from . import detail_renderer
-from .automation_detail_handler import AUTOMATION_LOG_SOURCES
+from .automation_detail_handler import (AUTOMATION_LOG_SOURCES, live_variables,
+                                        variables_holding)
 
 # Roles that mean "this can change the device", against roles that only read it.
 CONTROL_ROLES = ("acts_on", "script_reference", "plugin_config_reference")
@@ -185,25 +187,6 @@ def _steps_of(record: Dict[str, Any]) -> List[Any]:
     return []
 
 
-def id_in_value(value: Any, entity_id: int) -> bool:
-    """Does a stored setting hold this id? An int, a digit string, or one
-    entry of a comma- or space-separated list; dicts and lists are searched."""
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value == entity_id
-    if isinstance(value, str):
-        text = value.strip()
-        if text == str(entity_id):
-            return True
-        return str(entity_id) in re.split(r"[\s,;]+", text)
-    if isinstance(value, dict):
-        return any(id_in_value(v, entity_id) for v in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(id_in_value(v, entity_id) for v in value)
-    return False
-
-
 def _plain_dict(value: Any) -> Optional[Dict[str, Any]]:
     """An indigo.Dict (not a dict subclass) or dict as a plain dict, else None."""
     if isinstance(value, dict):
@@ -227,18 +210,21 @@ def _plain_value(value: Any) -> Any:
 
 
 def _matching_keys(props: Any, entity_id: int, prefix: str = "") -> List[str]:
-    """Every key path in a nested settings dict whose value holds the id."""
+    """Every key path in a nested settings dict whose value holds the id, or
+    whose key is the id (a plugin's settings for each of its devices)."""
     found: List[str] = []
     props = _plain_value(props)
     if isinstance(props, dict):
         for key, value in props.items():
             path = f"{prefix}{key}"
-            if isinstance(value, (dict, list)):
+            if holds_id(key, entity_id):
+                found.append(path)
+            elif isinstance(value, (dict, list)):
                 found.extend(_matching_keys(value, entity_id, path + "."))
-            elif id_in_value(value, entity_id):
+            elif holds_id(value, entity_id):
                 found.append(path)
     elif isinstance(props, list):
-        if id_in_value(props, entity_id):
+        if holds_id(props, entity_id):
             found.append(prefix.rstrip(".") or "(list)")
     return found
 
@@ -250,12 +236,10 @@ def prefs_file_keys(path: str, entity_id: int) -> List[str]:
     except (ET.ParseError, OSError):
         return []
     keys: List[str] = []
-    wanted = str(entity_id)
     for element in root.iter():
-        text = (element.text or "").strip()
-        if not text or element is root:
+        if element is root:
             continue
-        if text == wanted or wanted in re.split(r"[\s,;]+", text):
+        if holds_id(element.tag, entity_id) or holds_id(element.text or "", entity_id):
             keys.append(element.tag)
     seen = set()
     return [k for k in keys if not (k in seen or seen.add(k))]
@@ -313,27 +297,6 @@ def history_changes(rows: Iterable[Dict[str, Any]]) -> List[Tuple[datetime.datet
 
 
 MAX_WATCHED_SOURCES = 12
-
-
-def ids_in(value: Any) -> List[int]:
-    """Every id-shaped value (6 to 12 digits) in a nested settings value."""
-    found: List[int] = []
-    value = _plain_value(value)
-    if isinstance(value, bool):
-        return found
-    if isinstance(value, int):
-        if 100000 <= value <= 999999999999:
-            found.append(value)
-    elif isinstance(value, str):
-        found.extend(int(t) for t in re.split(r"[\s,;]+", value.strip())
-                     if t.isdigit() and 6 <= len(t) <= 12)
-    elif isinstance(value, dict):
-        for v in value.values():
-            found.extend(ids_in(v))
-    elif isinstance(value, list):
-        for v in value:
-            found.extend(ids_in(v))
-    return found
 
 
 def change_direction(what: str) -> Optional[str]:
@@ -429,6 +392,7 @@ class DeviceControlMap(BaseToolHandler):
         script_dirs_provider: Optional[Callable[[], List[str]]] = None,
         history_reader: Optional[Callable[[int, int], Dict[str, Any]]] = None,
         logger: Optional[logging.Logger] = None,
+        variables_provider: Optional[Callable[[], Iterable[Any]]] = None,
     ):
         super().__init__(tool_name="device_control_map", logger=logger)
         self.detail = detail_handler
@@ -436,6 +400,7 @@ class DeviceControlMap(BaseToolHandler):
         self.page_reader = page_reader
         self.control_pages_provider = control_pages_provider or _live_control_pages
         self.devices_provider = devices_provider or _live_devices
+        self.variables_provider = variables_provider or live_variables
         self.prefs_dir_provider = prefs_dir_provider or plugin_prefs.prefs_dir
         self.script_dirs_provider = script_dirs_provider or scripts_dirs
         # (device_id, hours) -> a device_history reply. Used when a device's
@@ -490,6 +455,9 @@ class DeviceControlMap(BaseToolHandler):
             reacts = [self._reader_entry(r) for r in refs if r.get("role") == "watches"]
             checks = [self._reader_entry(r) for r in refs
                       if r.get("role") == "condition_reads"]
+            quotes = [self._reader_entry(r) for r in refs
+                      if r.get("role") == "text_reference"]
+            quotes.extend(self._variables_holding_id(device_id, notes))
 
             controls.sort(key=lambda c: (not c.get("enabled", True),
                                          c["entity_type"], str(c.get("name", "")).lower()))
@@ -508,7 +476,7 @@ class DeviceControlMap(BaseToolHandler):
                 "what actually changed the device, including changes with no automation "
                 "behind them.")
             if any(c.get("confidence") == "heuristic" for c in controls) \
-                    or scripts or plugin_held or plugin_prefs_hits:
+                    or scripts or plugin_held or plugin_prefs_hits or quotes:
                 notes.append(
                     "Entries marked heuristic were found by matching the device's id or "
                     "quoted name as text. A match means the id is there, not that the code "
@@ -517,7 +485,9 @@ class DeviceControlMap(BaseToolHandler):
             structure = self.store.freshness()
             checked = bool(structure.get("available"))
             summary = self._summary(name, controls, scripts, pages,
-                                    plugin_held, plugin_prefs_hits, checked)
+                                    plugin_held, plugin_prefs_hits, checked,
+                                    readers=len({(r["entity_type"], r["id"])
+                                                 for r in reacts + checks + quotes}))
             if not checked:
                 notes.insert(0, "Indigo's database file could not be read, so no trigger, "
                                 "schedule or action group was checked. An empty list of "
@@ -535,6 +505,7 @@ class DeviceControlMap(BaseToolHandler):
                 "plugin_settings": plugin_prefs_hits,
                 "reacts_to_it": reacts,
                 "checks_it": checks,
+                "quotes_it": quotes,
                 "notes": notes,
                 "structure_source": structure,
             }
@@ -864,7 +835,15 @@ class DeviceControlMap(BaseToolHandler):
                     f"which acts on the device")
         return None
 
-    # Plugins that hold the id ----------------------------------------------
+    # Variables and plugins that hold the id --------------------------------
+
+    def _variables_holding_id(self, device_id: int,
+                              notes: List[str]) -> List[Dict[str, Any]]:
+        try:
+            return variables_holding(self.variables_provider(), "device", device_id)
+        except Exception as exc:
+            notes.append(f"Variables' values could not be read: {exc}")
+            return []
 
     def _devices_holding_id(self, device_id: int,
                             notes: List[str]) -> List[Dict[str, Any]]:
@@ -912,7 +891,7 @@ class DeviceControlMap(BaseToolHandler):
 
     @staticmethod
     def _summary(name, controls, scripts, pages, plugin_held, prefs,
-                 automations_checked: bool = True) -> str:
+                 automations_checked: bool = True, readers: int = 0) -> str:
         kinds = {"schedule": 0, "trigger": 0, "action_group": 0}
         for c in controls:
             kinds[c["entity_type"]] = kinds.get(c["entity_type"], 0) + 1
@@ -935,17 +914,22 @@ class DeviceControlMap(BaseToolHandler):
         unchecked = ("" if automations_checked else
                      " Indigo's automations were not checked: the database file could not "
                      "be read.")
+        # What only watches, checks or quotes the device does not control it,
+        # but it is a use of it, and it breaks if the device is deleted.
+        read_by = (f" {_count(readers, 'automation or variable watches', 'automations or variables watch')}, "
+                   f"{'checks' if readers == 1 else 'check'} or "
+                   f"{'quotes' if readers == 1 else 'quote'} it." if readers else "")
         if not parts:
-            if not automations_checked:
-                return (f"Nothing in the control pages, scripts or plugin settings refers to "
-                        f"{name}.{unchecked}")
-            return (f"Nothing in Indigo's automations, control pages, scripts or plugin "
-                    f"settings refers to {name}.")
+            searched = ("the control page buttons, scripts or plugin settings"
+                        if not automations_checked else
+                        "Indigo's automations, control page buttons, scripts or plugin settings")
+            verb = "controls" if readers else "refers to"
+            return f"Nothing in {searched} {verb} {name}.{read_by}{unchecked}"
         disabled = sum(1 for c in controls if c.get("enabled") is False)
         text = f"{name} is referred to by {_join(parts)}.{unchecked}"
         if disabled:
             text += f" {_count(disabled, 'of the automations is', 'of the automations are')} disabled."
-        return text
+        return text + read_by
 
     def _changes_from_history(self, device_id, days, window, wanted):
         """Changes from SQL Logger history when the log has none. Returns
@@ -987,10 +971,13 @@ class DeviceControlMap(BaseToolHandler):
         return mapped.get("controls", []) if isinstance(mapped, dict) else []
 
     def _watched_sources(self, controls: List[Dict[str, Any]],
-                         device_id: int) -> List[Dict[str, Any]]:
+                         device_id: int,
+                         notes: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """For each trigger that can change the device, the devices it fires
         on: a device-state trigger's device, or the devices named in a plugin
-        event's settings (a Device Activity Monitor group, for example)."""
+        event's settings (a Device Activity Monitor group, for example). A
+        device whose state the settings only quote is not watched, so ids_in
+        leaves it out. A note says so when there are more than the limit."""
         out, seen = [], set()
         for c in controls:
             if c["entity_type"] != "trigger":
@@ -1014,6 +1001,14 @@ class DeviceControlMap(BaseToolHandler):
             for wid in ids:
                 if wid == device_id or (c["id"], wid) in seen:
                     continue
+                if len(out) >= MAX_WATCHED_SOURCES:
+                    if notes is not None:
+                        notes.append(
+                            f"The triggers that can change it watch more than "
+                            f"{MAX_WATCHED_SOURCES} devices. Only the first "
+                            f"{MAX_WATCHED_SOURCES} were looked at, so a change one of the "
+                            f"others caused may have no cause shown.")
+                    return out
                 seen.add((c["id"], wid))
                 out.append({"trigger_id": c["id"], "trigger": c["name"],
                             "device_id": wid,
@@ -1022,8 +1017,6 @@ class DeviceControlMap(BaseToolHandler):
                             "hidden": bool(record.get("Stealth")),
                             "direction": word_direction(
                                 f"{c['name']} {c.get('action', '')} {c.get('script', '')}")})
-                if len(out) >= MAX_WATCHED_SOURCES:
-                    return out
         return out
 
     def _watched_times(self, watched_id: int, days: int, cache: Dict[Any, Any],
@@ -1207,7 +1200,8 @@ class DeviceControlMap(BaseToolHandler):
             script_times = [ts for ts, _ in script_lines]
             controls = self._controllers(device_id)
             hidden = self._hidden_controllers(device_id, controls)
-            watchers = self._watched_sources(controls, device_id)
+            watch_notes: List[str] = []
+            watchers = self._watched_sources(controls, device_id, watch_notes)
             watch_cache: Dict[Any, Any] = {}
 
             changes: List[Tuple[datetime.datetime, Dict[str, Any]]] = []
@@ -1350,6 +1344,7 @@ class DeviceControlMap(BaseToolHandler):
                 notes.append("Indigo's database file could not be read, so no automation "
                              "could be linked to a change: a change with no cause named here "
                              "may still have been made by one.")
+            notes.extend(watch_notes)
             truncated = sorted(watch_cache.get("_truncated", ()))
             if truncated:
                 notes.append(f"The SQL Logger history of {_join(truncated)} held more rows "

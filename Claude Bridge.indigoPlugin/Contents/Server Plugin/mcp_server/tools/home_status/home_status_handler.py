@@ -33,6 +33,7 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...common.battery import LOW_BATTERY_RULE_ENABLED, low_battery_devices
 from ...common import device_roles
+from ...common.device_props import redact_states
 
 
 def _security_snapshot(devices) -> Dict[str, List[Dict[str, Any]]]:
@@ -598,7 +599,7 @@ class HomeStatusHandler(BaseToolHandler):
                 snap[section] = {
                     "id":     dev.id,
                     "name":   dev.name,
-                    "states": dict(dev.states),
+                    "states": redact_states(dev.states),
                 }
         # Also pull key energy variables
         energy_vars = {}

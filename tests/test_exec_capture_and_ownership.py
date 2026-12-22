@@ -338,7 +338,8 @@ def test_the_thread_hook_is_installed_once_across_a_reload():
     exec_lock._install_routing()
     assert threading.Thread.start is hooked
     saved = sys.stdout, sys.stderr
-    spec = importlib.util.spec_from_file_location("cb_exec_lock_reloaded", exec_lock.__file__)
+    spec = importlib.util.spec_from_file_location(
+        "mcp_server.common.cb_exec_lock_reloaded", exec_lock.__file__)
     fresh = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fresh)
     try:

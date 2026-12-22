@@ -48,11 +48,9 @@ class QueryParser:
         query_lower = query.lower()
         
         # Determine entity types to search
-        # If device_types is provided, we only search devices
-        if device_types is not None and len(device_types) > 0:
-            params["entity_types"] = ["devices"]
-        # Otherwise use explicit entity_types parameter if provided
-        elif entity_types is not None:
+        # An explicit entity_types decides; an empty list means none was given.
+        # device_types narrows only the devices, so it changes nothing here.
+        if entity_types:
             # Convert singular entity types to the plural keys the entity index uses
             plural_mapping = {
                 "device": "devices",
@@ -62,7 +60,8 @@ class QueryParser:
                 "schedule": "schedules",
                 "control_page": "control_pages",
             }
-            params["entity_types"] = [plural_mapping.get(et, et) for et in entity_types]
+            params["entity_types"] = list(dict.fromkeys(
+                plural_mapping.get(et, et) for et in entity_types))
         # Finally, parse from query if no explicit parameters
         else:
             params["entity_types"] = self._extract_entity_types(query_lower)
@@ -78,12 +77,8 @@ class QueryParser:
         else:
             params["state_detected"] = False
 
-        # A device_types filter is applied AFTER the store truncates to top_k
-        # (SearchEntities.search -> _filter_devices_by_type). Over-fetch so the
-        # type filter sees a full candidate set — otherwise a query that also
-        # fuzzy-matches many other-type entities can truncate the matching-type
-        # devices away and the filtered result comes back short or empty. Mirrors
-        # the state-filter over-fetch above.
+        # Someone who names a type wants the devices of that type, not ten of
+        # them. The filter itself runs over every match, before this limit.
         if device_types is not None and len(device_types) > 0:
             params["top_k"] = max(params["top_k"], 50)
         
@@ -106,9 +101,9 @@ class QueryParser:
             return 20, True  # Moderate results with minimal fields
         elif re.search(r'\bfew\b', query_lower) or re.search(r'\bsome\b', query_lower):
             return 5, False  # Few results with full fields
-        elif re.search(r'\bone\b', query_lower) or re.search(r'\bsingle\b', query_lower):
-            return 1, False  # Single result with full fields
-        
+
+        # "one" and "single" are not counts: they are parts of names ("Landing
+        # One"), and a limit of 1 hid the very device that was asked for.
         # Default result count with full fields
         return 10, False
     

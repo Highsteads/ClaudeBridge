@@ -9,10 +9,12 @@
 
 from typing import Any
 
+from ..common.names import as_id
 from ..common.paging import paged_reply, paging_args
 from ..registry import tool
 from ._schema import (AUTOMATION_ID, AUTOMATION_KIND, AUTOMATION_KINDS, DEVICE, bad_choice, boolean,
                       coerce_bool, enum, id_or_name, integer, number, refuse, string)
+from ..common.arg_coercion import SECONDS_RULE, whole_seconds
 from ..tools.base_handler import CallerError
 from ..tools.schedule_control.schedule_control_handler import (_resolve_action_group,
                                                                 _resolve_schedule,
@@ -145,8 +147,10 @@ def get_dependencies(ctx, kind, id):
                    "'script_reference', with line numbers) which getDependencies does not "
                    "cover. Also text-scans EMBEDDED scripts — scripted conditions, "
                    "trigger/schedule action scripts and action-group scripts — by numeric ID and "
-                   "by quoted name, and those hits carry confidence 'heuristic'. Plugins that "
-                   "hard-code an ID in their own source remain uncovered. Richer than "
+                   "by quoted name, and finds IDs quoted in messages, values and variables "
+                   "(%%d:ID:state%%, %%v:ID%%; role 'text_reference'); those hits carry "
+                   "confidence 'heuristic'. Other devices' settings, and plugins that "
+                   "hard-code an ID in their own source, remain uncovered. Richer than "
                    "get_dependencies for automation debugging and safe-delete checks."),
       properties={
           "entity_type": enum(["device", "variable", "action_group"],
@@ -207,7 +211,7 @@ def investigate_event(ctx, device_id=None, search_text=None, around_time=None, o
                    "to 60% after 120 seconds...). Also control page buttons that act on it, "
                    "script files that mention it and which automations run them, other "
                    "devices and plugin settings files that hold its id, and what merely "
-                   "watches or checks it. Text matches are marked heuristic. Use it to answer "
+                   "watches, checks or quotes it. Text matches are marked heuristic. Use it to answer "
                    "'what turns this on?' or 'what could switch this at 8pm?'; use "
                    "explain_device_changes for what actually did."),
       properties={
@@ -289,12 +293,13 @@ def _is_number(value):
       description="Execute an action group, by ID or exact name",
       properties={"action_group_id": id_or_name("The action group's ID, or its exact name "
                                                 "(case-insensitive)"),
-                  "delay": number("Optional delay in seconds")},
+                  "delay": integer("Leave out: Indigo cannot delay an action group, so any "
+                                   "wait is refused and nothing runs")},
       required=["action_group_id"])
 def action_execute_group(ctx, action_group_id, delay=None):
     # The handler takes an integer id only, so a name used to come back as
     # "action_group_id must be an integer". Resolve it here, by exact name.
-    if isinstance(action_group_id, str) and not action_group_id.strip().lstrip("-").isdigit():
+    if isinstance(action_group_id, str) and as_id(action_group_id, signed=True) is None:
         try:
             group = _resolve_action_group(action_group_id)
         except CallerError as exc:
@@ -317,7 +322,7 @@ def action_execute_group(ctx, action_group_id, delay=None):
 def execute_schedule_now(ctx, schedule_id, ignore_conditions=None):
     # The handler takes a numeric id only, so a name (which the schema and the
     # confirm step both accept) failed after the token was spent (finding 126).
-    if isinstance(schedule_id, str) and not schedule_id.strip().lstrip("-").isdigit():
+    if isinstance(schedule_id, str) and as_id(schedule_id, signed=True) is None:
         try:
             sched = _resolve_schedule(schedule_id)
         except CallerError as exc:
@@ -406,35 +411,20 @@ def fire_indigo_event(ctx, name, data=None, source="claude"):
 
 # ── Changing ─────────────────────────────────────────────────────────────────
 
-def _bad_seconds(name, value):
-    """A refusal when an optional seconds argument is not a whole number >= 0.
-    Indigo's enable() takes whole seconds, and int() of 2.7 or -5 quietly sent
-    something other than what was asked."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return refuse(f"set_enabled: {name} must be a number of seconds, got {value!r}")
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return refuse(f"set_enabled: {name} must be a number of seconds, got {value!r}")
-    if number < 0 or not number.is_integer():
-        return refuse(f"set_enabled: {name} must be a whole number of seconds, 0 or more, "
-                      f"got {value!r}")
-    return None
-
-
 @tool("set_enabled", scope="write", invalidates={"trigger", "schedule"},
       description=("Enable or disable a trigger or schedule, by id or name. Optionally delay "
-                   "the change (delay_seconds) and/or revert it automatically after "
-                   "duration_seconds — e.g. silence a motion trigger for 30 minutes."),
+                   "the change (delay_seconds) and/or switch it back after duration_seconds — "
+                   "e.g. silence a motion trigger for 30 minutes. A duration on something "
+                   "already in the state asked for is refused: Indigo would switch it to the "
+                   "opposite at the end."),
       properties={
           "kind": enum(["trigger", "schedule"], "trigger or schedule"),
           "id": AUTOMATION_ID,
           "enabled": boolean("true to enable, false to disable"),
-          "delay_seconds": number("Seconds to wait before changing (optional)"),
-          "duration_seconds": number("Revert automatically after this many seconds "
-                                     "(optional)"),
+          "delay_seconds": integer(f"Seconds to wait before changing (optional). "
+                                   f"{SECONDS_RULE}"),
+          "duration_seconds": integer(f"Switch it back after this many seconds (optional). "
+                                      f"{SECONDS_RULE}"),
       },
       required=["kind", "id", "enabled"])
 def set_enabled(ctx, kind, id, enabled, delay_seconds=None, duration_seconds=None):
@@ -445,10 +435,11 @@ def set_enabled(ctx, kind, id, enabled, delay_seconds=None, duration_seconds=Non
     # as False, so a client sending every property disabled the automation.
     if enabled is None:
         return refuse("set_enabled: enabled is required — true to enable, false to disable")
-    for name, value in (("delay_seconds", delay_seconds), ("duration_seconds", duration_seconds)):
-        bad = _bad_seconds(name, value)
-        if bad:
-            return bad
+    try:
+        delay_seconds = whole_seconds(delay_seconds, "delay_seconds")
+        duration_seconds = whole_seconds(duration_seconds, "duration_seconds")
+    except ValueError as bad:
+        return refuse(f"set_enabled: {bad}")
     sc = ctx.schedule_control_handler
     verb = "enable" if coerce_bool(enabled) else "disable"
     return getattr(sc, f"{verb}_{kind}")(id, delay_seconds=delay_seconds,
@@ -479,7 +470,10 @@ def update_automation(ctx, kind, id, fields):
 
 @tool("delete_automation", scope="admin", destructive=True, refresh_search=True,
       invalidates={"trigger", "schedule", "action_group"},
-      description="Permanently delete a trigger, schedule or action group.",
+      description=("Permanently delete a trigger, schedule or action group. Automations that "
+                   "use it (a trigger that runs a deleted action group) go too, or lose a "
+                   "step: the refusal that asks for confirm=true names them, and the reply "
+                   "lists in also_deleted what went."),
       properties={"kind": AUTOMATION_KIND, "id": id_or_name("Numeric id")},
       required=["kind", "id"])
 def delete_automation(ctx, kind, id):

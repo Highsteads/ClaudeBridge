@@ -3,19 +3,31 @@ Search entities handler for natural language search of Indigo entities.
 """
 
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
+from ...common import names
 from ...common.entity_index import EntityIndex
 from ...common.indigo_device_types import DeviceClassifier
 from ...common.state_filter import StateFilter
 from ..base_handler import BaseToolHandler
 from .automation_rows import LIVE_KINDS, read_live
 from .query_parser import QueryParser
-from .result_formatter import ResultFormatter
+from .result_formatter import ResultFormatter, is_full_match
+
+# The index is asked for every match. What to leave out is decided here, after
+# the filters: a list cut first can lose every device the filter was for.
+_EVERY_MATCH = 1_000_000
+
+# Rows a filtered search may show, and how far near misses may fill a reply.
+_FILTERED_LIMIT = 50
+_NEAR_MISS_ROWS = 10
+
+# Other matches named beside a single exact one.
+_ALSO_SHOWN = 5
 
 
 class SearchEntitiesHandler(BaseToolHandler):
@@ -68,16 +80,23 @@ class SearchEntitiesHandler(BaseToolHandler):
             device_types: Optional list of device types to filter by
             entity_types: Optional list of entity types to search
             state_filter: Optional state conditions to apply after semantic search
-            top_k: Fixed result count, overriding the one QueryParser reads
-                from words in the query. Device resolution passes a NAME
-                here, and a name such as "Landing One" must not shrink the
-                result to one hit (the word "one") and hide the device that
-                is called exactly that.
+            top_k: Set when a NAME is being looked up: the most hits to
+                return, whatever the words in it suggest, near misses
+                included, since any of them can make the name ambiguous.
             
         Returns:
             Dictionary with formatted search results
         """
         try:
+            # Every search and every by-name tool comes through here.
+            if not str(query or "").strip():
+                return {"success": False,
+                        "error": ("query is required: a name or a few words. To list "
+                                  "everything, use list_devices or list_variables.")}
+            refusal = names.too_long(query)
+            if refusal:
+                return {"success": False, "error": refusal}
+
             # An EMPTY device_types list means "no filter", as it does in the
             # wrapper and in QueryParser, which both test truthiness. This method
             # tested `is not None`, so an empty list skipped the validation and
@@ -85,6 +104,8 @@ class SearchEntitiesHandler(BaseToolHandler):
             # nothing discarded every device from the results.
             if not device_types:
                 device_types = None
+            if not state_filter:
+                state_filter = None
 
             # Concise query logging
             query_short = query[:50] + "..." if len(query) > 50 else query
@@ -103,8 +124,11 @@ class SearchEntitiesHandler(BaseToolHandler):
 
             # Parse query to determine search parameters
             search_params = self.query_parser.parse(query, device_types, entity_types)
+            limit = search_params["top_k"]
+            if state_filter is not None:
+                limit = max(limit, _FILTERED_LIMIT)
             if top_k is not None:
-                search_params["top_k"] = max(1, int(top_k))
+                limit = max(1, int(top_k))
 
             # Triggers, schedules and control pages are read from Indigo now,
             # not from the index (see automation_rows).
@@ -113,61 +137,71 @@ class SearchEntitiesHandler(BaseToolHandler):
 
             # Text search works best with the original query — LLM expansion
             # turns "conservatory lamp" into long descriptions that break substring matching
-            index_args = {"extra": extra} if extra else {}
-            raw_results, search_metadata = self.entity_index.search(
+            index_args: Dict[str, Any] = {"extra": extra} if extra else {}
+            if top_k is not None:
+                index_args["by_name"] = True
+            hits, _ = self.entity_index.search(
                 query=query,
                 entity_types=search_params["entity_types"],
-                top_k=search_params["top_k"],
+                top_k=_EVERY_MATCH,
                 similarity_threshold=search_params["threshold"],
                 **index_args,
             )
 
+            if device_types is not None and "devices" in search_params["entity_types"]:
+                hits = self._filter_devices_by_type(hits, device_types)
+
             # The index finds WHICH entities match; what they say now comes
             # from Indigo. The index is rebuilt on renames and every 300 s, so
             # its copy of a light's state or a variable's value can be minutes
-            # old. Refreshed before the filters run, so a state filter judges
-            # the live value too. At most top_k (<= 50) cheap reads.
-            raw_results = self._with_live_values(raw_results)
+            # old. A state filter judges the live value, so it reads every
+            # match first; otherwise only the rows to be shown are read.
+            full = [h for h in hits if is_full_match(h)]
+            near = [h for h in hits if not is_full_match(h)]
+            devices_asked = 0
+            if state_filter is not None and "devices" in search_params["entity_types"]:
+                # The filter justifies a hit, but not one that shares only a
+                # word with the question while others hold all of it.
+                if any(h.get("_entity_type") == "device" for h in full):
+                    near = [h for h in near if h.get("_entity_type") != "device"]
+                full, full_asked = self._filter_by_state(full, state_filter)
+                near, near_asked = self._filter_by_state(near, state_filter)
+                devices_asked = full_asked + near_asked
 
-            # Short-circuit: strong exact match — return only the top result.
-            # Rewrite the metadata to match the final set, otherwise the store's
-            # pre-truncation counts make the summary claim a truncation that did
-            # not happen (and spuriously suggest list_devices for "more").
-            #
-            # NOT when a post-search filter is coming. QueryParser deliberately
-            # over-fetches (top_k >= 50) so the type and state filters below see a
-            # full candidate set; truncating to one first throws those candidates
-            # away, and if that single hit then fails the filter the answer is
-            # empty even though matching devices were in the set.
-            #
-            # AND only for a name that EQUALS the query. Any name merely
-            # containing the query also scores 1.0, so the old ">= 0.95" test
-            # made "kitchen" return one of fourteen kitchen devices (2.27.3).
-            exact = self._exact_name_matches(raw_results, query)
-            if (device_types is None and state_filter is None
-                    and len(exact) == 1):
-                raw_results = exact
-                if search_metadata:
-                    search_metadata = {**search_metadata,
-                                       "total_found": 1, "total_returned": 1, "truncated": False}
-            elif exact:
-                # Several share the name, or a filter follows: keep them all,
-                # exact ones first (they tie at 1.0 with every name that
-                # merely contains the query).
+            if top_k is not None:
+                shown = (full + near)[:limit]
+            else:
+                shown = full[:limit]
+                shown += near[:max(0, min(limit, _NEAR_MISS_ROWS) - len(shown))]
+            if state_filter is None:
+                shown = self._with_live_values(shown)
+
+            # One thing is called exactly what was asked for: return just that,
+            # and say what else matched, or "front door" would hide that there
+            # is a Front Door Lock. Only for a name that EQUALS the query: any
+            # name merely containing it also scores 1.0, so an older ">= 0.95"
+            # test made "kitchen" return one of fourteen kitchen devices.
+            exact = self._exact_name_matches(shown, query)
+            also: List[Dict[str, Any]] = []
+            if device_types is None and state_filter is None and len(exact) == 1:
+                only = exact[0]
+                also = [h for h in full
+                        if (h.get("_entity_type"), h.get("id"))
+                        != (only.get("_entity_type"), only.get("id"))]
+                shown, total = exact, 1
+            else:
+                # Several share the name, or a filter was given: keep them
+                # all, the exact ones first.
                 exact_ids = {id(r) for r in exact}
-                raw_results.sort(key=lambda r: id(r) not in exact_ids)
-
-            # Apply device type filtering if specified
-            if device_types is not None and "devices" in search_params["entity_types"]:
-                raw_results = self._filter_devices_by_type(raw_results, device_types)
+                shown.sort(key=lambda r: id(r) not in exact_ids)
+                total = len(full) if len(full) > len(shown) else len(shown)
+                if not full:
+                    total = max(total, len(near))
+            search_metadata = {"total_found": total, "total_returned": len(shown),
+                               "truncated": total > len(shown)}
 
             # Group results by entity type
-            grouped_results = self._group_results_by_type(raw_results, live_kinds)
-
-            # Apply state filtering if specified
-            if state_filter is not None and grouped_results.get("devices"):
-                filtered_devices = StateFilter.filter_by_state(grouped_results["devices"], state_filter)
-                grouped_results["devices"] = filtered_devices
+            grouped_results = self._group_results_by_type(shown, live_kinds)
 
             # Log results summary
             device_count = len(grouped_results.get("devices", []))
@@ -189,6 +223,22 @@ class SearchEntitiesHandler(BaseToolHandler):
                                 and "devices" in search_params["entity_types"])
             )
 
+            if also:
+                formatted_results["also_matching"] = {
+                    "count": len(also),
+                    "first": [{"id": h.get("id"), "name": h.get("name"),
+                               "type": h.get("_entity_type")} for h in also[:_ALSO_SHOWN]]}
+                formatted_results["summary"] += (
+                    f"; the only one called exactly that, {len(also)} more matched "
+                    f"(see also_matching)")
+            if devices_asked and not formatted_results["results"].get("devices"):
+                formatted_results["note"] = (
+                    f"{devices_asked} device(s) matched '{query}', and none of them met "
+                    f"the state filter.")
+            if device_types is not None and "devices" not in search_params["entity_types"]:
+                formatted_results["device_types_note"] = (
+                    "device_types narrows devices only, and entity_types left devices out, "
+                    "so it changed nothing.")
             if live_kinds:
                 # Read from Indigo for this search, and so never cached.
                 formatted_results["read_live"] = live_kinds
@@ -204,6 +254,18 @@ class SearchEntitiesHandler(BaseToolHandler):
         except Exception as e:
             return self.handle_exception(e, f"searching for '{query}'")
     
+    def _filter_by_state(self, hits: List[Dict[str, Any]],
+                         state_filter: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+        """(hits without the devices whose state, read now, fails the filter,
+        how many devices were judged). Other kinds have no states and stay."""
+        live = self._with_live_values(hits)
+        devices = [h for h in live if h.get("_entity_type") == "device"]
+        if not devices:
+            return live, 0
+        passed = {id(h) for h in StateFilter.filter_by_state(devices, state_filter)}
+        return ([h for h in live if h.get("_entity_type") != "device" or id(h) in passed],
+                len(devices))
+
     def _with_live_values(self, raw_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Replace each hit's indexed data with Indigo's current data, keeping
         the search's own bookkeeping keys. A hit Indigo no longer has (deleted

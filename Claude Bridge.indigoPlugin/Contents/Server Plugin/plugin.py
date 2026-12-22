@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 # Filename:    plugin.py
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
-# Author:      CliveS & Claude Fable 5.2
-# Date:        17-12-2026
-# Version:     3.14.0
+# Author:      CliveS & Claude Opus 5.6
+# Date:        22-12-2026
+# Version:     3.14.1
 
 try:
     import indigo
@@ -12,6 +12,7 @@ except ImportError:
     pass
 
 import html as _html
+import ipaddress
 import json
 import logging
 import os
@@ -71,8 +72,10 @@ WEBHOOK_ALLOWLIST         = _get_secret("WEBHOOK_ALLOWLIST", [])
 
 # Import our modules
 from mcp_server import client_setup, orphan_prefs, runtime_config
+from mcp_server.common import web_address
 from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
 from mcp_server.common.entity_index import index_fields_changed
+from mcp_server.common.text_safety import install_log_text_filter, server_log
 from mcp_server.mcp_handler import MCPHandler
 from mcp_server.security.secret_redactor import SecretRedactor
 from mcp_server.webhooks import SubscriptionStore, SubscriptionManager, WebhookDispatcher
@@ -80,6 +83,9 @@ from mcp_server.webhooks.allowlist_loader import load_allowlist
 from mcp_server.tools.webhooks import WebhookHandler
 # The bundled copy, imported directly as well, for as_bool.
 from plugin_utils import as_bool
+
+# The shared address range (RFC 6598) that private networks such as Tailscale use.
+_PRIVATE_NETWORK_RANGE = ipaddress.ip_network("100.64.0.0/10")
 
 
 ################################################################################
@@ -139,6 +145,10 @@ class Plugin(indigo.PluginBase):
             self._ts_filter = install_timestamp_filter(self, enabled=self.timestamp_enabled)
         else:
             self._ts_filter = None
+        # After the timestamp filter, which rewrites the message: every line
+        # the plugin logs stays one event log entry, whoever wrote the text.
+        install_log_text_filter(self.logger, (getattr(self, "indigo_log_handler", None),
+                                              getattr(self, "plugin_file_handler", None)))
 
         # Startup banner moved to showPluginInfo on demand (revised 25-May-2026
         # following Indigo's plugin-logging guidance).
@@ -229,92 +239,64 @@ class Plugin(indigo.PluginBase):
 
     def _get_mcp_client_urls(self) -> list:
         """
-        Detect and return all available URLs for MCP client connections.
+        Every address an MCP client can reach the plugin at, the one for this
+        Mac first, each with a line saying when to use it.
 
-        Returns a list of dicts with 'label', 'url', and 'config' keys for each access method:
-        - localhost URL (always available)
-        - hostname-based URL (if detectable)
-        - IP address-based URLs (all non-localhost IPs)
-        - Indigo Reflector URL (if configured)
-
-        :return: List of URL dicts [{"label": "...", "url": "...", "config": {...}}, ...]
+        :return: List of dicts [{"label": "...", "url": "...", "when": "..."}, ...]
         """
-        urls = []
-        # The scheme and port Indigo's web server really uses (http on 8176
-        # when Indigo cannot say), the same source the proxy is pointed with.
-        scheme, _host, indigo_port = client_setup.web_server_target(self._web_server_url())
-        path = "/message/com.clives.indigoplugin.claudebridge/mcp/"
+        # The scheme and port Indigo's web server really uses on this Mac, from
+        # the same source the proxy is pointed with. Never the Reflector's.
+        scheme, _host, port = client_setup.web_server_target(self._web_server_url())
+        path = client_setup.MCP_PATH
+        name = web_address.network_name()
+        by_name = {"label": "Network (hostname)", "url": f"{scheme}://{name}:{port}{path}",
+                   "when": "for another machine on your home network"}
+        if scheme == "https" and name:
+            # Over https a program checks the name against the certificate,
+            # and Indigo's is made for the Mac, not for "localhost".
+            urls = [{**by_name, "when": "for a program on this Mac, or on another machine on "
+                                        "your home network"}]
+        else:
+            urls = [{"label": "Local", "url": f"{scheme}://localhost:{port}{path}",
+                     "when": "for a program on this Mac"}]
+            if name:
+                urls.append(by_name)
+        for ip in self._own_addresses():
+            when = "for another machine on your home network, if the name above does not work"
+            label = "Network (IP)"
+            if ipaddress.ip_address(ip) in _PRIVATE_NETWORK_RANGE:
+                label = "Private network (IP)"
+                when = "for a machine on the same private network (such as Tailscale), at home or away"
+            urls.append({"label": label, "url": f"{scheme}://{ip}:{port}{path}", "when": when})
 
-        # Helper function to generate Claude Desktop config for a given URL
-        def make_config(url):
-            return {
-                "mcpServers": {
-                    "indigo": {
-                        "command": "npx",
-                        "args": [
-                            "mcp-remote",
-                            url
-                        ]
-                    }
-                }
-            }
+        # The Reflector, if one is set up
+        reflector_url = self._reflector_url()
+        if reflector_url:
+            urls.append({"label": "Remote (Reflector)", "url": f"{reflector_url.rstrip('/')}{path}",
+                         "when": "for anywhere away from home; it needs an API key from your "
+                                 "Indigo account, not a local secret"})
+        return urls
 
-        # Always add localhost URL
-        localhost_url = f"{scheme}://localhost:{indigo_port}{path}"
-        urls.append({
-            "label": "Local",
-            "url": localhost_url,
-            "config": make_config(localhost_url)
-        })
-
+    def _own_addresses(self) -> list:
+        """This Mac's IPv4 addresses that another machine could use."""
+        found = []
         try:
-            # Get hostname and add hostname-based URL
-            hostname = socket.gethostname()
-            if hostname and hostname != "localhost":
-                hostname_url = f"{scheme}://{hostname}:{indigo_port}{path}"
-                urls.append({
-                    "label": "Network (hostname)",
-                    "url": hostname_url,
-                    "config": make_config(hostname_url)
-                })
-
-            # Get all non-localhost IP addresses
-            try:
-                addr_info = socket.getaddrinfo(hostname, None, socket.AF_INET)
-                seen_ips = set()
-                for info in addr_info:
-                    ip = info[4][0]
-                    # Skip localhost IPs and duplicates
-                    if not ip.startswith('127.') and ip not in seen_ips:
-                        seen_ips.add(ip)
-                        ip_url = f"{scheme}://{ip}:{indigo_port}{path}"
-                        urls.append({
-                            "label": "Network (IP)",
-                            "url": ip_url,
-                            "config": make_config(ip_url)
-                        })
-            except Exception as e:
-                self.logger.debug(f"Could not detect network IPs: {e}")
-
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                address = ipaddress.ip_address(ip)
+                if not (address.is_loopback or address.is_link_local) and ip not in found:
+                    found.append(ip)
         except Exception as e:
-            self.logger.debug(f"Could not detect hostname: {e}")
+            self.logger.debug(f"Could not detect network IPs: {e}")
+        return found
 
-        # Try to get Indigo Reflector URL if configured
+    def _reflector_url(self) -> str:
+        """The Reflector's address, or "" when there is none or Indigo cannot say."""
         try:
-            reflector_url = indigo.server.getReflectorURL()
-            if reflector_url:
-                # Remove trailing slash if present
-                reflector_base = reflector_url.rstrip('/')
-                reflector_full_url = f"{reflector_base}{path}"
-                urls.append({
-                    "label": "Remote (Reflector)",
-                    "url": reflector_full_url,
-                    "config": make_config(reflector_full_url)
-                })
+            return indigo.server.getReflectorURL() or ""
         except Exception as e:
             self.logger.debug(f"Could not detect Indigo Reflector URL: {e}")
-
-        return urls
+            return ""
 
     ########################################
     def _migrate_confirm_devices(self) -> None:
@@ -458,6 +440,7 @@ class Plugin(indigo.PluginBase):
                 home           = os.path.expanduser("~"),
                 fallback_token = CLAUDEBRIDGE_BEARER_TOKEN,
                 web_server_url = self._web_server_url(),
+                reflector_url  = self._reflector_url(),
                 transport      = client_setup.normalise_transport(
                     prefs.get("claude_code_transport")),
             )
@@ -473,14 +456,10 @@ class Plugin(indigo.PluginBase):
         return (as_bool(prefs.get("auto_configure_claude_code"), True),
                 client_setup.normalise_transport(prefs.get("claude_code_transport")))
 
-    def _web_server_url(self) -> str:
-        """Indigo's own web server URL, for the proxy to talk to, or "" when
-        Indigo cannot say (the proxy then keeps http://localhost:8176)."""
-        try:
-            return indigo.server.getWebServerURL() or ""
-        except Exception as exc:
-            self.logger.debug(f"Could not read the web server URL: {exc}")
-            return ""
+    @staticmethod
+    def _web_server_url() -> str:
+        """The address of Indigo's web server on this Mac (see web_address)."""
+        return web_address.local_web_server_url()
 
     def _stop_started_components(self) -> None:
         """Undo a half-finished startup: stop the webhook worker and the
@@ -647,41 +626,41 @@ class Plugin(indigo.PluginBase):
     def list_webhooks_menu(self) -> None:
         """Plugins menu: print the current webhook subscriptions (no secrets)."""
         if not self.webhook_manager:
-            indigo.server.log("Webhook subsystem not initialised")
+            server_log("Webhook subsystem not initialised")
             return
         subs = self.webhook_manager.list_all()
-        indigo.server.log(f"Event Webhook subscriptions: {len(subs)} (feature enabled={self.webhooks_enabled})")
+        server_log(f"Event Webhook subscriptions: {len(subs)} (feature enabled={self.webhooks_enabled})")
         for s in subs:
             d = s.to_dict(include_secrets=False)
             tail = "" if d["entity_id"] is None else f":{d['entity_id']}"
-            indigo.server.log(
+            server_log(
                 f"  {d['subscription_id']}  {d['entity_type']}{tail} -> {d['webhook_url']}  "
-                f"enabled={d['enabled']} fires={d['stats']['fires']} "
-                f"last={d['stats'].get('last_error') or 'ok'}")
+                f"{d['stats']['fires']} message(s) so far")
+            server_log(f"      {d['state']}")
 
     def reenable_webhooks_menu(self) -> None:
         """Plugins menu: switch back on every subscription the failure count
-        quarantined. One switched off for another reason (a corrupt stored
-        entity id) stays off."""
+        quarantined, and send what is held for it at once. One switched off for
+        another reason (a corrupt stored entity id) stays off."""
         if not self.webhook_manager:
-            indigo.server.log("Webhook subsystem not initialised")
+            server_log("Webhook subsystem not initialised")
             return
         lifted = self.webhook_manager.reenable_quarantined()
         if lifted:
-            indigo.server.log(f"Re-enabled {len(lifted)} quarantined webhook subscription(s): "
-                              f"{', '.join(lifted)}")
+            server_log(f"Re-enabled {len(lifted)} quarantined webhook subscription(s): "
+                       f"{', '.join(lifted)}")
         else:
-            indigo.server.log("No webhook subscription is quarantined")
+            server_log("No webhook subscription is quarantined")
 
     def clear_webhooks_menu(self) -> None:
         """Plugins menu: delete ALL webhook subscriptions (idempotent)."""
         if not self.webhook_manager:
-            indigo.server.log("Webhook subsystem not initialised")
+            server_log("Webhook subsystem not initialised")
             return
         subs = self.webhook_manager.list_all()
         for s in subs:
             self.webhook_manager.delete(s.subscription_id)
-        indigo.server.log(f"Cleared {len(subs)} webhook subscription(s)")
+        server_log(f"Cleared {len(subs)} webhook subscription(s)")
 
     def shutdown(self) -> None:
         """
@@ -956,7 +935,7 @@ class Plugin(indigo.PluginBase):
             "Preferences/Plugins/com.clives.indigoplugin.claudebridge/scopes.json"
         )
         if scopes_path.exists():
-            indigo.server.log(f"Claude Bridge: scopes.json already exists at: {scopes_path}")
+            server_log(f"Claude Bridge: scopes.json already exists at: {scopes_path}")
             return
         # default_scopes is READ for a new file: a token nobody listed gets
         # read-only access, not everything. Only a NEW file gets this — an
@@ -987,24 +966,24 @@ class Plugin(indigo.PluginBase):
             try:
                 _os.chmod(scopes_path, 0o600)
             except Exception as _e:
-                indigo.server.log(f"Claude Bridge: could not chmod scopes.json to 0600: {_e}",
-                                  isError=True)
-            indigo.server.log(f"Claude Bridge: Wrote starter scopes.json to: {scopes_path}")
-            indigo.server.log("Claude Bridge: Edit the token strings to match your IWS bearer "
-                              "tokens, then use 'Reload scopes.json' to apply.")
+                server_log(f"Claude Bridge: could not chmod scopes.json to 0600: {_e}",
+                           isError=True)
+            server_log(f"Claude Bridge: Wrote starter scopes.json to: {scopes_path}")
+            server_log("Claude Bridge: Edit the token strings to match your IWS bearer "
+                       "tokens, then use 'Reload scopes.json' to apply.")
         except Exception as e:
-            indigo.server.log(f"Claude Bridge: Could not create scopes.json: {e}", isError=True)
+            server_log(f"Claude Bridge: Could not create scopes.json: {e}", isError=True)
 
     def reload_scopes_menu(self) -> None:
         """Reload scopes.json without restarting the plugin."""
         if not self.mcp_handler:
-            indigo.server.log("Claude Bridge: MCP handler not initialized", isError=True)
+            server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
         manager = self.mcp_handler.scope_manager
         ok = manager.reload()
         if ok:
             summary = manager.summary()
-            indigo.server.log(
+            server_log(
                 f"Claude Bridge: scopes.json reloaded — {summary['tokens_configured']} token(s), "
                 f"default={summary['default_scopes']}"
             )
@@ -1047,22 +1026,22 @@ class Plugin(indigo.PluginBase):
     def print_external_tools_menu(self) -> None:
         """Menu action: every provider, its tools and the write gate, to the log."""
         if not self.mcp_handler:
-            indigo.server.log("Claude Bridge: MCP handler not initialized", isError=True)
+            server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
         lines = self.mcp_handler.external_tools.summary()
         if not lines:
-            indigo.server.log("Claude Bridge: no plugin-provided MCP tools — no installed plugin "
-                              "ships Contents/Resources/mcp-manifest.json")
+            server_log("Claude Bridge: no plugin-provided MCP tools — no installed plugin "
+                       "ships Contents/Resources/mcp-manifest.json")
             return
         gate = ("allowed" if self.external_tools_allow_writes
                 else "REFUSED — tick 'Allow plugin-provided tools to make changes' under Configure to allow them")
-        indigo.server.log(f"Claude Bridge — plugin-provided MCP tools (writes {gate}):\n"
-                          + "\n".join(lines))
+        server_log(f"Claude Bridge — plugin-provided MCP tools (writes {gate}):\n"
+                   + "\n".join(lines))
 
     def rescan_external_tools_menu(self) -> None:
         """Menu action: re-read every provider manifest now."""
         if not self.mcp_handler:
-            indigo.server.log("Claude Bridge: MCP handler not initialized", isError=True)
+            server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
         try:
             result = self.mcp_handler.refresh_external_tools()
@@ -1070,47 +1049,50 @@ class Plugin(indigo.PluginBase):
                    f"tool(s) from {len(result['providers'])} provider(s)")
             if result["removed"]:
                 msg += f", removed {', '.join(result['removed'])}"
-            indigo.server.log(msg + ". A connected client sees a new tool only from its next session.")
+            server_log(msg + ". A connected client sees a new tool only from its next session.")
         except Exception as e:
-            indigo.server.log(f"Claude Bridge: plugin-provided tool rescan failed: {e}", isError=True)
+            server_log(f"Claude Bridge: plugin-provided tool rescan failed: {e}", isError=True)
 
     def clear_cache_menu(self) -> None:
         """Drop every cached read-tool result."""
         if not self.mcp_handler:
-            indigo.server.log("Claude Bridge: MCP handler not initialized", isError=True)
+            server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
         n = self.mcp_handler.tool_cache.clear()
-        indigo.server.log(f"Claude Bridge: Cleared {n} cached tool result(s)")
+        server_log(f"Claude Bridge: Cleared {n} cached tool result(s)")
 
     def show_health_menu(self) -> None:
         """Menu action: print health snapshot to the Indigo log."""
         if not self.mcp_handler:
-            indigo.server.log("Claude Bridge: MCP handler not initialized", isError=True)
+            server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
         try:
             data = self.mcp_handler.get_health_data(plugin_start_time=self._start_time)
-            indigo.server.log("Claude Bridge — Health Snapshot:\n" +
-                              json.dumps(data, default=str, indent=2))
+            server_log("Claude Bridge — Health Snapshot:\n" +
+                       json.dumps(data, default=str, indent=2))
         except Exception as e:
-            indigo.server.log(f"Claude Bridge: Health snapshot failed: {e}", isError=True)
+            server_log(f"Claude Bridge: Health snapshot failed: {e}", isError=True)
 
     def show_changes_menu(self) -> None:
         """Menu action: print the last 20 changes, newest first, and say where
         the whole change log is kept (3.4.0)."""
         log = getattr(self.mcp_handler, "change_log", None) if self.mcp_handler else None
         if log is None:
-            indigo.server.log("Claude Bridge: the change log is not running", isError=True)
+            server_log("Claude Bridge: the change log is not running", isError=True)
             return
         try:
             from mcp_server.security.change_log import describe
             found = log.read(limit=20)
             lines = [f"Claude Bridge - the last {len(found['entries'])} change(s), newest first:"]
             lines += [f"   {describe(e)}" for e in found["entries"]] or ["   (none recorded yet)"]
+            if found.get("files_not_read"):
+                lines.append("   Not read, as they are not this log's monthly files: "
+                             + ", ".join(found["files_not_read"]))
             lines += ["", f"The whole log, one file a month: {log.folder}",
                       "Claude can read it with the change_log tool."]
-            indigo.server.log("\n".join(lines))
+            server_log("\n".join(lines))
         except Exception as e:
-            indigo.server.log(f"Claude Bridge: could not read the change log: {e}", isError=True)
+            server_log(f"Claude Bridge: could not read the change log: {e}", isError=True)
 
     def show_explorer_url_menu(self) -> None:
         """Menu action: print the tool explorer URL(s) to the Indigo log."""
@@ -1124,7 +1106,7 @@ class Plugin(indigo.PluginBase):
             "",
             "Open in any browser. IWS authentication required (your IWS credentials or local secret).",
         ]
-        indigo.server.log("\n".join(lines))
+        server_log("\n".join(lines))
 
     def show_mcp_client_info_menu(self) -> None:
         """Menu action to show Claude Desktop MCP client connection information."""
@@ -1143,120 +1125,97 @@ class Plugin(indigo.PluginBase):
         docs_url = (f"https://docs.indigodomo.com/{docs_version}/user/remote-access/"
                     f"web-server/#authentication")
 
-        config_lines = [
-            "🌐 Claude Desktop MCP Client Connection Information:",
+        try:
+            proxy_path = str(client_setup.scripts_dir_for(install_folder) / client_setup.PROXY_NAME)
+        except Exception:
+            proxy_path = client_setup.PROXY_NAME
+        script_is_there = os.path.exists(proxy_path)
+        local_url, source = web_address.local_web_server()
+
+        def entry(command, args, **extra):
+            return json.dumps({"mcpServers": {client_setup.SERVER_KEY: {
+                "command": command, "args": args, **extra}}}, indent=2)
+
+        rule = "=" * 80
+        lines = [
+            "🌐 HOW TO CONNECT TO CLAUDE BRIDGE",
             "",
-            "⚠️  AUTHENTICATION REQUIRED: All configurations require a Bearer token with an Indigo API key.",
+            rule,
             "",
-            "📚 In all cases, you will need an API Key. For this, you have two choices:",
-            "  • Indigo Reflector API Key: Obtained from your Reflector settings",
-            "  • Local Secret: Created in secrets.json file",
-            f"    Location: {secrets_json}",
-            f"    Details: {docs_url}",
-            "    Note: Restart Indigo Web Server after creating/modifying this file",
+            "🔧 THE CLAUDE DESKTOP APP ON THIS MAC: the simplest way",
+            "   Put this in the app's claude_desktop_config.json and restart the app. The script it",
+            "   runs is the plugin's own and already holds your access key." if script_is_there else
+            "   runs is not there yet: tick 'Auto-configure Claude Code' under Configure and save.",
             "",
-            "=" * 80,
+            entry("python3", [proxy_path]),
             "",
-            "🔧 SCENARIO 1: HTTPS via Reflector (Most Common, Enables remote access outside your home)",
-            "   • Use when: Accessing Indigo from outside your local network",
-            "   • Security: Encrypted connection with valid SSL certificate",
-            ""
+            rule,
+            "",
+            "📍 THE ADDRESSES THE PLUGIN ANSWERS AT",
+            "",
+        ]
+        for u in urls:
+            lines += [f"   {u['url']}", f"      {u['when']}"]
+        if not any(u["label"].startswith(("Remote", "Private")) for u in urls):
+            lines += ["",
+                      "   Away from home none of these work by themselves. Set up an Indigo Reflector, or join",
+                      "   both machines to a private network such as Tailscale and use this Mac's address there."]
+        if source == web_address.ASSUMED:
+            lines += ["",
+                      f"   Indigo could not say which port its web server uses, so {local_url} is",
+                      "   Indigo's usual one. Change the port if you have changed yours."]
+        lines += [
+            "",
+            "   Every address needs an access key. At home that is a local secret, from",
+            f"   {secrets_json}",
+            f"   Indigo's guide to it: {docs_url}",
+            "",
         ]
 
-        # Find reflector URL for Scenario 1
-        reflector_url = next((u for u in urls if u['label'] == 'Remote (Reflector)'), None)
-        if reflector_url:
-            scenario1_config = {
-                "mcpServers": {
-                    "indigo": {
-                        "command": "npx",
-                        "args": [
-                            "-y",
-                            "mcp-remote",
-                            reflector_url['url'],
-                            "--header",
-                            "Authorization:Bearer YOUR_REFLECTOR_API_KEY"
-                        ]
-                    }
-                }
-            }
-            config_lines.append(json.dumps(scenario1_config, indent=2))
-            config_lines.extend(["", "Setup:", "  1. Configure Indigo Reflector in Web Server Settings", "  2. Use your Reflector API key", "  3. Replace YOUR_REFLECTOR_API_KEY with your Reflector API key", ""])
-        else:
-            config_lines.extend([
-                "⚠️  Reflector not configured. Configure at Indigo > Web Server Settings > Reflector",
-                "   Example URL: https://your-reflector-url.indigodomo.net/message/com.clives.indigoplugin.claudebridge/mcp/"
-            ])
-        config_lines.extend(["", ""])
+        network = next((u for u in urls if u["label"].startswith("Network")), None)
+        if network:
+            args = ["-y", "mcp-remote", network["url"]]
+            extra = {}
+            if network["url"].startswith("https://"):
+                # Trust the one certificate rather than switching verification
+                # off: NODE_TLS_REJECT_UNAUTHORIZED=0 turns off certificate
+                # checks for every connection that Node process makes.
+                extra = {"env": {"NODE_EXTRA_CA_CERTS": "/path/to/your-indigo-certificate.pem"}}
+            else:
+                args.append("--allow-http")
+            args += ["--header", "Authorization:Bearer YOUR_LOCAL_SECRET_KEY"]
+            lines += [
+                rule,
+                "",
+                "🔧 THE CLAUDE DESKTOP APP ON ANOTHER MACHINE AT HOME (needs Node.js there)",
+                "",
+                entry("npx", args, **extra),
+                "",
+                "   Replace YOUR_LOCAL_SECRET_KEY with your local secret.",
+            ]
+            if extra:
+                lines += [
+                    "   If your certificate is self-signed, export it as a .pem file and point",
+                    "   NODE_EXTRA_CA_CERTS at it; otherwise take the env part out. Do NOT set",
+                    "   NODE_TLS_REJECT_UNAUTHORIZED=0, which turns off certificate checks altogether.",
+                ]
+            lines.append("")
+        reflector = next((u for u in urls if u["label"] == "Remote (Reflector)"), None)
+        if reflector:
+            lines += [
+                rule,
+                "",
+                "🔧 THE CLAUDE DESKTOP APP AWAY FROM HOME, THROUGH YOUR REFLECTOR (needs Node.js there)",
+                "",
+                entry("npx", ["-y", "mcp-remote", reflector["url"],
+                              "--header", "Authorization:Bearer YOUR_REFLECTOR_API_KEY"]),
+                "",
+                "   Replace YOUR_REFLECTOR_API_KEY with an API key from your Indigo account.",
+                "",
+            ]
+        lines += self._claude_code_connection_lines()
 
-        config_lines.extend([
-            "=" * 80,
-            "",
-            "🔧 SCENARIO 2: HTTPS on LAN with Self-Signed Certificate",
-            ""
-        ])
-
-        # Find IP or hostname URL for Scenario 2
-        network_url = next((u for u in urls if u['label'] in ['Network (IP)', 'Network (hostname)']), None)
-        if network_url:
-            # Convert HTTP URL to HTTPS for this scenario
-            https_url = network_url['url'].replace('http://', 'https://')
-            scenario2_config = {
-                "mcpServers": {
-                    "indigo": {
-                        "command": "npx",
-                        "args": [
-                            "-y",
-                            "mcp-remote",
-                            https_url,
-                            "--header",
-                            "Authorization:Bearer YOUR_LOCAL_SECRET_KEY"
-                        ],
-                        "env": {
-                            "NODE_EXTRA_CA_CERTS": "/path/to/your-indigo-certificate.pem"
-                        }
-                    }
-                }
-            }
-            config_lines.append(json.dumps(scenario2_config, indent=2))
-            # Trust the one certificate rather than switching verification off:
-            # NODE_TLS_REJECT_UNAUTHORIZED=0 turns off certificate checks for
-            # every connection that Node process makes, which is exactly what
-            # HTTPS is there to prevent.
-            config_lines.extend(["", "Setup:", "  1. Create a local secret (see documentation link above)", "  2. Replace YOUR_LOCAL_SECRET_KEY with your generated local secret", "  3. Export the web server's self-signed certificate as a .pem file and point NODE_EXTRA_CA_CERTS at it, so Node trusts that one certificate", "  4. Do NOT set NODE_TLS_REJECT_UNAUTHORIZED=0 — it turns off certificate checks altogether", "  5. Replace port 8176 if you are not using the default Indigo Web Server port", ""])
-        config_lines.extend(["", ""])
-
-        config_lines.extend([
-            "=" * 80,
-            "",
-            "🔧 SCENARIO 3: HTTP on Local/LAN",
-            "   • Use when: HTTPS is disabled on your Indigo Web Server",
-            ""
-        ])
-
-        # Find IP or hostname URL for Scenario 3 (use same network_url as Scenario 2)
-        if network_url:
-            scenario3_config = {
-                "mcpServers": {
-                    "indigo": {
-                        "command": "npx",
-                        "args": [
-                            "-y",
-                            "mcp-remote",
-                            network_url['url'],
-                            "--allow-http",
-                            "--header",
-                            "Authorization:Bearer YOUR_LOCAL_SECRET_KEY"
-                        ]
-                    }
-                }
-            }
-            config_lines.append(json.dumps(scenario3_config, indent=2))
-            config_lines.extend(["", "Setup:", "  1. Create a local secret (see documentation link above)", "  2. Replace YOUR_LOCAL_SECRET_KEY with your generated local secret", "  3. Replace your-local-hostname-or-ip with your server IP/hostname for LAN access", "  4. Replace port 8176 if you are not using the default Indigo Web Server port", ""])
-        config_lines.extend(["", ""])
-        config_lines.extend(self._claude_code_connection_lines())
-
-        indigo.server.log("\n".join(config_lines))
+        server_log("\n".join(lines))
 
     def _claude_code_connection_lines(self) -> list:
         """How Claude Code on this Mac reaches the plugin, and the Terminal
@@ -1588,14 +1547,20 @@ class Plugin(indigo.PluginBase):
         Pulled out of deviceUpdated() so it can be called from the loop-guard
         early-return path too — see deviceUpdated() docstring.
         """
+        from mcp_server.common.device_props import redact_props, redact_states
         changes = []
+        # Compared as they are, shown with credentials hidden.
+        old_props, new_props = (redact_props(dict(d.pluginProps), self.pluginId)
+                                for d in (origDev, newDev))
+        old_states, new_states = (redact_states(d.states) for d in (origDev, newDev))
 
         # Check property changes (actual configuration)
         for key in newDev.pluginProps:
             old_val = origDev.pluginProps.get(key)
             new_val = newDev.pluginProps.get(key)
             if old_val != new_val:
-                changes.append(f"property '{key}': '{old_val}' -> '{new_val}'")
+                changes.append(f"property '{key}': '{old_props.get(key)}' -> "
+                               f"'{new_props.get(key)}'")
 
         # Check state changes (runtime status)
         for key in newDev.states:
@@ -1603,7 +1568,8 @@ class Plugin(indigo.PluginBase):
                 old_val = origDev.states[key]
                 new_val = newDev.states[key]
                 if old_val != new_val:
-                    changes.append(f"state '{key}': '{old_val}' -> '{new_val}'")
+                    changes.append(f"state '{key}': '{old_states[key]}' -> "
+                                   f"'{new_states[key]}'")
 
         # Check device name change
         if origDev.name != newDev.name:
@@ -1804,9 +1770,9 @@ class Plugin(indigo.PluginBase):
             extras.append(("Timestamps in Log:", "ON" if self.timestamp_enabled else "OFF"))
             log_startup_banner(self.pluginId, self.pluginDisplayName, self.pluginVersion, extras=extras)
         else:
-            indigo.server.log(f"{self.pluginDisplayName} v{self.pluginVersion}")
+            server_log(f"{self.pluginDisplayName} v{self.pluginVersion}")
             try:
-                indigo.server.log(f"scopes.json: {self._scopes_path()}")
+                server_log(f"scopes.json: {self._scopes_path()}")
             except Exception:
                 pass
 
@@ -1827,4 +1793,4 @@ class Plugin(indigo.PluginBase):
         if self._ts_filter:
             self._ts_filter.enabled = self.timestamp_enabled
         state = "ON" if self.timestamp_enabled else "OFF"
-        indigo.server.log(f"[{self.pluginDisplayName}] Timestamps in Log -> {state}")
+        server_log(f"[{self.pluginDisplayName}] Timestamps in Log -> {state}")

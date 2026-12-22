@@ -6,6 +6,7 @@
 # Date:        25-09-2026
 # Version:     1.1 (3.5.0: list_variables pages; variable_history)
 
+from ..common import names
 from ..common.paging import paged_reply, paging_args
 from ..registry import tool
 from ._schema import (boolean, coerce_bool, id_or_name, integer, number, numeric_id, refuse,
@@ -82,18 +83,15 @@ def _resolve_variable(ctx, variable):
     if not text:
         return None, None, "variable is empty"
     rows = ctx.data_provider.get_all_variables() or []
-    if text.lstrip("-").isdigit():
-        vid = int(text)
+    vid = names.as_id(text, signed=True)
+    if vid is not None:
         name = next((r.get("name") for r in rows if r.get("id") == vid), None)
         return vid, name, None
-    exact = [r for r in rows if r.get("name") == text]
-    if not exact:
-        exact = [r for r in rows if str(r.get("name", "")).lower() == text.lower()]
-    if len(exact) == 1:
-        return exact[0].get("id"), exact[0].get("name"), None
-    if exact:
-        ids = ", ".join(str(r.get("id")) for r in exact)
-        return None, None, f"{len(exact)} variables are called {text!r} (ids {ids}); give the id"
+    same = names.called(rows, variable)
+    if len(same) == 1:
+        return same[0].get("id"), same[0].get("name"), None
+    if same:
+        return None, None, names.shared_name(same, variable, "variable")
     return None, None, f"No variable called {text!r}; list_variables or search_entities finds it"
 
 
@@ -124,12 +122,13 @@ def variable_create(ctx, name, value="", folder_id=0):
     return ctx.variable_control_handler.create(name, value, folder_id)
 
 
-@tool("variable_delete", scope="admin", invalidates={"variable"}, refresh_search=True,
+@tool("variable_delete", scope="admin", refresh_search=True,
+      invalidates={"variable", "trigger", "schedule", "action_group"},
       destructive=True,
-      description=("Permanently delete a variable. Destructive — cannot be undone. Indigo "
-                   "also deletes the triggers that watch the variable: the refusal that asks "
-                   "for confirm=true names them, and the reply lists in also_deleted every "
-                   "trigger, schedule and action group that went with it."),
+      description=("Permanently delete a variable. Destructive — cannot be undone. Triggers, "
+                   "schedules and action groups that use it go too, or lose a step: the "
+                   "refusal that asks for confirm=true names them, and the reply lists in "
+                   "also_deleted what went."),
       properties={"variable_id": id_or_name("The variable ID")},
       required=["variable_id"])
 def variable_delete(ctx, variable_id):

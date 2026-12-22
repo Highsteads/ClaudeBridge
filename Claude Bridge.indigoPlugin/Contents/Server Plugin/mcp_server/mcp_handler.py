@@ -20,6 +20,7 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from .adapters.indigo_data_provider import IndigoDataProvider
 from .common.arg_coercion import coerce_to_schema
 from .common.json_encoder import safe_json_dumps
+from .common.text_safety import half_character_in, short_label, whole_text
 from .common.tool_cache import ToolCache
 from .common.entity_index import EntityIndexManager
 from .handlers.list_handlers import ListHandlers
@@ -47,6 +48,7 @@ from .tools.automation_detail import AutomationDetailHandler
 from .tools.automation_detail.device_control_map import DeviceControlMap
 from .adapters.indidb import IndiDbStructureStore
 from .external_tools import ExternalToolManager, manifest_fingerprint
+from .security.scope_manager import _shown as shown_scopes
 from .security.scope_manager import (register_dynamic_scope, required_scope_for,
                                      unregister_dynamic_scopes)
 from .security import change_log as change_log_mod
@@ -670,8 +672,9 @@ class MCPHandler:
         Returns:
             Dict with status, headers, and content for IWS response
         """
-        # Normalize headers to lowercase
-        headers = {k.lower(): v for k, v in headers.items()}
+        # Normalize headers to lowercase. A header is the caller's text too, so
+        # half a character in one is replaced before it is compared or logged.
+        headers = {k.lower(): whole_text(v) for k, v in headers.items()}
         accept = headers.get("accept", "")
 
         # The Origin check the MCP transport requires of every server (DNS
@@ -711,6 +714,20 @@ class MCPHandler:
                 self._json_error(None, -32700, "Parse error"),
                 status=200
             )
+
+        # Half of an emoji (JSON lets one half of the pair through on its own)
+        # cannot be written in any encoding, and real Indigo stops this plugin
+        # the moment one reaches it, even in a log line. So the request goes no
+        # further than this: not logged, not kept, not run.
+        half = half_character_in(payload)
+        if half:
+            is_request = isinstance(payload, dict) and "id" in payload
+            return self._json_response(
+                self._json_error(payload["id"] if is_request else None, -32600,
+                                 f"Invalid Request: the text at {half} holds half of an emoji "
+                                 f"or other character, which cannot be stored or logged. "
+                                 f"Nothing was run. Send the whole character, or leave it out."),
+                status=200 if is_request else 400)
 
         # Handle empty or invalid payload
         if not payload:
@@ -1129,7 +1146,7 @@ class MCPHandler:
         info = meta.get(era.META_CLIENT_INFO)
         if not isinstance(info, dict):
             info = {}
-        name = str(info.get("name") or "unknown")[:80]
+        name = short_label(info.get("name") or "unknown")
         now_ts = time.time()
         lock = getattr(self, "_modern_lock", None)
         if lock is None:
@@ -1146,7 +1163,7 @@ class MCPHandler:
                 entry = clients[name] = {"first_seen": now_ts, "requests": 0}
             entry["last_seen"] = now_ts
             entry["requests"] += 1
-            entry["version"] = str(info.get("version") or "")[:40]
+            entry["version"] = short_label(info.get("version") or "", 40)
         if method == "server/discover":
             self.logger.debug(f"server/discover from {name} (MCP 2026-07-28)")
 
@@ -1205,7 +1222,7 @@ class MCPHandler:
         client_info = params.get("clientInfo")
         if not isinstance(client_info, dict):
             client_info = {}      # null or junk must not fail the handshake
-        client_name = str(client_info.get("name") or "Unknown")
+        client_name = short_label(client_info.get("name") or "Unknown")
 
         if requested_version != self.PROTOCOL_VERSION:
             self.logger.debug(f"Client asked for protocol {requested_version!r}; "
@@ -1223,7 +1240,9 @@ class MCPHandler:
             self._sessions[session_id] = {
                 "created": now_ts,
                 "last_seen": now_ts,
-                "client_info": client_info,
+                # Only what is used, cut short: the client chooses this text.
+                "client_info": {"name": client_name,
+                                "version": short_label(client_info.get("version") or "", 40)},
                 "owner": owner,
             }
 
@@ -1486,8 +1505,8 @@ class MCPHandler:
         except DeleteDenied as dd:
             self.logger.warning(f"⛔ Delete refused for '{tool_name}': {dd}")
             self._log_change(bearer, tool_name, tool_args, "refused", error=str(dd))
-            # Name the triggers that would go with a device before confirm is
-            # sent, not only after (finding 35). Never raises.
+            # Name what would go with it before confirm is sent, not only
+            # after. Never raises.
             return self._json_error(msg_id, -32099,
                                     str(dd) + delete_effects.refusal_note(tool_name, tool_args))
         if (spec is not None and spec.gated) or (spec is None and delete_gate.is_gated(tool_name)):
@@ -1838,7 +1857,7 @@ class MCPHandler:
             "id":      msg_id,
             "result": {
                 "content": [
-                    {"type": "text", "text": text}
+                    {"type": "text", "text": whole_text(text)}
                 ],
                 "isError": bool(is_error),
                 # Hint to clients: 'cache-hit' lets Claude know the data
@@ -1948,6 +1967,7 @@ class MCPHandler:
                 secrets_py_path=os.path.join(os.path.dirname(install), "IndigoSecrets.py"),
                 iws_secrets_path=os.path.join(install, "Preferences", "secrets.json"),
                 extra_values=_plugin_prefs,
+                logger=self.logger,
             )
         return self._secret_redactor
 
@@ -2042,7 +2062,7 @@ class MCPHandler:
         if "read" not in scopes:
             self.logger.warning(
                 f"⛔ Scope denied for resources (token="
-                f"'{self.scope_manager.name_for_token(bearer)}', has={sorted(scopes)})"
+                f"'{self.scope_manager.name_for_token(bearer)}', has={shown_scopes(sorted(scopes))})"
             )
             return self._json_error(msg_id, -32099,
                                     "Resource access requires 'read' scope")
@@ -2174,7 +2194,7 @@ class MCPHandler:
                     {
                         "uri": uri,
                         "mimeType": "application/json",
-                        "text": content
+                        "text": whole_text(content)
                     }
                 ]
             }

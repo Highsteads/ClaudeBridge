@@ -11,7 +11,7 @@ Everything below is under **Plugins → Claude Bridge** in Indigo. Each item wri
 
 | Menu item | What it does |
 |---|---|
-| **Print MCP Client Connection Information** | Writes ready-made settings for the Claude desktop app, three ways: through your Indigo Reflector for use away from home, and on your home network over `https` or plain `http`. It also says where Indigo keeps its local secrets file. The addresses the plugin answers on are logged every time it starts, too. |
+| **Print MCP Client Connection Information** | Writes how to connect to the Event Log. First the simplest settings for the Claude desktop app on this Mac, then every address the plugin answers at, each with a line saying when to use it: on this Mac, from another machine at home, or away from home. Ready-made desktop-app settings for another machine at home follow, and for your Indigo Reflector if you have one. It also says where Indigo keeps its local secrets file. Each start logs the address for this Mac. |
 
 ## Checking on the plugin
 
@@ -33,8 +33,8 @@ Everything below is under **Plugins → Claude Bridge** in Indigo. Each item wri
 
 | Menu item | What it does |
 |---|---|
-| **Print Event Webhook Subscriptions** | Every webhook, with what it watches, where it sends, whether it is switched on, how many messages it has sent and its last error. It never shows the signing key. |
-| **Re-enable Quarantined Event Webhooks** | A webhook whose receiver fails five times in a row is switched off, so it does not keep retrying. Once the receiver is working again, this switches those webhooks back on. |
+| **Print Event Webhook Subscriptions** | Every webhook, with what it watches, where it sends, how many messages it has had, and how it is: working, waiting to try again and when, or switched off, why, and how to put it right. It never shows the signing key. |
+| **Re-enable Quarantined Event Webhooks** | A webhook is switched off after five failed messages in a row. If its receiver could not be reached, it comes back by itself when a trial message gets through, and this sends what it holds at once instead of waiting for the next trial. If its receiver refused the messages, it stays off until you put the receiver right and choose this. |
 | **Clear All Event Webhook Subscriptions** | Deletes every webhook. It cannot be undone. |
 
 ## Tools from other plugins

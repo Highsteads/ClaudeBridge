@@ -19,6 +19,10 @@ exposes. Roles:
                           EMBEDDED script's source (heuristic — text match)
   plugin_config_reference the entity's id appears in a plugin action step's
                           config props (heuristic)
+  text_reference          the entity's id is quoted in a message, a value or
+                          a setting: a %%d:ID:state%% or %%v:ID%% substitution,
+                          or a number in text (heuristic). It is read there,
+                          not acted on, but breaks if the entity is deleted
 
 Compound conditions (Type 100) are recursed. Action-group execution chains
 are followed transitively (cycle-safe, bounded) so "trigger T acts on device
@@ -27,9 +31,10 @@ D via AG A → AG B" comes back with the chain attached.
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from . import schema
+from ...common.id_text import MIN_ID, hits_in
 
 # Bound on AG→AG chain walking; deeper nesting than this is pathological
 # (Indigo's own NestedActionLimit default is 20, real databases use 1-2).
@@ -37,7 +42,18 @@ MAX_CHAIN_DEPTH = 5
 
 # Entity ids are large random integers. Ignore id-shaped values below this
 # floor so ports, delays and percentages never match the heuristics.
-MIN_HEURISTIC_ID = 100000
+MIN_HEURISTIC_ID = MIN_ID
+
+TEXT_ROLE = "text_reference"
+
+# Fields of a step or condition that are not searched for quoted ids: script
+# source has its own search (_index_script_source), and a linked script's
+# bookmark is encoded bytes.
+_NEVER_SEARCHED = ("ScriptSource", "ScriptLink2", "ObjVers", "Class", "Type")
+
+# Fields that hold one id by definition, and the kind each names.
+_ID_FIELDS = (("DeviceID", "device"), ("VarID", "variable"),
+              ("ActionGroupID", "action_group"))
 
 # id-shaped numbers inside embedded script source (6-10 digit standalone ints).
 _SCRIPT_ID_RE = re.compile(r"(?<![\dA-Za-z_.])(\d{6,10})(?![\dA-Za-z_.])")
@@ -236,15 +252,25 @@ def _index_trigger_event(
             detail = f"state '{selector}' {detail}"
         index.add(("device", trigger["DeviceID"]),
                   Reference("trigger", trigger_id, "watches", detail=detail))
+        _index_values(index, "trigger", trigger_id, trigger.get("DeviceStateValue"),
+                      known_ids, TEXT_ROLE, "the value it compares with")
     elif trigger_class == 502 and isinstance(trigger.get("VarID"), int):
         detail = schema.label(schema.VAR_CHANGE_CODES, trigger.get("VarChange"))
         index.add(("variable", trigger["VarID"]),
                   Reference("trigger", trigger_id, "watches", detail=detail))
+        _index_values(index, "trigger", trigger_id, trigger.get("VarValue"),
+                      known_ids, TEXT_ROLE, "the value it compares with")
     elif trigger_class == 598:
         # The event's own settings: a plugin event that names the device
         # fires when the device changes, so it watches it; it does not act on it.
-        _index_plugin_props(index, "trigger", trigger_id,
-                            trigger.get("MetaProps"), known_ids, role="watches")
+        _index_values(index, "trigger", trigger_id, trigger.get("MetaProps"),
+                      known_ids, "watches", "its settings")
+    if trigger_class not in schema.TRIGGER_CLASSES:
+        _index_undecoded(index, "trigger", trigger_id, trigger, known_ids, "watches",
+                         f"a kind of trigger Claude Bridge does not decode "
+                         f"(class {trigger_class})")
+        _index_values(index, "trigger", trigger_id, trigger.get("MetaProps"),
+                      known_ids, "watches", "its settings")
 
 
 def _index_container(
@@ -290,6 +316,10 @@ def _index_conditions(
                              known_ids, known_names,
                              role="condition_reads", origin="condition script")
 
+    _index_loose_values(index, container_kind, container_id, condition,
+                        ("VarID", "VarID2", "DevID", "ConditionList"), known_ids,
+                        "a condition")
+
     if cond_type == 3:
         for key in ("VarID", "VarID2"):
             var_id = condition.get(key)
@@ -322,6 +352,10 @@ def _index_action_steps(
         if not isinstance(step, dict):
             continue
         step_class = step.get("Class")
+        _index_loose_values(index, container_kind, container_id, step,
+                            ("DeviceID", "VarID", "ActionGroupID")
+                            + (("MetaProps",) if step_class == schema.ACTION_CLASS_PLUGIN
+                               else ()), known_ids, "a step")
 
         if step_class == schema.ACTION_CLASS_DEVICE and isinstance(step.get("DeviceID"), int):
             detail = schema.label(schema.DEVICE_ACTION_CODES, step.get("DeviceAction"))
@@ -368,8 +402,13 @@ def _index_action_steps(
                 index.add(("device", step["DeviceID"]),
                           Reference(container_kind, container_id, "acts_on",
                                     detail=str(detail)))
-            _index_plugin_props(index, container_kind, container_id,
-                                step.get("MetaProps"), known_ids)
+            _index_values(index, container_kind, container_id, step.get("MetaProps"),
+                          known_ids, "plugin_config_reference", "a plugin step's settings")
+
+        elif step_class not in schema.ACTION_CLASSES:
+            _index_undecoded(index, container_kind, container_id, step, known_ids, "acts_on",
+                             f"a kind of step Claude Bridge does not decode "
+                             f"(class {step_class})")
 
 
 def _index_script_source(
@@ -416,43 +455,63 @@ def _index_script_source(
             remember(target, f"name '{literal}' found in {origin}")
 
 
-def _index_plugin_props(
+def _index_undecoded(
     index: ReverseIndex,
     container_kind: str,
     container_id: int,
-    props: Any,
+    record: dict,
     known_ids: Dict[int, List[str]],
-    _seen: Optional[Set[TargetKey]] = None,
-    role: str = "plugin_config_reference",
+    role: str,
+    detail: str,
 ) -> None:
-    """Plugin-config heuristic: id-shaped values matching known entities."""
-    if _seen is None:
-        _seen = set()
+    """A kind of step or trigger this module has no table for still names its
+    object in the same field, so it is a use of it; what it does there is not
+    known, so it is marked heuristic."""
+    for key, kind in _ID_FIELDS:
+        ref_id = record.get(key)
+        if isinstance(ref_id, int) and kind in known_ids.get(ref_id, ()):
+            index.add((kind, ref_id), Reference(container_kind, container_id, role,
+                                                detail=detail, confidence="heuristic"))
 
-    if isinstance(props, dict):
-        values = props.values()
-    elif isinstance(props, list):
-        values = props
-    else:
-        return
 
-    for value in values:
-        if isinstance(value, (dict, list)):
-            _index_plugin_props(index, container_kind, container_id, value,
-                                known_ids, _seen, role)
-            continue
-        candidate: Optional[int] = None
-        if isinstance(value, int) and not isinstance(value, bool):
-            candidate = value
-        elif isinstance(value, str) and value.isdigit() and 6 <= len(value) <= 10:
-            candidate = int(value)
-        if candidate is None or candidate < MIN_HEURISTIC_ID:
-            continue
-        for kind in known_ids.get(candidate, ()):
-            target: TargetKey = (kind, candidate)
-            if target in _seen:
+def _index_values(
+    index: ReverseIndex,
+    container_kind: str,
+    container_id: int,
+    value: Any,
+    known_ids: Dict[int, List[str]],
+    role: str,
+    place: str,
+) -> None:
+    """Text-match heuristic: every known id held in a setting, message or
+    value, alone, in a list kept as text, in JSON text or as a key. An id
+    inside a substitution (%%d:ID:state%%, %%v:ID%%) is only read there, so it
+    is a `text_reference` whatever `role` the rest of the value has."""
+    for hit in hits_in(value):
+        where = f"setting '{hit.where}'" if hit.where else place
+        for kind in known_ids.get(hit.id, ()):
+            if hit.substitution and kind != hit.kind:
                 continue
-            _seen.add(target)
-            index.add(target,
-                      Reference(container_kind, container_id, role,
+            matched = hit.text if hit.substitution else f"id {hit.text}"
+            index.add((kind, hit.id),
+                      Reference(container_kind, container_id,
+                                TEXT_ROLE if hit.substitution else role,
+                                detail=f"{matched} found in {where}",
                                 confidence="heuristic"))
+
+
+def _index_loose_values(
+    index: ReverseIndex,
+    container_kind: str,
+    container_id: int,
+    record: dict,
+    decoded: Tuple[str, ...],
+    known_ids: Dict[int, List[str]],
+    place: str,
+) -> None:
+    """Ids quoted anywhere in a step or condition outside the fields already
+    `decoded`: a message's text, a variable's new value, a compared value."""
+    for key, value in record.items():
+        if key not in decoded and key not in _NEVER_SEARCHED:
+            _index_values(index, container_kind, container_id, value, known_ids,
+                          TEXT_ROLE, f"{place} ({key})")

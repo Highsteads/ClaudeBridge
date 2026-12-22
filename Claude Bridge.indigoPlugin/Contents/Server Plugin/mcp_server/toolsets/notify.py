@@ -53,7 +53,8 @@ def send_email(ctx, recipient, subject, body):
 @tool("log_message", scope="write",
       description=("Write a message to the Indigo on-screen event log (Log Viewer). The message "
                    "appears immediately. Use for status updates, confirmations, or debug output "
-                   "that the user can see in the Indigo UI."),
+                   "that the user can see in the Indigo UI. One message is one entry: lines after "
+                   "the first are shown indented."),
       properties={
           "message": string("Message text to log"),
           "level": enum(["INFO", "WARNING", "ERROR", "DEBUG", "CRITICAL"],

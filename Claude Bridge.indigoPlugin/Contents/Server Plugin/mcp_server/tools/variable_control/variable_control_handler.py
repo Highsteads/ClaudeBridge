@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
+from ...common.names import as_id
 from ..base_handler import BaseToolHandler
 
 
@@ -52,7 +53,7 @@ class VariableControlHandler(BaseToolHandler):
         try:
             # Coerce a digit-string id to int (the schema advertises anyOf
             # number|string, and MCP clients often send numeric IDs as strings)
-            if isinstance(variable_id, str) and variable_id.strip().lstrip("-").isdigit():
+            if isinstance(variable_id, str) and as_id(variable_id, signed=True) is not None:
                 variable_id = int(variable_id.strip())
             # Validate variable_id. bool is checked FIRST because it subclasses
             # int, so a stray JSON true/false would otherwise pass as ID 1 or 0
@@ -105,7 +106,7 @@ class VariableControlHandler(BaseToolHandler):
 
             # Coerce a digit-string folder_id to int (schema declares number,
             # but clients may send it as a string)
-            if isinstance(folder_id, str) and folder_id.strip().lstrip("-").isdigit():
+            if isinstance(folder_id, str) and as_id(folder_id, signed=True) is not None:
                 folder_id = int(folder_id.strip())
             # Validate folder_id
             if not isinstance(folder_id, int):

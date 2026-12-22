@@ -20,8 +20,8 @@
 #   read and write names UTF-8.
 #
 # 1.2 (25-09-2026): the web server's scheme, host and port are patched into
-#   the proxy too, from indigo.server.getWebServerURL() (passed in, as this
-#   module does not import indigo). The proxy used to assume http on
+#   the proxy too, from common/web_address.local_web_server_url() (passed in,
+#   as this module does not import indigo). The proxy used to assume http on
 #   localhost:8176, so an HTTPS-only or moved web server was unreachable. The
 #   host stays "localhost" when the URL names this Mac; with no usable URL the
 #   old defaults stand.
@@ -54,6 +54,8 @@ import socket
 from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import urlsplit
+
+from .common.web_address import host_of, is_reflector_host
 
 SERVER_KEY = "indigo-mcp"
 PROXY_NAME = "indigo_mcp_proxy.py"
@@ -120,8 +122,9 @@ def is_this_machine(host: str) -> bool:
 
 
 def web_server_target(url: Optional[str]) -> Tuple[str, str, int]:
-    """(scheme, host, port) for the proxy from Indigo's web server URL, or
-    DEFAULT_TARGET when there is no usable URL."""
+    """(scheme, host, port) for the proxy from the local web server's URL, or
+    DEFAULT_TARGET when there is no usable URL. A Reflector's address is never
+    usable here: it leads out to the internet and does not take a local key."""
     try:
         parts = urlsplit(str(url or "").strip())
         scheme = (parts.scheme or "").lower()
@@ -129,7 +132,7 @@ def web_server_target(url: Optional[str]) -> Tuple[str, str, int]:
         port = parts.port
     except ValueError:
         return DEFAULT_TARGET
-    if scheme not in ("http", "https") or not host:
+    if scheme not in ("http", "https") or not host or is_reflector_host(host):
         return DEFAULT_TARGET
     if port is None:
         port = 443 if scheme == "https" else 80
@@ -161,12 +164,19 @@ def scripts_dir_for(install_folder) -> Path:
     return Path(os.path.dirname(str(install_folder))) / "Scripts"
 
 
-def read_iws_token(install_folder, logger) -> str:
-    """The first IWS API key from Indigo's Preferences/secrets.json, or "".
+# Indigo's own marker, documented for secrets.json: an owner adds it to the list
+# to turn off the API keys of an Indigo account. It is never itself a key.
+KEYS_OFF_MARKER = "do-not-use-api-keys"
 
-    The shape is checked before element 0 is trusted: a non-list, or an empty,
-    blank or non-string entry, falls through to the IndigoSecrets.py fallback
-    rather than patching junk into the proxy."""
+
+def read_iws_token(install_folder, logger) -> Optional[str]:
+    """The first access key in Indigo's Preferences/secrets.json.
+
+    "" when there is none, None when the file is there but could not be read,
+    and KEYS_OFF_MARKER when that marker is all the list holds, which means
+    Indigo accepts no key at all. The shape is checked before anything in it is
+    trusted, so junk falls through to the IndigoSecrets.py key rather than
+    being written into the proxy."""
     secrets_path = Path(install_folder) / "Preferences" / "secrets.json"
     if not secrets_path.exists():
         return ""
@@ -174,10 +184,13 @@ def read_iws_token(install_folder, logger) -> str:
         data = json.loads(secrets_path.read_text(encoding="utf-8"))
     except Exception as exc:
         logger.warning(f"\tIWS secrets.json read failed: {exc}")
-        return ""
-    if isinstance(data, list) and data and isinstance(data[0], str) and data[0].strip():
-        return data[0].strip()
-    return ""
+        return None
+    entries = [e.strip() for e in data if isinstance(e, str) and e.strip()] \
+        if isinstance(data, list) else []
+    keys = [e for e in entries if e != KEYS_OFF_MARKER]
+    if keys:
+        return keys[0]
+    return KEYS_OFF_MARKER if entries else ""
 
 
 def _patch_source(text: str, token: str, logger) -> Optional[str]:
@@ -240,7 +253,8 @@ PLACEHOLDER_TOKEN = "REPLACE_AT_INSTALL"
 
 def _deployed_token(dest_proxy: Path) -> str:
     """The real access key already in a deployed proxy, or "" if there is no
-    file, no token line, or only the placeholder."""
+    file, no token line, or only the placeholder (or Indigo's keys-off marker,
+    which an earlier version could write there)."""
     try:
         match = _TOKEN_LINE.search(Path(dest_proxy).read_text(encoding="utf-8"))
         if not match:
@@ -248,7 +262,8 @@ def _deployed_token(dest_proxy: Path) -> str:
         token = json.loads(match.group(0)[len(match.group(1)):])
     except (OSError, ValueError, UnicodeDecodeError):
         return ""
-    if not isinstance(token, str) or not token.strip() or token == PLACEHOLDER_TOKEN:
+    if not isinstance(token, str) or not token.strip() \
+            or token in (PLACEHOLDER_TOKEN, KEYS_OFF_MARKER):
         return ""
     return token
 
@@ -273,7 +288,7 @@ def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     carries none, None when the bundle has no proxy to copy. The token comes
     from Indigo's secrets.json first, then from CLAUDEBRIDGE_BEARER_TOKEN in
     IndigoSecrets.py (``fallback_token``). The address comes from
-    ``web_server_url`` (indigo.server.getWebServerURL()), falling back to
+    ``web_server_url`` (web_address.local_web_server_url()), falling back to
     http://localhost:8176."""
     return _deploy_proxy(bundle_dir, install_folder, fallback_token, logger,
                          web_server_url)[0]
@@ -295,15 +310,34 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     if target != DEFAULT_TARGET:
         logger.debug(f"\tMCP proxy points at {target[0]}://{target[1]}:{target[2]}")
 
-    token = read_iws_token(install_folder, logger) or (fallback_token or "")
+    token = read_iws_token(install_folder, logger)
+    keys_off = token == KEYS_OFF_MARKER
+    unreadable = token is None
     kept = ""
-    if not token:
+    if keys_off:
+        # No key works while the list holds only the marker, the fallback
+        # included. Whatever the proxy holds is left for when that changes.
+        token = _deployed_token(dest_proxy)
+    elif unreadable:
+        # The key already in the proxy came from this file, so it is a better
+        # guess than IndigoSecrets.py's, which may be a different or older one.
+        kept = _deployed_token(dest_proxy)
+        token = kept or fallback_token or ""
+    elif not token:
+        token = fallback_token or ""
+    if not token and not keys_off:
         # A start that cannot read a key (secrets.json mid-edit, say) must not
         # take a working key away from a proxy that already has one.
         kept = _deployed_token(dest_proxy)
         token = kept
     patched = False
-    if not token:
+    if keys_off:
+        logger.error(
+            "[Config] Indigo's secrets.json holds only \"do-not-use-api-keys\", which "
+            "tells Indigo to accept no access key at all, so Claude Code cannot sign in. "
+            "Add a key of your own to that list, restart the Indigo Server and Claude "
+            "Bridge will use it.")
+    elif not token:
         logger.error(
             "[Config] No bearer token available to patch into the MCP proxy. "
             "Indigo IWS Preferences/secrets.json is empty AND "
@@ -313,7 +347,7 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
             "Manage Authentication) or add CLAUDEBRIDGE_BEARER_TOKEN to "
             "/Library/Application Support/Perceptive Automation/IndigoSecrets.py."
         )
-    else:
+    if token:
         new_source = _patch_source(source, token, logger)
         if new_source is not None:
             source, patched = new_source, True
@@ -322,10 +356,11 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
             # rather than replace it with one that cannot authenticate.
             return True, False
     if kept and patched:
+        why = ("Indigo's secrets.json could not be read" if unreadable else
+               "No access key could be read from Indigo's secrets.json or IndigoSecrets.py")
         logger.error(
-            "[Config] No access key could be read from Indigo's secrets.json or "
-            "IndigoSecrets.py, so the MCP proxy keeps the key it already had. Fix "
-            "secrets.json and restart the plugin if that key has changed.")
+            f"[Config] {why}, so the MCP proxy keeps the key it already had. Fix "
+            f"secrets.json and restart the plugin if that key has changed.")
 
     # The deployed proxy may hold the live token, so it is written owner-only
     # from the first byte (it used to be copied at the bundle's mode and
@@ -335,7 +370,7 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     if changed:
         write_private(dest_proxy, source)
     _remove_compiled_proxy(scripts_dir, logger)
-    return patched, changed
+    return patched and not keys_off, changed
 
 
 def _remove_compiled_proxy(scripts_dir: Path, logger) -> None:
@@ -421,17 +456,49 @@ def write_keeping_mode(path: Path, text: str) -> None:
         raise
 
 
-def update_mcp_json(home, proxy_path: Path, logger, entry: Optional[dict] = None) -> bool:
+def points_elsewhere(existing, web_server_url: Optional[str] = None,
+                     reflector_url: Optional[str] = None) -> bool:
+    """Whether an indigo-mcp entry was pointed somewhere else by its owner.
+
+    The entries this plugin writes all name its proxy script, as the command
+    or as the headersHelper. One that does not is somebody's own. One that does
+    but has another machine's address was edited by hand, unless the address is
+    the Reflector's: only the plugin put that beside the headersHelper, whose
+    local key the Reflector does not take."""
+    if not isinstance(existing, dict) or not existing:
+        return False
+    if "url" not in existing:
+        args = existing.get("args")
+        words = [existing.get("command"), *(args if isinstance(args, list) else [])]
+        return not any(PROXY_NAME in str(w) for w in words)
+    if PROXY_NAME not in str(existing.get("headersHelper") or ""):
+        return True
+    host = host_of(existing.get("url"))
+    if not host or is_reflector_host(host, reflector_url) or host == host_of(web_server_url):
+        return False
+    return not is_this_machine(host)
+
+
+def update_mcp_json(home, proxy_path: Path, logger, entry: Optional[dict] = None,
+                    web_server_url: Optional[str] = None,
+                    reflector_url: Optional[str] = None) -> bool:
     """Point the indigo-mcp entry in ~/.mcp.json at the deployed proxy, or at
     the web server over HTTP. True when the file changed; other servers in it
-    are left alone."""
+    are left alone, and so is an indigo-mcp entry its owner has pointed
+    somewhere else."""
     mcp_json_path = Path(home) / ".mcp.json"
     if entry is None:
         entry = mcp_entry(proxy_path)
     try:
         data = (json.loads(mcp_json_path.read_text(encoding="utf-8"))
                 if mcp_json_path.exists() else {})
-        if data.get("mcpServers", {}).get(SERVER_KEY) == entry:
+        existing = data.get("mcpServers", {}).get(SERVER_KEY)
+        if existing == entry:
+            return False
+        if points_elsewhere(existing, web_server_url, reflector_url):
+            logger.info(f"\tThe {SERVER_KEY} entry in ~/.mcp.json goes somewhere of your own "
+                        f"choosing, so it is left as it is. To have the plugin look after it, "
+                        f"take the entry out and reload the plugin.")
             return False
         data.setdefault("mcpServers", {})[SERVER_KEY] = entry
         write_keeping_mode(mcp_json_path, json.dumps(data, indent=2) + "\n")
@@ -492,7 +559,8 @@ def settings_marker_for(install_folder) -> Path:
 def setup_claude_code_integration(logger, *, bundle_dir, install_folder, home,
                                   fallback_token: str = "",
                                   web_server_url: Optional[str] = None,
-                                  transport: str = TRANSPORT_SCRIPT) -> List[str]:
+                                  transport: str = TRANSPORT_SCRIPT,
+                                  reflector_url: Optional[str] = None) -> List[str]:
     """Everything Claude Code needs to connect, with no Terminal steps: the
     proxy in Indigo's Scripts folder with the token and the web server's
     address in it, and the two dotfile entries. Returns the list of things it
@@ -509,7 +577,7 @@ def setup_claude_code_integration(logger, *, bundle_dir, install_folder, home,
     # Claude Code the access key.
     proxy_path = scripts_dir_for(install_folder) / PROXY_NAME
     entry = mcp_entry(proxy_path, transport, web_server_url)
-    if update_mcp_json(home, proxy_path, logger, entry):
+    if update_mcp_json(home, proxy_path, logger, entry, web_server_url, reflector_url):
         changed.append("~/.mcp.json")
     if update_claude_settings(home, logger, marker=settings_marker_for(install_folder)):
         changed.append("~/.claude/settings.json")

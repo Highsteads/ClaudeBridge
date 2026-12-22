@@ -167,7 +167,9 @@ class ScopeDenied(Exception):
                  action: Optional[str] = None):
         self.tool     = tool
         self.required = required
-        self.granted  = sorted(granted)
+        # Fit to show: a mis-nested scopes.json can put a key among the scopes,
+        # and this reaches the reply, the event log and the change log.
+        self.granted  = _shown(sorted(granted))
         what = f"Tool '{tool}' action '{action}'" if action else f"Tool '{tool}'"
         super().__init__(
             f"{what} requires scope '{required}'; "

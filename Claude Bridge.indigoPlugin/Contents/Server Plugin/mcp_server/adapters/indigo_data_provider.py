@@ -11,8 +11,12 @@ import logging
 import time
 from typing import Dict, List, Any, Optional
 
+from ..common import names
+from ..common import command_check, timed_commands
+from ..common.arg_coercion import whole_seconds
 from ..common.device_props import device_dict, redact_entity_data
 from ..common.json_encoder import filter_json, KEYS_TO_KEEP_MINIMAL_DEVICES
+from ..common.words import names_holding
 
 
 def _to_variable_string(value) -> str:
@@ -241,28 +245,73 @@ class IndigoDataProvider:
         Get all entities, with complete data, for loading the entity index.
 
         Returns:
-            Dictionary with 'devices', 'variables', 'actions' keys
+            Dictionary with 'devices', 'variables', 'actions' and 'folders'
         """
         return {
             "devices": self.get_all_devices_unfiltered(),
             "variables": self.get_all_variables_unfiltered(),
-            "actions": self.get_all_actions()
+            "actions": self.get_all_actions(),
+            "folders": self._device_folder_names(),
         }
-    
-    _NO_TARGET = object()
 
     @staticmethod
-    def _values_match(current: Any, wanted: Any) -> bool:
-        """Equal, allowing for float noise (a TRV reads 20.499999 for 20.5)."""
+    def _device_folder_names() -> Dict[int, str]:
+        """{folder id: name}. Search does without the folders if they cannot be
+        read: a device is still found by everything else."""
+        try:
+            return {f.id: str(f.name) for f in indigo.devices.folders}
+        except Exception:
+            return {}
+    
+    _NO_TARGET = object()
+    # A lamp may store its colour temperature in other units and give back a
+    # near figure (6500 K as 6493).
+    KELVIN_SLACK = 100
+
+    @staticmethod
+    def _name_of(value: Any) -> str:
+        """An enum member as its own word: "indigo.kHvacMode.Heat", "Heat" and
+        the member itself all give "heat"."""
+        return str(value).rsplit(".", 1)[-1].strip().lower()
+
+    @classmethod
+    def _values_match(cls, current: Any, wanted: Any, slack: float = 0.05) -> bool:
+        """Equal, allowing for float noise (a TRV reads 20.499999 for 20.5).
+        A dict matches when each of its values does, and an enum matches its
+        own name, since one platform gives the member and another the word."""
         numeric = (int, float)
+        if isinstance(wanted, dict):
+            return isinstance(current, dict) and all(
+                cls._values_match(current.get(k), v,
+                                  cls.KELVIN_SLACK if k == "whiteTemperature" else slack)
+                for k, v in wanted.items())
         if (isinstance(current, numeric) and isinstance(wanted, numeric)
                 and not isinstance(current, bool) and not isinstance(wanted, bool)):
-            return abs(float(current) - float(wanted)) < 0.05
+            return abs(float(current) - float(wanted)) <= slack
+        if (isinstance(current, str) != isinstance(wanted, str)
+                and not {type(current), type(wanted)} & {int, float, bool, type(None)}):
+            return cls._name_of(current) == cls._name_of(wanted)
         return current == wanted
 
-    def _poll_for_change(self, device_id: int, attr: str, previous: Any,
+    def _arrived(self, current: Any, wanted: Any, previous: Any, slack: float) -> bool:
+        """Has the device reached `wanted`? With `slack`, a lamp that rounds
+        its level (69 for 70) has, but only once it has moved. A colour is
+        several levels at once, and some of them may have nothing to do."""
+        if wanted is self._NO_TARGET:
+            return current != previous
+        if self._values_match(current, wanted):
+            return True
+        moved = current != previous or isinstance(wanted, dict)
+        return bool(slack) and moved and self._values_match(current, wanted, slack)
+
+    @staticmethod
+    def _read_from(dev: Any, attr: Any) -> Any:
+        """`attr` is an attribute's name, or a function that reads the device."""
+        return attr(dev) if callable(attr) else getattr(dev, attr)
+
+    def _poll_for_change(self, device_id: int, attr: Any, previous: Any,
                          timeout: float = 0.5, interval: float = 0.05,
-                         target: Any = _NO_TARGET) -> Any:
+                         target: Any = _NO_TARGET, slack: float = 0) -> Any:
         """
         Briefly poll a device attribute for a change after issuing a command,
         instead of an unconditional full-second sleep on the synchronous IWS
@@ -278,55 +327,18 @@ class IndigoDataProvider:
         while time.monotonic() < deadline:
             time.sleep(interval)
             try:
-                current = getattr(indigo.devices[device_id], attr)
+                current = self._read_from(indigo.devices[device_id], attr)
             except Exception:
                 break
-            if target is not self._NO_TARGET:
-                if self._values_match(current, target):
-                    break
-            elif current != previous:
+            if self._arrived(current, target, previous, slack):
                 break
         return current
 
     @staticmethod
-    def _coerce_seconds(value, field: str) -> int:
-        """Guarded int-coercion for delay/duration seconds (estate rule: never
-        let a stringy or junk value reach arithmetic / the Indigo call)."""
-        if value in (None, ""):
-            return 0
-        try:
-            secs = int(float(value))
-        except (TypeError, ValueError):
-            raise ValueError(f"{field} must be a number of seconds, got {value!r}")
-        if secs < 0:
-            raise ValueError(f"{field} must be >= 0, got {secs}")
-        return secs
-
-    @staticmethod
-    def _onoff_refusal(dev) -> Optional[str]:
-        """Why an on/off command would go nowhere, or None (finding 127): a
-        disabled device, or a plugin device whose plugin is disabled or not
-        running, takes the command and silently drops it. Only a plain answer
-        from Indigo refuses; a plugin lookup that fails lets the command go,
-        and the confirmed flag then says whether the device followed."""
-        if getattr(dev, "enabled", True) is False:
-            return (f"Device '{dev.name}' (ID {dev.id}) is disabled, so it would ignore the "
-                    f"command. Nothing was sent. Enable it first (enable_device).")
-        plugin_id = getattr(dev, "pluginId", "")
-        if not isinstance(plugin_id, str) or not plugin_id:
-            return None
-        try:
-            plugin = indigo.server.getPlugin(plugin_id)
-            enabled = plugin.isEnabled() if plugin is not None else None
-            is_running = getattr(plugin, "isRunning", None)
-            running = is_running() if callable(is_running) else None
-        except Exception:
-            return None
-        if enabled is False or running is False:
-            state = "not enabled" if enabled is False else "enabled but not running"
-            return (f"Device '{dev.name}' (ID {dev.id}) belongs to the plugin {plugin_id}, "
-                    f"which is {state}, so the command would be dropped. Nothing was sent.")
-        return None
+    def _brightness_of(dev: Any) -> Optional[float]:
+        """A dimmer's level, or None for a device that has none."""
+        level = getattr(dev, "brightness", None)
+        return level if isinstance(level, (int, float)) and not isinstance(level, bool) else None
 
     def turn_on_device(self, device_id: int, delay: int = 0,
                        duration: int = 0) -> Dict[str, Any]:
@@ -337,54 +349,12 @@ class IndigoDataProvider:
         Args:
             device_id: The device ID to turn on
             delay:     Seconds to wait before turning on (0 = immediately)
-            duration:  Seconds to stay on before auto-off (0 = stay on)
+            duration:  Seconds to stay on before auto-off (0 = no timer)
 
         Returns:
             Dictionary with operation results
         """
-        try:
-            if device_id not in indigo.devices:
-                return {"error": f"Device {device_id} not found"}
-            delay    = self._coerce_seconds(delay, "delay")
-            duration = self._coerce_seconds(duration, "duration")
-
-            device_before = indigo.devices[device_id]
-            refusal = self._onoff_refusal(device_before)
-            if refusal:
-                return {"success": False, "error": refusal}
-            previous_state = device_before.onState
-
-            indigo.device.turnOn(device_id, delay=delay, duration=duration)
-
-            if delay > 0:
-                # The state won't change until the delay elapses — don't poll.
-                return {
-                    "scheduled": True,
-                    "delay_seconds": delay,
-                    "duration_seconds": duration,
-                    "previous": previous_state,
-                    "device_name": device_before.name,
-                    "note": f"Turn-on scheduled in {delay}s"
-                            + (f", auto-off after {duration}s" if duration else ""),
-                }
-
-            # Briefly poll for the state to update (early exit on change) instead
-            # of an unconditional 1s sleep that would stall the IWS worker thread.
-            # Wait for the device to read back the asked-for state and say
-            # whether it did, as the lock and setpoint paths do (finding 127).
-            result = self._confirmed_reply(device_id, "onState", previous_state, True,
-                                           "its on/off state",
-                                           timeout=self.ONOFF_CONFIRM_TIMEOUT_S)
-            result["changed"] = previous_state != result["current"]
-            if duration > 0:
-                result["duration_seconds"] = duration
-                auto = f"Auto-off scheduled after {duration}s."
-                result["note"] = f"{result['note']} {auto}" if result.get("note") else auto
-            return result
-
-        except Exception as e:
-            self.logger.error(f"Error turning on device {device_id}: {e}")
-            return {"error": str(e)}
+        return self._switch_device(device_id, True, delay, duration)
 
     def turn_off_device(self, device_id: int, delay: int = 0,
                         duration: int = 0) -> Dict[str, Any]:
@@ -395,54 +365,74 @@ class IndigoDataProvider:
         Args:
             device_id: The device ID to turn off
             delay:     Seconds to wait before turning off (0 = immediately)
-            duration:  Seconds to stay off before auto-on (0 = stay off)
+            duration:  Seconds to stay off before auto-on (0 = no timer)
 
         Returns:
             Dictionary with operation results
         """
+        return self._switch_device(device_id, False, delay, duration)
+
+    def _switch_device(self, device_id: int, on: bool, delay: Any,
+                       duration: Any) -> Dict[str, Any]:
+        """On and off, one method for both: they differed only in the word."""
+        word, other = ("on", "off") if on else ("off", "on")
         try:
             if device_id not in indigo.devices:
-                return {"error": f"Device {device_id} not found"}
-            delay    = self._coerce_seconds(delay, "delay")
-            duration = self._coerce_seconds(duration, "duration")
+                return {"error": f"Device {device_id} not found", "success": False}
+            delay    = whole_seconds(delay, "delay")
+            duration = whole_seconds(duration, "duration")
 
             device_before = indigo.devices[device_id]
-            refusal = self._onoff_refusal(device_before)
-            if refusal:
-                return {"success": False, "error": refusal}
+            refused = command_check.refused(device_before, switching=True)
+            if refused:
+                return refused
             previous_state = device_before.onState
+            previous_level = self._brightness_of(device_before)
 
-            indigo.device.turnOff(device_id, delay=delay, duration=duration)
+            command = indigo.device.turnOn if on else indigo.device.turnOff
+            command(device_id, delay=delay, duration=duration)
 
+            steps = timed_commands.RECORD.add("device", device_id, f"turn it {word}",
+                                              f"turn it {other}", delay, duration)
             if delay > 0:
-                return {
+                # The state won't change until the delay elapses — don't poll.
+                result = {
+                    "success": True,
                     "scheduled": True,
                     "delay_seconds": delay,
                     "duration_seconds": duration,
                     "previous": previous_state,
                     "device_name": device_before.name,
-                    "note": f"Turn-off scheduled in {delay}s"
-                            + (f", auto-on after {duration}s" if duration else ""),
+                    "note": f"Turn-{word} scheduled in {delay}s"
+                            + (f", auto-{other} after {duration}s" if duration else "")
+                            + f": Indigo will {timed_commands.steps_text(steps)}.",
                 }
-
-            # Briefly poll for the state to update (early exit on change) instead
-            # of an unconditional 1s sleep that would stall the IWS worker thread.
-            # Wait for the device to read back the asked-for state and say
-            # whether it did, as the lock and setpoint paths do (finding 127).
-            result = self._confirmed_reply(device_id, "onState", previous_state, False,
-                                           "its on/off state",
-                                           timeout=self.ONOFF_CONFIRM_TIMEOUT_S)
-            result["changed"] = previous_state != result["current"]
-            if duration > 0:
-                result["duration_seconds"] = duration
-                auto = f"Auto-on scheduled after {duration}s."
-                result["note"] = f"{result['note']} {auto}" if result.get("note") else auto
+                timed_commands.add_note(
+                    result, timed_commands.pending_note("device", device_id, besides=steps))
+            else:
+                # Wait for the device to read back the asked-for state and say
+                # whether it did, as the lock and setpoint paths do.
+                result = self._confirmed_reply(device_id, "onState", previous_state, on,
+                                               "its on/off state",
+                                               timeout=self.ONOFF_CONFIRM_TIMEOUT_S,
+                                               say=self.on_off_word, steps=steps)
+                if duration > 0:
+                    result["duration_seconds"] = duration
+                    timed_commands.add_note(
+                        result, f"Auto-{other} scheduled after {duration}s: Indigo will "
+                                f"{timed_commands.steps_text(steps)}.")
+            if previous_level is not None:
+                # "On" goes to the device's own default level, so this is the
+                # only place the level it was at is still known.
+                result["previous_brightness"] = previous_level
             return result
 
+        except ValueError as bad:
+            return {"error": str(bad), "success": False}
         except Exception as e:
-            self.logger.error(f"Error turning off device {device_id}: {e}")
-            return {"error": str(e)}
-    
+            self.logger.error(f"Error turning {word} device {device_id}: {e}")
+            return {"error": str(e), "success": False}
+
     def set_device_brightness(self, device_id: int, brightness: float) -> Dict[str, Any]:
         """
         Set brightness level for a dimmer device.
@@ -456,14 +446,18 @@ class IndigoDataProvider:
         """
         try:
             if device_id not in indigo.devices:
-                return {"error": f"Device {device_id} not found"}
+                return {"error": f"Device {device_id} not found", "success": False}
             
             # Get initial device state
             device_before = indigo.devices[device_id]
+            refused = command_check.refused(device_before)
+            if refused:
+                return refused
             
             # Check if device supports brightness
             if not hasattr(device_before, 'brightness'):
-                return {"error": f"Device {device_id} does not support brightness control"}
+                return {"error": f"Device {device_id} does not support brightness control",
+                        "success": False}
             
             previous_brightness = device_before.brightness
             
@@ -474,7 +468,7 @@ class IndigoDataProvider:
                 brightness = float(brightness)
             except (TypeError, ValueError):
                 return {"error": f"Invalid brightness value: {brightness!r}. "
-                                 f"Must be a number, 0-1 or 0-100"}
+                                 f"Must be a number, 0-1 or 0-100", "success": False}
 
             # Normalize brightness value.
             # A strict fraction in [0, 1) is treated as 0-1 and scaled to 0-100;
@@ -486,28 +480,20 @@ class IndigoDataProvider:
             elif 1 <= brightness <= 100:
                 brightness_value = int(round(brightness))
             else:
-                return {"error": f"Invalid brightness value: {brightness}. Must be 0-1 or 0-100"}
+                return {"error": f"Invalid brightness value: {brightness}. Must be 0-1 or 0-100",
+                        "success": False}
             
             # Set brightness
             indigo.dimmer.setBrightness(device_id, value=brightness_value)
 
-            # Briefly poll for the level to update (early exit on change) instead
-            # of an unconditional 1s sleep that would stall the IWS worker thread.
-            current_brightness = self._poll_for_change(device_id, "brightness", previous_brightness)
+            return self._confirmed_reply(device_id, "brightness", previous_brightness,
+                                         brightness_value, "the brightness",
+                                         timeout=self.ONOFF_CONFIRM_TIMEOUT_S,
+                                         slack=self.LEVEL_SLACK)
 
-            # Get fresh device object from Indigo for the device name
-            device_after = indigo.devices[device_id]
-
-            return {
-                "changed": previous_brightness != current_brightness,
-                "previous": previous_brightness,
-                "current": current_brightness,
-                "device_name": device_after.name
-            }
-            
         except Exception as e:
             self.logger.error(f"Error setting brightness for device {device_id}: {e}")
-            return {"error": str(e)}
+            return {"error": str(e), "success": False}
     
     def update_variable(self, variable_id: int, value: Any) -> Dict[str, Any]:
         """
@@ -571,20 +557,15 @@ class IndigoDataProvider:
         try:
             if action_group_id not in indigo.actionGroups:
                 return {"error": f"Action group {action_group_id} not found"}
+            delay = whole_seconds(delay, "delay")
 
             # Indigo's actionGroup.execute has NO delay parameter (signature is
             # execute(elem, event_data=None) — passing delay= raises TypeError).
             # Action groups simply can't be delay-executed via scripting, so be
             # honest rather than fail with an opaque type error. For a delayed
             # action, wrap it in a Schedule or use a device timed action.
-            if delay and delay > 0:
-                return {
-                    "success": False,
-                    "error": ("Indigo cannot execute an action group after a delay "
-                              "(actionGroup.execute has no delay parameter). Run it "
-                              "immediately (omit delay), or use a Schedule / a device "
-                              "timed action for delayed execution."),
-                }
+            if delay > 0:
+                return {"success": False, "error": command_check.NO_GROUP_DELAY}
             indigo.actionGroup.execute(action_group_id)
             
             return {
@@ -785,28 +766,65 @@ class IndigoDataProvider:
         suffix = {"C": " degrees C", "F": " degrees F"}.get(unit, "")
         return f"{low:g}-{high:g}{suffix}"
 
-    def _confirmed_reply(self, device_id: int, attr: str, previous: Any,
-                         requested: Any, what: str,
-                         timeout: Optional[float] = None) -> Dict[str, Any]:
+    # A lamp that keeps its level on another scale may give back 69 for 70.
+    LEVEL_SLACK = 1.0
+
+    def _confirmed_reply(self, device_id: int, attr: Any, previous: Any,
+                         requested: Any, what: str, timeout: Optional[float] = None,
+                         slack: float = 0, show: Any = None, say: Any = None,
+                         steps: Any = None) -> Dict[str, Any]:
         """Wait briefly for `attr` to reach `requested`, then report honestly.
 
         `confirmed` is True only when the device reads back the value asked
         for. A device that has not caught up yet is not a failure (a TRV or a
         lock can take seconds), but the reply must not present the old value as
-        the result, so it says the change is not yet confirmed.
+        the result, so it says the change is not yet confirmed. Nor does a
+        device that read that way beforehand prove the command arrived, and
+        the reply says that too.
+
+        `attr` is an attribute's name or a function that reads the device.
+        `requested` may be _NO_TARGET, for a command whose result Claude Bridge
+        cannot work out: then any change confirms it. `show` turns a value into
+        what the reply carries (an enum into its name), and `say` into the word
+        its sentence uses ("locked"); False leaves the values out of it.
+
+        The note about a timer Claude Bridge set earlier is added here, so that
+        no command can miss it. `steps` are this command's own timer.
         """
+        show = show or (lambda value: value)
+        say = (lambda value: repr(show(value))) if say is None else say
         current = self._poll_for_change(device_id, attr, previous, target=requested,
+                                        slack=slack,
                                         timeout=(self.CONFIRM_TIMEOUT_S if timeout is None
                                                  else timeout))
         dev = indigo.devices[device_id]
-        confirmed = self._values_match(current, requested)
-        reply = {"success": True, "device_name": dev.name, "previous": previous,
-                 "requested": requested, "current": current, "confirmed": confirmed}
+        confirmed = self._arrived(current, requested, previous, slack)
+        reply = {"success": True, "device_name": dev.name, "previous": show(previous),
+                 "requested": show(requested), "current": show(current),
+                 "confirmed": confirmed,
+                 "changed": not self._values_match(current, previous)}
+        if requested is self._NO_TARGET:
+            del reply["requested"]
         if not confirmed:
-            reply["note"] = (f"Command sent, but not yet confirmed: {what} still reads "
-                             f"{current!r} rather than {requested!r}. The device may take "
-                             f"a few seconds to report the change.")
-        return reply
+            reads = f"still reads {say(current)}" if say else "does not read as asked"
+            if say and requested is not self._NO_TARGET:
+                reads += f" rather than {say(requested)}"
+            reply["note"] = (f"Command sent, but not yet confirmed: {what} {reads}. The device "
+                             f"may take a few seconds to report the change.")
+        elif not reply["changed"]:
+            reply["note"] = (f"Command sent. {what[0].upper()}{what[1:]} already read "
+                             f"{say(previous) if say else 'as asked'} beforehand, so this does "
+                             f"not prove the command arrived.")
+        return timed_commands.add_note(
+            reply, timed_commands.pending_note("device", device_id, besides=steps))
+
+    @staticmethod
+    def on_off_word(value: Any) -> str:
+        return {True: "on", False: "off"}.get(value, "unknown")
+
+    @staticmethod
+    def _lock_word(value: Any) -> str:
+        return {True: "locked", False: "unlocked"}.get(value, "unknown")
 
     def _set_setpoint(self, device_id: int, kind: str, setpoint: Any) -> Dict[str, Any]:
         attr, setter = self._SETPOINT_KINDS[kind][0], self._SETPOINT_KINDS[kind][1]
@@ -827,6 +845,9 @@ class IndigoDataProvider:
                 return {"error": f"{kind.capitalize()} setpoint {value:g} is outside "
                                  f"{self._band_text(low, high, unit)}; nothing was changed",
                         "success": False}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             previous = getattr(dev, attr, None)
             getattr(indigo.thermostat, setter)(device_id, value=value)
             reply = self._confirmed_reply(device_id, attr, previous, value,
@@ -864,6 +885,9 @@ class IndigoDataProvider:
                                  f"{previous:g} to {target:g}, outside "
                                  f"{self._band_text(low, high, unit)}; nothing was changed",
                         "success": False}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             command = self._SETPOINT_KINDS[kind][2 if step > 0 else 3]
             getattr(indigo.thermostat, command)(device_id, delta=abs(step))
             reply = self._confirmed_reply(device_id, attr, previous, target,
@@ -900,6 +924,28 @@ class IndigoDataProvider:
         """Lower the heat setpoint by delta degrees."""
         return self._nudge_setpoint(device_id, "heat", -abs(float(delta)))
 
+    HVAC_MODES = ("Off", "Heat", "Cool", "HeatCool", "ProgramHeat", "ProgramCool",
+                  "ProgramHeatCool")
+    FAN_MODES = ("Auto", "AlwaysOn")
+
+    @staticmethod
+    def _mode_name(enum: Any, names: Any, value: Any) -> Any:
+        """A thermostat mode as its name, for a JSON reply: Indigo gives an
+        enum member, another server may give its number or its text."""
+        if value is None:
+            return None
+        for name in names:
+            member = getattr(enum, name, None)
+            if member is not None and not isinstance(value, bool) and value == member:
+                return name
+        return str(value).rsplit(".", 1)[-1].strip()
+
+    def hvac_mode_name(self, value: Any) -> Any:
+        return self._mode_name(indigo.kHvacMode, self.HVAC_MODES, value)
+
+    def fan_mode_name(self, value: Any) -> Any:
+        return self._mode_name(indigo.kFanMode, self.FAN_MODES, value)
+
     def set_hvac_mode(self, device_id: int, mode: str) -> Dict[str, Any]:
         """Set HVAC mode on a thermostat device."""
         _MODE_MAP = {
@@ -927,9 +973,19 @@ class IndigoDataProvider:
             if device_id not in indigo.devices:
                 return {"error": f"Device {device_id} not found", "success": False}
             dev = indigo.devices[device_id]
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
+            previous = getattr(dev, "hvacMode", None)
             indigo.thermostat.setHvacMode(device_id, value=_MODE_MAP[mode_key])
-            self.logger.info(f"Set HVAC mode '{dev.name}' -> {mode}")
-            return {"success": True, "device_name": dev.name, "mode": mode}
+            reply = self._confirmed_reply(
+                device_id, "hvacMode", previous, _MODE_MAP[mode_key], "the HVAC mode",
+                timeout=self.ONOFF_CONFIRM_TIMEOUT_S,
+                show=self.hvac_mode_name)
+            reply["mode"] = mode
+            self.logger.info(f"Set HVAC mode '{dev.name}' -> {mode}"
+                             + ("" if reply["confirmed"] else "; not yet confirmed"))
+            return reply
         except Exception as e:
             self.logger.error(f"Error setting HVAC mode on {device_id}: {e}")
             return {"error": str(e), "success": False}
@@ -939,9 +995,13 @@ class IndigoDataProvider:
         try:
             if device_id not in indigo.devices:
                 return {"error": f"Device {device_id} not found", "success": False}
+            refused = command_check.refused(indigo.devices[device_id])
+            if refused:
+                return refused
             previous = indigo.devices[device_id].onState
             indigo.device.lock(device_id)
-            reply = self._confirmed_reply(device_id, "onState", previous, True, "the lock")
+            reply = self._confirmed_reply(device_id, "onState", previous, True, "the lock",
+                                          say=self._lock_word)
             self.logger.info(f"Lock command sent to '{reply['device_name']}'"
                              + ("" if reply["confirmed"] else "; not yet confirmed locked"))
             return reply
@@ -959,15 +1019,29 @@ class IndigoDataProvider:
         try:
             if device_id not in indigo.devices:
                 return {"error": f"Device {device_id} not found", "success": False}
+            refused = command_check.refused(indigo.devices[device_id])
+            if refused:
+                return refused
             previous = indigo.devices[device_id].onState
             indigo.device.unlock(device_id)
-            reply = self._confirmed_reply(device_id, "onState", previous, False, "the lock")
+            reply = self._confirmed_reply(device_id, "onState", previous, False, "the lock",
+                                          say=self._lock_word)
             self.logger.info(f"Unlock command sent to '{reply['device_name']}'"
                              + ("" if reply["confirmed"] else "; not yet confirmed unlocked"))
             return reply
         except Exception as e:
             self.logger.error(f"Error unlocking device {device_id}: {e}")
             return {"error": str(e), "success": False}
+
+    @staticmethod
+    def unread_reply(dev: Any, what: str) -> Dict[str, Any]:
+        """The reply for a command whose effect cannot be read back: it was
+        sent, and nothing more is claimed (so no `confirmed`)."""
+        return timed_commands.add_note(
+            {"success": True, "device_name": dev.name,
+             "note": (f"Command sent. Claude Bridge cannot read {what} back, so it cannot "
+                      f"say whether the device acted on it.")},
+            timed_commands.pending_note("device", dev.id))
 
     # Indigo's colour levels run 0-100 like brightness, whiteTemperature is in
     # Kelvin (official docs, dimmer setColorLevels). Callers speak RGB 0-255.
@@ -1018,10 +1092,23 @@ class IndigoDataProvider:
                 if err:
                     return {"error": err, "success": False}
                 kwargs["whiteTemperature"] = int(round(number))
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
+
+            def levels(device):
+                return {key: getattr(device, key, None) for key in kwargs}
+
+            previous = levels(dev)
             indigo.dimmer.setColorLevels(device_id, **kwargs)
             self.logger.info(f"Set colour '{dev.name}' -> R{red} G{green} B{blue}")
-            return {"success": True, "device_name": dev.name,
-                    "requested_rgb": [red, green, blue], "levels_sent": kwargs}
+            sent = {"requested_rgb": [red, green, blue], "levels_sent": kwargs}
+            if all(level is None for level in previous.values()):
+                return {**self.unread_reply(dev, "its colour levels"), **sent}
+            reply = self._confirmed_reply(device_id, levels, previous, kwargs, "the colour",
+                                          timeout=self.ONOFF_CONFIRM_TIMEOUT_S,
+                                          slack=self.LEVEL_SLACK, say=False)
+            return {**reply, **sent}
         except Exception as e:
             self.logger.error(f"Error setting colour on {device_id}: {e}")
             return {"error": str(e), "success": False}
@@ -1038,6 +1125,9 @@ class IndigoDataProvider:
             dev = indigo.devices[device_id]
             if not hasattr(dev, "speedLevel"):
                 return {"error": f"Device '{dev.name}' has no speed level", "success": False}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             previous = dev.speedLevel
             indigo.speedcontrol.setSpeedLevel(device_id, value=speed_val)
             reply = self._confirmed_reply(device_id, "speedLevel", previous, speed_val,
@@ -1055,44 +1145,54 @@ class IndigoDataProvider:
             if device_id not in indigo.devices:
                 return {"error": f"Device {device_id} not found", "success": False}
             dev = indigo.devices[device_id]
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             indigo.device.statusRequest(device_id)
             self.logger.info(f"Status requested for '{dev.name}'")
-            return {"success": True, "device_name": dev.name}
+            return {"success": True, "device_name": dev.name,
+                    "note": ("Asked. The device answers in its own time, and Claude Bridge "
+                             "cannot see whether it did: read the device again shortly.")}
         except Exception as e:
             self.logger.error(f"Error requesting status for {device_id}: {e}")
             return {"error": str(e), "success": False}
 
     def get_device_by_name(self, name: str) -> Optional[Dict[str, Any]]:
-        """Find a device by exact or case-insensitive name match, return full state dict."""
+        """The full state of the one device `name` means: its id, its exact
+        name, the same without case, or whole words only one name has. Otherwise
+        {"error", "candidates"} with the nearest, or None when nothing is near."""
         try:
-            name_stripped = name.strip()
-            name_lower    = name_stripped.lower()
-            # Try exact match first
-            for dev in indigo.devices:
-                if dev.name == name_stripped:
-                    return device_dict(dev)
-            # Fallback: case-insensitive
-            for dev in indigo.devices:
-                if dev.name.lower() == name_lower:
-                    return device_dict(dev)
-            # Partial match — collect ALL substring matches so we never silently
-            # return the first of several candidates (which could mutate the
-            # wrong physical device). One match: return it. More than one:
-            # return an ambiguity error listing the candidates to disambiguate.
-            partial = [dev for dev in indigo.devices if name_lower in dev.name.lower()]
-            if len(partial) == 1:
-                return device_dict(partial[0])
-            if len(partial) > 1:
-                candidates = [{"id": dev.id, "name": dev.name} for dev in partial]
-                return {
-                    "error": f"Ambiguous device name '{name}': {len(partial)} devices "
-                             f"match. Specify the exact name or use the device id.",
-                    "candidates": candidates,
-                }
-            return None
+            refusal = names.too_long(name)
+            if refusal:
+                return {"error": refusal}
+            found = names.find(indigo.devices, name, "device")
+            if found.obj is not None:
+                return device_dict(found.obj)
+            devices = names.objects_of(indigo.devices)
+            if found.several:
+                hits = names.called(devices, name)
+                why = f"{found.why}."
+            else:
+                titles = [str(dev.name) for dev in devices]
+                hits = [devices[i] for i in names_holding(titles, name)]
+                if len(hits) == 1:
+                    return device_dict(hits[0])
+                why = (f"Ambiguous device name '{name}': {len(hits)} devices match. "
+                       f"Specify the exact name or use the device id.")
+            if not hits:
+                part = name.strip().casefold()
+                hits = [dev for dev, title in zip(devices, titles)
+                        if part and part in title.casefold()]
+                if not hits:
+                    return None
+                why = (f"No device is called '{name}' or has it as whole words. These have "
+                       f"it as part of a word. Use the exact name or the device id.")
+            return {"error": why,
+                    "candidates": [{"id": dev.id, "name": dev.name} for dev in hits]}
         except Exception as e:
             self.logger.error(f"Error finding device by name '{name}': {e}")
-            return None
+            return {"error": f"Indigo's devices could not be read, so '{name}' was not "
+                             f"looked up: {e}"}
 
     # The priorities send_notification offers. Pushover's 2 (emergency) repeats
     # every 10 minutes for up to a day, and nothing outside this list may reach

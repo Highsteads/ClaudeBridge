@@ -45,7 +45,7 @@ class _Index:
     def __init__(self):
         self.loaded = []
 
-    def load_entities(self, devices, variables, actions):
+    def load_entities(self, devices, variables, actions, folders=None):
         self.loaded.append(devices[0]["name"])
 
     def close(self):

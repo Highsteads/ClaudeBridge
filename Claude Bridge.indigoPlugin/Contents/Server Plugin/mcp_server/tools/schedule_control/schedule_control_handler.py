@@ -20,6 +20,7 @@ so update_schedule deliberately offers name/description only.
 """
 
 import logging
+import time
 from typing import Any, Dict, Optional, Union
 
 try:
@@ -27,7 +28,10 @@ try:
 except ImportError:
     pass
 
+from ...common import names
 from ..base_handler import BaseToolHandler, CallerError
+from ...common import timed_commands
+from ...common.arg_coercion import whole_seconds
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
@@ -75,27 +79,13 @@ def _trigger_to_dict(t) -> Dict[str, Any]:
 
 def _resolve_named(collection, id_or_name: Union[int, str], kind: str):
     """An Indigo object by numeric ID or by name, or None when nothing
-    matches. A name matching several (ignoring case) is used only when exactly
-    one of them matches with its case too; otherwise CallerError names the
-    ids, so a disable or a fire never acts on whichever came first (finding
-    120)."""
-    try:
-        oid = int(id_or_name)
-        if oid in collection:
-            return collection[oid]
-    except (ValueError, TypeError):
-        pass
-    wanted = str(id_or_name)
-    matches = [collection[o] for o in collection
-               if str(collection[o].name).lower() == wanted.lower()]
-    if len(matches) > 1:
-        exact = [m for m in matches if m.name == wanted]
-        if len(exact) == 1:
-            return exact[0]
-        ids = ", ".join(str(m.id) for m in matches)
-        raise CallerError(f"{len(matches)} {kind}s are called '{wanted}' (ids {ids}); "
-                          f"nothing was done. Give the id of the one you mean.")
-    return matches[0] if matches else None
+    matches. A name several share raises CallerError naming the ids, so a
+    disable or a fire never acts on whichever came first.
+    The confirm step finds its target with the same resolver."""
+    found = names.find(collection, id_or_name, kind)
+    if found.several:
+        raise CallerError(f"{found.why}. Nothing was done.")
+    return found.obj
 
 
 def _resolve_schedule(id_or_name: Union[int, str]):
@@ -113,32 +103,6 @@ def _resolve_action_group(id_or_name: Union[int, str]):
     return _resolve_named(indigo.actionGroups, id_or_name, "action group")
 
 
-def _enable_kwargs(value: bool,
-                   delay_seconds: Optional[int],
-                   duration_seconds: Optional[int]) -> Dict[str, Any]:
-    """kwargs for indigo.trigger/schedule.enable() with optional timing.
-    duration = seconds until the enable/disable auto-reverts; delay = seconds
-    before it takes effect. Both native IOM parameters."""
-    kwargs: Dict[str, Any] = {"value": value}
-    if delay_seconds:
-        kwargs["delay"] = int(delay_seconds)
-    if duration_seconds:
-        kwargs["duration"] = int(duration_seconds)
-    return kwargs
-
-
-def _timing_suffix(value: bool,
-                   delay_seconds: Optional[int],
-                   duration_seconds: Optional[int]) -> str:
-    parts = []
-    if delay_seconds:
-        parts.append(f"in {int(delay_seconds)}s")
-    if duration_seconds:
-        reverts_to = "disabled" if value else "enabled"
-        parts.append(f"auto-reverts to {reverts_to} after {int(duration_seconds)}s")
-    return f" ({', '.join(parts)})" if parts else ""
-
-
 class ScheduleControlHandler(BaseToolHandler):
     """Handler for Indigo schedule and trigger management."""
 
@@ -149,6 +113,109 @@ class ScheduleControlHandler(BaseToolHandler):
     ):
         super().__init__(tool_name="schedule_control", logger=logger)
         self.data_provider = data_provider
+
+    def _set_enabled(self, kind: str, id_or_name: Union[int, str], enable: bool,
+                     delay_seconds: Any, duration_seconds: Any) -> Dict[str, Any]:
+        """Enable or disable a trigger or schedule, now or after delay_seconds,
+        and with duration_seconds put it back to the opposite at the end. Both
+        are Indigo's own parameters."""
+        tool = f"{'enable' if enable else 'disable'}_{kind}"
+        self.log_incoming_request(tool, {f"{kind}_id": id_or_name})
+        try:
+            delay    = whole_seconds(delay_seconds, "delay_seconds")
+            duration = whole_seconds(duration_seconds, "duration_seconds")
+            elem = (_resolve_schedule if kind == "schedule" else _resolve_trigger)(id_or_name)
+            if elem is None:
+                return {"success": False,
+                        "error": f"{kind.capitalize()} '{id_or_name}' not found"}
+            try:
+                was = elem.enabled
+            except Exception:                                  # noqa: BLE001
+                was = None                                     # could not tell
+            if duration and was is enable:
+                return {"success": False, "previous_enabled": was,
+                        "error": self._already_so(kind, elem, enable, delay, duration)}
+
+            kwargs: Dict[str, Any] = {"value": enable}
+            if delay:
+                kwargs["delay"] = delay
+            if duration:
+                kwargs["duration"] = duration
+            (indigo.schedule if kind == "schedule" else indigo.trigger).enable(elem, **kwargs)
+
+            steps = timed_commands.RECORD.add(
+                kind, elem.id, "enable it" if enable else "disable it",
+                "disable it" if enable else "enable it", delay, duration)
+            done, undone = ("enabled", "disabled") if enable else ("disabled", "enabled")
+            message = f"{kind.capitalize()} '{elem.name}' (ID {elem.id}) "
+            parts = []
+            if delay:
+                parts.append(f"in {delay}s")
+            if duration:
+                parts.append(f"auto-reverts to {undone} after {duration}s")
+            message += done + (f" ({', '.join(parts)}): Indigo will "
+                               f"{timed_commands.steps_text(steps)}" if parts else "")
+            result = {"success": True, "message": message, "previous_enabled": was}
+            if duration:
+                result["changes_back_at"] = timed_commands.clock_text(steps[-1][0])
+            # A change still to come cannot be read yet; any other is read back,
+            # as enable_device does, and success follows what Indigo says.
+            now = None if delay else self._enabled_now(kind, elem.id, enable)
+            if now is not None:
+                result["confirmed"] = now is enable
+            if now is (not enable):
+                result["success"] = False
+                result["error"] = (f"Indigo was asked, but still reports the {kind} "
+                                   f"'{elem.name}' (ID {elem.id}) as {undone}.")
+                result["message"] = message = result["error"]
+            timed_commands.add_note(
+                result, timed_commands.pending_note(kind, elem.id, besides=steps))
+            self.log_tool_outcome(tool, result["success"], message)
+            return result
+        except ValueError as bad:
+            return {"success": False, "error": str(bad)}
+        except Exception as exc:
+            return self.handle_exception(exc, tool)
+
+    # How long the read-back waits for Indigo to show the change. It holds the
+    # web server's request thread, so no longer than on and off for a device.
+    ENABLED_WAIT_S = 0.5
+
+    def _enabled_now(self, kind: str, elem_id: int, wanted: bool) -> Optional[bool]:
+        """What Indigo now gives as `enabled`, as soon as it is as wanted or at
+        the end of the wait; None when it cannot be read."""
+        deadline = time.monotonic() + self.ENABLED_WAIT_S
+        while True:
+            try:
+                now = (indigo.schedules if kind == "schedule" else indigo.triggers)[elem_id].enabled
+            except Exception:                                  # noqa: BLE001
+                return None
+            if not isinstance(now, bool):
+                return None
+            if now is wanted or time.monotonic() >= deadline:
+                return now
+            time.sleep(0.05)
+
+    @staticmethod
+    def _already_so(kind: str, elem: Any, enable: bool, delay: int, duration: int) -> str:
+        """Why "off for a while" is refused for something already off. At the
+        end of the time Indigo switches it to the opposite of what was asked,
+        not back to how it was, so an automation someone had retired would
+        come to life."""
+        now, opposite = ("enabled", "OFF") if enable else ("disabled", "ON")
+        ends = timed_commands.RECORD.at(delay + duration)
+        text = (f"The {kind} '{elem.name}' (ID {elem.id}) is already {now}, so nothing was "
+                f"changed. With a duration, Indigo would switch it {opposite} at {ends}. ")
+        change = (f"set_enabled with enabled {'false' if enable else 'true'} and delay_seconds "
+                  f"set to the wait")
+        steps = timed_commands.RECORD.pending(kind, elem.id)
+        if steps:
+            return (text + f"A timer Claude Bridge set earlier is still running: Indigo will "
+                    f"{timed_commands.steps_text(steps)}. To change when that happens, call "
+                    f"remove_delayed_actions (needs the admin scope) with kind '{kind}' and id "
+                    f"{elem.id}, then {change}.")
+        return (text + f"To leave it {now}, leave the duration out. If you do want it switched "
+                f"{opposite} later, call {change}.")
 
     # ────────────────────────────────────────────────────────────────────────
     # Schedules
@@ -176,43 +243,13 @@ class ScheduleControlHandler(BaseToolHandler):
                         delay_seconds: Optional[int] = None,
                         duration_seconds: Optional[int] = None) -> Dict[str, Any]:
         """Enable a schedule by ID or name, with optional delay/auto-revert."""
-        self.log_incoming_request("enable_schedule", {"schedule_id": schedule_id})
-        try:
-            s = _resolve_schedule(schedule_id)
-            if s is None:
-                return {"success": False,
-                        "error": f"Schedule '{schedule_id}' not found"}
-            indigo.schedule.enable(
-                s, **_enable_kwargs(True, delay_seconds, duration_seconds))
-            result = {"success": True,
-                      "message": (f"Schedule '{s.name}' (ID {s.id}) enabled"
-                                  + _timing_suffix(True, delay_seconds,
-                                                   duration_seconds))}
-            self.log_tool_outcome("enable_schedule", True, result["message"])
-            return result
-        except Exception as exc:
-            return self.handle_exception(exc, "enable_schedule")
+        return self._set_enabled("schedule", schedule_id, True, delay_seconds, duration_seconds)
 
     def disable_schedule(self, schedule_id: Union[int, str],
                          delay_seconds: Optional[int] = None,
                          duration_seconds: Optional[int] = None) -> Dict[str, Any]:
         """Disable a schedule by ID or name, with optional delay/auto-revert."""
-        self.log_incoming_request("disable_schedule", {"schedule_id": schedule_id})
-        try:
-            s = _resolve_schedule(schedule_id)
-            if s is None:
-                return {"success": False,
-                        "error": f"Schedule '{schedule_id}' not found"}
-            indigo.schedule.enable(
-                s, **_enable_kwargs(False, delay_seconds, duration_seconds))
-            result = {"success": True,
-                      "message": (f"Schedule '{s.name}' (ID {s.id}) disabled"
-                                  + _timing_suffix(False, delay_seconds,
-                                                   duration_seconds))}
-            self.log_tool_outcome("disable_schedule", True, result["message"])
-            return result
-        except Exception as exc:
-            return self.handle_exception(exc, "disable_schedule")
+        return self._set_enabled("schedule", schedule_id, False, delay_seconds, duration_seconds)
 
     # ────────────────────────────────────────────────────────────────────────
     # Triggers
@@ -240,43 +277,13 @@ class ScheduleControlHandler(BaseToolHandler):
                        delay_seconds: Optional[int] = None,
                        duration_seconds: Optional[int] = None) -> Dict[str, Any]:
         """Enable a trigger by ID or name, with optional delay/auto-revert."""
-        self.log_incoming_request("enable_trigger", {"trigger_id": trigger_id})
-        try:
-            t = _resolve_trigger(trigger_id)
-            if t is None:
-                return {"success": False,
-                        "error": f"Trigger '{trigger_id}' not found"}
-            indigo.trigger.enable(
-                t, **_enable_kwargs(True, delay_seconds, duration_seconds))
-            result = {"success": True,
-                      "message": (f"Trigger '{t.name}' (ID {t.id}) enabled"
-                                  + _timing_suffix(True, delay_seconds,
-                                                   duration_seconds))}
-            self.log_tool_outcome("enable_trigger", True, result["message"])
-            return result
-        except Exception as exc:
-            return self.handle_exception(exc, "enable_trigger")
+        return self._set_enabled("trigger", trigger_id, True, delay_seconds, duration_seconds)
 
     def disable_trigger(self, trigger_id: Union[int, str],
                         delay_seconds: Optional[int] = None,
                         duration_seconds: Optional[int] = None) -> Dict[str, Any]:
         """Disable a trigger by ID or name, with optional delay/auto-revert."""
-        self.log_incoming_request("disable_trigger", {"trigger_id": trigger_id})
-        try:
-            t = _resolve_trigger(trigger_id)
-            if t is None:
-                return {"success": False,
-                        "error": f"Trigger '{trigger_id}' not found"}
-            indigo.trigger.enable(
-                t, **_enable_kwargs(False, delay_seconds, duration_seconds))
-            result = {"success": True,
-                      "message": (f"Trigger '{t.name}' (ID {t.id}) disabled"
-                                  + _timing_suffix(False, delay_seconds,
-                                                   duration_seconds))}
-            self.log_tool_outcome("disable_trigger", True, result["message"])
-            return result
-        except Exception as exc:
-            return self.handle_exception(exc, "disable_trigger")
+        return self._set_enabled("trigger", trigger_id, False, delay_seconds, duration_seconds)
 
     def fire_trigger(self, trigger_id: Union[int, str]) -> Dict[str, Any]:
         """Fire a trigger by ID or name via indigo.trigger.execute()."""

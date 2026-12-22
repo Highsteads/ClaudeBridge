@@ -304,7 +304,8 @@ class EntityIndexManager:
             index.load_entities(
                 devices=entities["devices"],
                 variables=entities["variables"],
-                actions=entities["actions"]
+                actions=entities["actions"],
+                folders=entities.get("folders"),
             )
 
             self._last_update_time = time.time()

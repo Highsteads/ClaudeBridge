@@ -31,6 +31,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...adapters.indidb import IndiDbStructureStore
+from ...common.delete_effects import server_dependencies
+from ...common.id_text import holds_id
+from ...common import names
 from ...common.script_refs import find_script_references, scripts_dirs
 from . import detail_renderer
 
@@ -104,6 +107,23 @@ def _extract_element_name(message: str) -> str:
     return message.strip()
 
 
+def live_variables() -> List[Any]:
+    """Every Indigo variable, whether iterating gives objects or ids."""
+    return [v if hasattr(v, "value") else indigo.variables[v] for v in indigo.variables]
+
+
+def variables_holding(variables: Any, kind: str, entity_id: int) -> List[Dict[str, Any]]:
+    """The variables whose value holds an object's id, alone, in a list, or in
+    a substitution: often how a script is told which devices to use. The value
+    itself is not shown. Errors are the caller's to report."""
+    return [{"entity_type": "variable", "id": var.id, "name": str(var.name),
+             "role": "text_reference", "detail": f"id {entity_id} found in its value",
+             "confidence": "heuristic"}
+            for var in variables
+            if not (kind == "variable" and var.id == entity_id)
+            and holds_id(str(var.value), entity_id, kind)]
+
+
 class AutomationDetailHandler(BaseToolHandler):
     """Handler for automation introspection and cause investigation."""
 
@@ -160,11 +180,18 @@ class AutomationDetailHandler(BaseToolHandler):
         unique) name. Returns (id, record, error_message).
         """
         structures = self.structure_store.get_all_structures(entity_type)
+        matches = names.called(structures.items(), id_or_name,
+                               key=lambda pair: str(pair[1].get("Name", "")))
         try:
-            entity_id = int(id_or_name)
+            # Read as the tools that act read it: "+12" and "1_2" are names.
+            entity_id = names.as_id(id_or_name)
+            if entity_id is None:
+                raise ValueError
             record = structures.get(entity_id)
             if record is not None:
                 return entity_id, record, None
+            if matches:                    # something called "2025", not an id
+                raise ValueError
             # Indigo keeps its own sunrise and sunset schedules in memory and
             # never writes them to the database file, so "not flushed yet"
             # would send the caller waiting for something that cannot come
@@ -189,9 +216,6 @@ class AutomationDetailHandler(BaseToolHandler):
         except (ValueError, TypeError):
             pass
 
-        needle = str(id_or_name).lower()
-        matches = [(eid, rec) for eid, rec in structures.items()
-                   if str(rec.get("Name", "")).lower() == needle]
         if len(matches) == 1:
             return matches[0][0], matches[0][1], None
         if len(matches) > 1:
@@ -322,15 +346,25 @@ class AutomationDetailHandler(BaseToolHandler):
             # Scripts are covered by neither the structure store nor
             # getDependencies. Appended last because _merge_server_dependencies
             # keys every reference on (entity_type, id) and a script has no ID.
+            self._append_variable_references(entity_type, entity_id, references, notes)
+
             if include_scripts:
                 self._append_script_references(entity_id, target_name,
                                                references, notes)
 
+            notes.append(
+                "Other devices' settings are not searched here: a virtual device or a plugin's "
+                "device that uses this one keeps its id there."
+                + (" who_controls searches them." if entity_type == "device" else ""))
+
             if any(ref.get("confidence") == "heuristic" for ref in references):
                 notes.append(
                     "Some references were matched as TEXT inside an embedded "
-                    "script or a plugin's config, not decoded from structure "
-                    "— those carry confidence 'heuristic'. An ID built by "
+                    "script, a plugin's config, a message or a value, not decoded "
+                    "from structure — those carry confidence 'heuristic'. "
+                    "Role 'text_reference' means the text quotes the entity "
+                    "(such as %%d:ID:state%% or %%v:ID%%) and would break without "
+                    "it; it does not act on it. An ID built by "
                     "concatenation or an f-string is missed, and an ID is "
                     "unique only within its class, so a cross-class collision "
                     "could attribute one to the wrong entity."
@@ -350,6 +384,21 @@ class AutomationDetailHandler(BaseToolHandler):
             }
         except Exception as exc:
             return self.handle_exception(exc, "find_automation_references")
+
+    def _append_variable_references(
+        self, entity_type: str, entity_id: int,
+        references: List[Dict[str, Any]], notes: List[str],
+    ) -> None:
+        """Variables whose value holds the id. One the server already listed
+        is not listed twice."""
+        try:
+            held = variables_holding(live_variables(), entity_type, entity_id)
+        except Exception as exc:
+            notes.append(f"Variables' values could not be read: {exc}")
+            return
+        listed = {(ref["entity_type"], ref.get("id")) for ref in references}
+        references.extend({**ref, "source": "variable_value"} for ref in held
+                          if ("variable", ref["id"]) not in listed)
 
     def _append_script_references(
         self,
@@ -417,7 +466,7 @@ class AutomationDetailHandler(BaseToolHandler):
         if namespace_name is None:
             return
         try:
-            deps = getattr(indigo, namespace_name).getDependencies(entity_id)
+            deps = server_dependencies(namespace_name, entity_id)
         except Exception as exc:
             notes.append(f"Server dependency check unavailable: {exc}")
             return

@@ -39,6 +39,7 @@ except ImportError:
 
 from ..base_handler import BaseToolHandler, CallerError
 from . import history_buckets as _hb
+from . import history_masking as _hm
 from . import history_postgres as _pgh
 from typing import TYPE_CHECKING
 
@@ -1561,12 +1562,13 @@ class PluginDevToolsHandler(BaseToolHandler):
         mode = {"summary": summary, "bucket_minutes": minutes, "list_columns": list_columns}
         db_type = _sql_logger_type()
         if db_type and db_type.startswith("postgres"):
-            return _note_window_floor(
-                self._device_history_pg(device_id, hours, limit, columns, **mode), hours, limit)
+            return _note_window_floor(_hm.mask_device_history(
+                self._device_history_pg(device_id, hours, limit, columns, **mode)), hours, limit)
         refusal = _history_source_refusal(db_type)
         if refusal:
             return refusal
-        result = self._device_history_impl(device_id, hours, limit, columns, **mode)
+        result = _hm.mask_device_history(
+            self._device_history_impl(device_id, hours, limit, columns, **mode))
         return _note_window_floor(_note_db_freshness(result, _sql_logger_db()), hours, limit)
 
     def _device_history_impl(self, device_id, hours: int = 24,
@@ -1896,12 +1898,14 @@ class PluginDevToolsHandler(BaseToolHandler):
         logger uses, else SQLite (with the date the file was last written)."""
         db_type = _sql_logger_type()
         if db_type and db_type.startswith("postgres"):
-            return _note_window_floor(
-                self._variable_history_pg(variable_id, hours, limit, summary, name), hours, limit)
+            return _note_window_floor(_hm.mask_variable_history(
+                self._variable_history_pg(variable_id, hours, limit, summary, name), name),
+                hours, limit)
         refusal = _history_source_refusal(db_type)
         if refusal:
             return refusal
-        result = self._variable_history_impl(variable_id, hours, limit, summary, name)
+        result = _hm.mask_variable_history(
+            self._variable_history_impl(variable_id, hours, limit, summary, name), name)
         return _note_window_floor(_note_db_freshness(result, _sql_logger_db()), hours, limit)
 
     def _variable_history_impl(self, variable_id, hours: int = 24, limit: int = 500,

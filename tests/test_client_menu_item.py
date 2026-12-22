@@ -228,3 +228,51 @@ def test_a_client_menu_click_checks_the_client_is_running_before_activate(monkey
     sent = _scripts_sent(monkeypatch)
     _Handler().execute_client_menu_item(["Interfaces", "Z-Wave", "Disable"])
     assert sent and _activate_is_guarded(sent[0])
+
+
+# ── what no later click could undo ─────────────────────────────────────────
+
+@pytest.mark.parametrize("path, word", [
+    (["Apple", "Restart..."], "Apple menu"),
+    (["apple", "Recent Items", "Something"], "Apple menu"),
+    (["\uf8ff", "Shut Down..."], "Apple menu"),        # the menu's title is the logo
+    (["Indigo 2025.2", "Stop Server"], "server"),
+    (["Indigo 2025.2", "Restart Server"], "server"),
+    (["Indigo 2025.2", "Shut Down Server"], "server"),
+    (["Indigo 2025.2", "Disconnect"], "connected"),
+    (["Indigo 2026.1", "stop server..."], "server"),
+    (["Indigo 2025.2", "Start Local Server..."], "server"),
+    (["Indigo 2025.2", "Connect to Remote Server..."], "connected"),
+    (["Indigo 2025.2", "Close Connection"], "connected"),
+    (["File", "Quit Indigo"], "quit"),
+    (["Indigo 2025.2", "Quit and Keep Windows"], "quit"),
+])
+def test_each_kind_of_refusal_gives_its_own_reason(monkeypatch, path, word):
+    def _boom(*a, **k):
+        raise AssertionError("osascript was invoked for a refused path")
+    monkeypatch.setattr(mod.subprocess, "run", _boom)
+    out = _Handler().execute_client_menu_item(path)
+    assert out["success"] is False and word in out["error"]
+    others = {"Apple menu", "stop or start the Indigo server", "connected to", "quit the"}
+    assert sum(o in out["error"] for o in others) == 1
+
+
+@pytest.mark.parametrize("path", [
+    ["Indigo 2025.2", "About Indigo"], ["Indigo 2025.2", "Settings..."],
+    ["Interfaces", "Z-Wave", "Start Controller Exclusion Mode"], ["File", "New Device"],
+    ["Plugins", "Lamp Helper", "Connect"]])
+def test_ordinary_items_are_still_clicked(monkeypatch, path):
+    from types import SimpleNamespace
+    ran = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: ran.append(a) or SimpleNamespace(
+        returncode=0, stdout="", stderr=""))
+    assert _Handler().execute_client_menu_item(path)["success"] is True and len(ran) == 1
+
+
+def test_a_refused_menu_can_still_be_read(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout="About Indigo\nStop Server\n", stderr=""))
+    for path in (["Indigo 2025.2"], ["Apple"]):
+        out = _Handler().execute_client_menu_item(path, list_only=True)
+        assert out["items"] == ["About Indigo", "Stop Server"]

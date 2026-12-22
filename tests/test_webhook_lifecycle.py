@@ -21,6 +21,7 @@ from mcp_server.webhooks.event_model import Event
 from mcp_server.webhooks.subscription_manager import SubscriptionManager
 from mcp_server.webhooks.subscription_model import QUARANTINE_AFTER, Subscription
 from mcp_server.webhooks.webhook_dispatcher import WebhookDispatcher, host_header
+from webhook_rig import deliver_now
 
 
 @pytest.fixture
@@ -161,7 +162,7 @@ def test_the_retries_of_one_event_are_one_failure(receiver):
     receiver["status"] = 500
     d = _dispatcher(retry_base_delay=0.01, max_retries=3)
     sub = _sub(receiver["port"])
-    d._deliver(sub, _event(1))
+    deliver_now(d, sub, _event(1))
     assert len(receiver["bodies"]) == 4, "expected the first try plus three retries"
     assert sub.stats["consecutive_failures"] == 1
     assert sub.stats["errors"] == 1 and sub.stats["fires"] == 1
@@ -175,9 +176,9 @@ def test_quarantine_counts_events_and_can_be_lifted(receiver):
     mgr = SubscriptionManager()
     sub = mgr.add(_sub(receiver["port"]))
     for n in range(QUARANTINE_AFTER - 1):
-        d._deliver(sub, _event(n))
+        deliver_now(d, sub, _event(n))
     assert sub.enabled is True
-    d._deliver(sub, _event(99))
+    deliver_now(d, sub, _event(99))
     assert sub.enabled is False and sub.quarantined
 
     assert mgr.reenable_quarantined() == [sub.subscription_id]
@@ -199,7 +200,7 @@ def test_a_4xx_is_not_retried_and_is_one_failure(receiver):
     receiver["status"] = 404
     d = _dispatcher(retry_base_delay=0.0)
     sub = _sub(receiver["port"])
-    d._deliver(sub, _event(1))
+    deliver_now(d, sub, _event(1))
     assert len(receiver["bodies"]) == 1
     assert sub.stats["consecutive_failures"] == 1
     assert sub.stats["last_error"] == "receiver 404"
@@ -277,5 +278,20 @@ def test_host_header_names_only_a_non_default_port(url, expected):
 
 def test_the_wire_host_header_is_the_computed_one(receiver):
     d = _dispatcher()
-    d._deliver(_sub(receiver["port"]), _event(1))
+    deliver_now(d, _sub(receiver["port"]), _event(1))
     assert receiver["hosts"] == [f"127.0.0.1:{receiver['port']}"]
+
+
+def test_the_running_worker_tries_again_by_itself(receiver):
+    receiver["status"] = 503
+    d = _dispatcher(retry_base_delay=0.02)
+    d.start()
+    try:
+        sub = _sub(receiver["port"])
+        d.dispatch(sub, _event(1))
+        assert _wait_for(lambda: len(receiver["bodies"]) == 2)
+        receiver["status"] = 200
+        assert _wait_for(lambda: sub.stats["successful_fires"] == 1)
+        assert sub.stats["consecutive_failures"] == 0
+    finally:
+        d.stop()

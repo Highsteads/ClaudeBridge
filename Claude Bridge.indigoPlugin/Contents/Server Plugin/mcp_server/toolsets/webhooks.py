@@ -56,7 +56,8 @@ def webhook_create(ctx, **kwargs):
 
 
 @tool("webhook_list", scope="admin", sensitive=True,
-      description=("List outbound webhook subscriptions with delivery-health stats. ADMIN. "
+      description=("List outbound webhook subscriptions with delivery-health stats and a "
+                   "plain 'state': working, waiting to try again, or switched off and why. ADMIN. "
                    "Secrets are redacted (signing key omitted, bearer token shown as ***)."),
       properties={"subscription_id": string("Optional: return just this one")})
 def webhook_list(ctx, subscription_id=None):

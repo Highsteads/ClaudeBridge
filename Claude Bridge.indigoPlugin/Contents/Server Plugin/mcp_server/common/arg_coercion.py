@@ -30,7 +30,9 @@ float needs a "." or an exponent (so an IP address is never numeric).
 
 import json
 import math
-from typing import Any, Dict, Set
+from typing import Any, Dict, Optional, Set
+
+from .text_safety import half_character_in
 
 # The one rule for a boolean given as a word, the same as toolsets/_schema.
 # coerce_bool: any other word for a boolean-only property is refused, where it
@@ -43,6 +45,11 @@ FALSE_WORDS = ("false", "0", "no", "off")
 class ArgumentRefused(ValueError):
     """An argument the schema's type cannot hold; the dispatcher refuses the
     call with -32602 and this text, which names the argument."""
+
+
+class FractionRefused(ArgumentRefused):
+    """A fraction for a whole-number argument. The reply adds the argument's
+    own description, which says what it does take."""
 
 
 def allowed_types(prop_schema: Any) -> Set[str]:
@@ -89,6 +96,53 @@ def _as_float(text: str):
     return None
 
 
+def whole_number(value: Any, name: str, minimum: Optional[int] = None,
+                 maximum: Optional[int] = None) -> int:
+    """A whole number from an int, a whole float or a numeric string, for the
+    handlers' own checks. A fraction, a boolean, anything that is not a finite
+    number, or a value outside the bounds raises ValueError naming the
+    argument: int() silently cut 2.7 to 2, and sent the cut value as if it had
+    been asked for."""
+    number = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif not isinstance(value, bool) and not (isinstance(value, str) and "_" in value):
+        try:
+            parsed = float(value.strip() if isinstance(value, str) else value)
+            if math.isfinite(parsed) and parsed == int(parsed):
+                number = int(parsed)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if number is None:
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    if minimum is not None and number < minimum or maximum is not None and number > maximum:
+        bounds = (f"{minimum} to {maximum}" if minimum is not None and maximum is not None
+                  else f"{minimum} or more" if minimum is not None else f"{maximum} or less")
+        raise ValueError(f"{name} must be {bounds}, got {value!r}")
+    return number
+
+
+SECONDS_RULE = "Indigo takes whole seconds, 1 or more, or 0 for none"
+MAX_SECONDS = 2_147_483_647          # the largest number Indigo's own call holds
+
+
+def whole_seconds(value: Any, name: str) -> int:
+    """A delay or a duration as whole seconds; not given (None or "") is 0.
+    Half a second used to be cut to 0, which Indigo reads as "no timer": a
+    relay asked on for 0.5 s stayed on, and the reply said it had worked."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return 0
+    try:
+        seconds = whole_number(value, name, minimum=0)
+    except ValueError:
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}. "
+                         f"{SECONDS_RULE}.") from None
+    if seconds > MAX_SECONDS:
+        raise ValueError(f"{name} is too long: Indigo takes whole seconds up to {MAX_SECONDS}, "
+                         f"about 68 years.")
+    return seconds
+
+
 def _numeric_only(types: Set[str]) -> bool:
     return bool(types) and types <= {"integer", "number"}
 
@@ -128,10 +182,10 @@ def _check(value: Any, types: Set[str]) -> Any:
             if parsed is not None and not math.isfinite(parsed):
                 raise ArgumentRefused(f"must be a finite number, got {value!r}")
             if types == {"integer"} and parsed is not None and parsed != int(parsed):
-                raise ArgumentRefused(f"must be a whole number, got {value!r}")
+                raise FractionRefused(f"must be a whole number, got {value!r}")
         if types == {"integer"} and isinstance(value, float):
             if value != int(value):
-                raise ArgumentRefused(f"must be a whole number, got {value!r}")
+                raise FractionRefused(f"must be a whole number, got {value!r}")
             return int(value)
     return value
 
@@ -151,11 +205,18 @@ def coerce_value(value: Any, types: Set[str]) -> Any:
     if (undeclared or types & {"array", "object"}) and text[:1] in ("[", "{"):
         try:
             parsed = json.loads(text)
-            if undeclared or ("array" in types and isinstance(parsed, list)) \
-                    or ("object" in types and isinstance(parsed, dict)):
-                return parsed
         except (ValueError, TypeError):
-            pass
+            parsed = None
+        if (undeclared and parsed is not None) \
+                or ("array" in types and isinstance(parsed, list)) \
+                or ("object" in types and isinstance(parsed, dict)):
+            # JSON inside a string is parsed here for the first time, so the
+            # check made on the request itself has not seen what it holds.
+            half = half_character_in(parsed)
+            if half:
+                raise ArgumentRefused(f"holds half of an emoji or other character "
+                                      f"(at {half}); nothing was run")
+            return parsed
 
     if undeclared or types & {"integer", "number"}:
         as_int = _as_int(text)
@@ -178,9 +239,13 @@ def coerce_to_schema(args: Dict[str, Any], properties: Dict[str, Any]) -> Dict[s
     with '_', or a fraction for a whole-number argument."""
     out: Dict[str, Any] = {}
     for k, v in (args or {}).items():
-        types = allowed_types((properties or {}).get(k))
+        schema = (properties or {}).get(k)
+        types = allowed_types(schema)
         try:
             out[k] = _check(coerce_value(v, types), types)
+        except FractionRefused as why:
+            about = schema.get("description") if isinstance(schema, dict) else None
+            raise ArgumentRefused(f"'{k}' {why}" + (f". {k}: {about}" if about else "")) from None
         except ArgumentRefused as why:
             raise ArgumentRefused(f"'{k}' {why}") from None
     return out

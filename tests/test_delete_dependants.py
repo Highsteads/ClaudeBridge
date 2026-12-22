@@ -11,8 +11,6 @@
 # Version:     1.0
 
 import logging
-import sys
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,42 +18,24 @@ import pytest
 from conftest import dispatch_tool
 from mcp_server import runtime_config
 
+from measured_indigo import MeasuredHouse
+
 LAMP, PLUG = 52731904, 52731905
 WATCH, OTHER, SCHED, GROUP = 48213371, 48213372, 61120937, 81234567
-
-
-class _Coll(dict):
-    def iter(self):
-        return iter(self.values())
 
 
 @pytest.fixture
 def house(monkeypatch):
     before = runtime_config.get("allow_destructive_delete")
-    mod = sys.modules["indigo"]
-    devices = _Coll({LAMP: SimpleNamespace(id=LAMP, name="Porch Lamp", folderId=7001),
-                     PLUG: SimpleNamespace(id=PLUG, name="Desk Plug", folderId=7001)})
-    devices.folders = [SimpleNamespace(id=7001, name="Porch")]
-    devices.folder = MagicMock()
-    triggers = _Coll({WATCH: SimpleNamespace(id=WATCH, name="Porch Lamp On", deviceId=LAMP),
-                      OTHER: SimpleNamespace(id=OTHER, name="Hall Motion", deviceId=91234560)})
-    schedules = _Coll({SCHED: SimpleNamespace(id=SCHED, name="Porch At Dusk")})
-    groups = _Coll({GROUP: SimpleNamespace(id=GROUP, name="All Off")})
-    device_ns = MagicMock()
-
-    def _delete(did):
-        # What Indigo 2025.2 was measured to do: the watching trigger and a
-        # schedule acting on the device go inside the same call.
-        devices.pop(did, None)
-        if did == LAMP:
-            triggers.pop(WATCH, None)
-            schedules.pop(SCHED, None)
-    device_ns.delete.side_effect = _delete
-    for name, value in (("devices", devices), ("triggers", triggers),
-                        ("schedules", schedules), ("actionGroups", groups),
-                        ("device", device_ns)):
-        monkeypatch.setattr(mod, name, value, raising=False)
-    yield SimpleNamespace(devices=devices, device=device_ns)
+    h = MeasuredHouse({"device": [(7001, "Porch")]})
+    h.add("device", LAMP, "Porch Lamp", folderId=7001)
+    h.add("device", PLUG, "Desk Plug", folderId=7001)
+    h.add("trigger", WATCH, "Porch Lamp On", deviceId=LAMP)
+    h.add("trigger", OTHER, "Hall Motion", deviceId=91234560)
+    h.add("schedule", SCHED, "Porch At Dusk")
+    h.add("action_group", GROUP, "All Off")
+    h.uses.append((("schedule", SCHED), ("device", LAMP)))
+    yield h.install(monkeypatch)
     runtime_config.configure(allow_destructive_delete=before)
 
 
@@ -73,7 +53,7 @@ def test_the_refusal_names_the_triggers_that_would_go(house, tmp_path):
     assert err["code"] == -32099
     assert "Porch Lamp On" in err["message"] and str(WATCH) in err["message"]
     assert "Hall Motion" not in err["message"]
-    house.device.delete.assert_not_called()
+    assert house.calls == []
 
 
 def test_the_reply_lists_what_went_with_the_device(house, tmp_path):

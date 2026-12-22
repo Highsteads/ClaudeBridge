@@ -42,7 +42,9 @@ admin — locked down, not waved through — and the plugin checks that classifi
 registry every time it starts. One action of a tool can need more than the tool itself:
 `device_control` is a write tool, but its `reset_energy` action, which zeroes a kWh total for good,
 needs admin. So does switching a lock with `device_control`, because turning a lock on or off is
-locking or unlocking it, which `lock_control` keeps for admin. Which key has which scopes is `scopes.json` under Preferences, described on the
+locking or unlocking it, which `lock_control` keeps for admin, and so does switching a virtual
+device group (Indigo's own Virtual Devices) that has a lock in it, or whose settings cannot be read.
+Which key has which scopes is `scopes.json` under Preferences, described on the
 [Settings](configuration.md#giving-each-key-its-own-permissions) page. **Without a `scopes.json`, every
 key has every scope**, admin included, and the Event Log says so each time the plugin starts. Once
 the file exists, a key it gives no scopes (an empty list, a missing `scopes` entry, or a key it does
@@ -73,9 +75,30 @@ says the contents are to go too. Putting the Z-Wave controller into exclusion mo
 (`zwave` with `action="enter_exclusion"`) is behind the same two conditions: it removes the next
 device whose button is pressed from the network, and getting it back means pairing it again.
 
-Indigo deletes the triggers that watch a device or variable along with it, without saying so. So a
-refused `device_delete` or `variable_delete` names those triggers, and a delete that goes ahead
-lists them under `also_deleted` in its reply.
+Indigo takes more with a delete than it says. Measured on real Indigo:
+
+- Deleting a device or a variable also deletes the triggers that watch it, a schedule with a condition
+  on it, and an action group whose only step uses it. Deleting an action group deletes a trigger whose
+  only step runs it. (Indigo 2025.2.) An automation with other steps as well may stay and lose that
+  step. That was not measured.
+- Deleting a device in the Indigo client or from a script can also delete every other device in its
+  group, such as the motion, light and temperature devices of one sensor. (Indigo 2026.1.)
+  `delete_device` deletes only the device it is given. On an older Indigo that cannot do that, it
+  refuses and names the rest of the group.
+- A copy of a device joins its original's group, so deleting the copy could delete the original.
+  (Indigo 2026.1.) `duplicate` takes the copy out of the group, and says so if it could not.
+
+So when `delete_device`, `variable_delete`, `delete_automation` or `delete_folder` is refused for want
+of `confirm=true`, the refusal names the triggers, schedules and action groups that will go or lose a
+step, the control pages that refer to the object, and the grouped devices that stay. A reply names up
+to ten of each and gives the count. If Claude Bridge could not look something up, it says so. A delete
+that goes ahead compares the devices, variables, triggers, schedules and action groups that are left
+with those that were there before, and lists the others that went under `also_deleted`, up to 50 of
+them with the count. Control pages are not compared.
+
+`delete_folder` with `delete_children=true` refuses a device folder when a device in it is grouped with
+one outside, because Indigo gives no way to keep the one outside. It also refuses when it cannot read
+the groups, or when reading them takes too long.
 
 `delete_script` is not behind them. It moves the script to `_backups/_archived/` in the script
 folder, where it can be taken back by hand, and nothing is lost. Archiving a script a schedule or
@@ -107,12 +130,15 @@ is marked `MCPMustConfirm`, or is in the *Also confirm these devices* list in Co
 are checked:
 
 - `device_control`: switching, dimming or colouring a held device. Polling it, beeping or pinging it,
-  and zeroing its energy total are never held up.
+  and zeroing its energy total are never held up. The one exception is a virtual device that runs
+  an action group or a script to answer a status request (see below).
 - `lock_control`: every call, whatever the lock.
 - `thermostat_control`, `speed_control` and `sprinkler_control` on a held device.
 - `execute_device_action`: when its device is held, or when its settings (`props`) name the id of a
-  held device. A plugin action that reaches a device without naming it in its arguments cannot be
-  seen.
+  held device or of an action group that would be held if it ran. The id is found on its own, in a
+  list, in JSON text or as the name of a setting. An id inside a substitution such as
+  `%%d:123456789:onOffState%%` only reads the device, so quoting a lock's state in a message holds
+  nothing. A plugin action that reaches a device without naming it in its arguments cannot be seen.
 - `all_devices`: when one of Indigo's own (non-plugin) devices that the broadcast reaches is held.
   The reply lists them.
 - `action_execute_group`, `fire_trigger` and `execute_schedule_now`: when the steps act on a held
@@ -126,14 +152,31 @@ are checked:
 - `duplicate`: copying a trigger, schedule or action group that would be held if it ran. A copied
   trigger or schedule is switched off, but `set_enabled` (below) could switch it on with no check,
   so the copy is checked when it is made. Copying a held device is held too, because the copy has a
-  new id that is not on your list: add it there if it should be held as well.
+  new id that is not on your list: add it there if it should be held as well. So is copying a
+  virtual device that would be held if it were switched.
 - A tool from another plugin, when that plugin asks for the step in its manifest (see
   [Plugin providers](providers.md)).
 
+**Virtual devices.** A device made by Indigo's own Virtual Devices interface stands in front of other
+things, so the step looks behind it wherever it is switched: by one of the tools above, by an
+automation's step or as a member of another virtual device. It is held when the action group it
+would run would be held, or when a device in its group is. On, off, toggle and a status request each
+have an action group of their own, and only that one is followed. Two cases follow more. A switch
+that undoes itself later (`device_control` with a `duration`, or an automation's step set to turn
+back by itself) is judged by the on and the off group. A toggle is judged by all three unless
+the device's *Supports Toggle* box is ticked and names a group. For any other action all of them
+are, except that interface's own *Update Device Group Saved States* and *Set Virtual On/Off Device
+State*, which only write states down and run nothing. A virtual sensor is a script of yours, so
+asking it for its status, or telling it to update, is held as any script is. A virtual device whose
+settings cannot be read is held. The reply says what it would run, for example: it runs the action
+group 'Open Up', which runs a script.
+
 Claude Bridge works out what a call acts on the same way the tool does, once, before it decides. A
-name, a partial name or an id written as `123.0` reaches the same device either way. The call then
+name, some of the words of a name that no other device comes close to, or an id written as `123.0`
+reaches the same device either way. The call then
 runs, or waits for its token, with that object's id, so a name cannot come to mean something else
-before it is confirmed. An argument that names nothing is refused and nothing runs. If the lookup
+before it is confirmed. An argument that names nothing is refused and nothing runs. So is a
+command that would go nowhere, because the device is disabled or its plugin is stopped. If the lookup
 itself fails (the search is not answering, say), the call is refused with that reason and nothing
 runs, so Claude can try again. If Claude Bridge cannot read an automation's steps, the call is
 held, not waved through.
@@ -156,14 +199,22 @@ it on purpose:
   `raw_server_request` sends a request straight to the Indigo server (Claude Bridge passes only
   requests whose names start with `Get`).
 - **Menu items.** `execute_plugin_menu_item` and `execute_client_menu_item` do whatever the menu
-  item does.
+  item does. `execute_client_menu_item` will not click anything in the Apple menu, Quit, an item
+  in the Indigo menu that stops or starts the server or connects to another one, or Claude
+  Bridge's own submenu. Nothing over MCP could undo those.
 - **Writes that make a trigger fire.** `variable_update` on a variable a trigger watches, or
   switching a device that is not held but that a trigger watches, fires the trigger through Indigo
   with no check. `set_enabled` and `update_automation` can enable a trigger or schedule, or change
   what starts it, so that Indigo runs it later.
+- **Other plugins' devices that run things.** Only Indigo's own virtual devices are followed. A device
+  from another plugin can run an action group or switch other devices when it is switched, and
+  Claude Bridge cannot tell. Put such a device on the *Also confirm these devices* list.
+- **Ids filled in at run time.** A plugin action whose setting is a substitution, such as
+  `%%v:123456789%%` where it expects a device, acts on whatever that variable holds when it runs.
 - **Other changes.** `remove_delayed_actions` can cancel a delayed step, such as a lock that relocks
   itself after a few minutes. `zwave` changes a Z-Wave device's settings, which can include a
-  lock's.
+  lock's. `enable_device` needs only a write key, and can stop Indigo talking to a lock, a garage
+  controller or a leak sensor until it is enabled again.
 - **Tools from other plugins** that do not ask for the step in their manifest.
 - **Recent edits in the Indigo client.** The steps are read from Indigo's database file, which the
   server writes a few minutes after a change, so for those minutes an automation is judged on its
@@ -200,7 +251,9 @@ What other parts of the plugin print, including work they hand to a pool the run
 reaches the reply. Two things are not captured: a thread started with the low-level
 `_thread.start_new_thread`, and work handed to a pool by a thread that is not the run's own. A
 run that goes on in the background belongs to the key that started it, and only that key can
-collect its result.
+collect its result. Claude Bridge keeps about the first million characters a run prints and counts the rest, so a loop
+that prints for ever cannot fill the Mac's memory. The reply gives the full count, and `/health`
+shows an admin key how much a run still going has printed.
 
 A `regex` condition in a `state_filter` (on `list_devices`, `search_entities` and the like, and in
 `webhook_create` conditions, which run again on every change of the device they watch) runs on
@@ -242,9 +295,17 @@ When `execute_indigo_python` or `run_script` fails, the reply keeps its tracebac
 error text, so Claude can see what went wrong without going to the event log. Any credential
 value that appears in them is replaced with a marker such as `[redacted MQTT_PASSWORD]`. Claude
 Bridge knows the values from the settings in `IndigoSecrets.py` whose names mark them as
-credentials (KEY, TOKEN, PASSWORD, PASS, SECRET, PIN and so on), from Indigo's own API keys, and
-from its own credential settings. Addresses, usernames and email addresses are left alone, as
-are values shorter than six characters. The whole output is checked before it is cut to length,
+credentials (the names listed under [Credentials in replies](#credentials-in-replies), and in that
+file also SIGN, AUTH and PRIVATE, and names run together in either case, such as `HUBPASS2` and
+`openaikey`), from Indigo's own API keys, and
+from its own credential settings. It finds a value as it is written, percent-encoded in a web
+address, escaped in JSON text, or held as a number. The password of a login inside a web address counts
+under any setting name. Addresses, usernames and email addresses are
+left alone, as are values shorter than six characters. A setting that `IndigoSecrets.py` works out
+when it runs cannot be known in full, because the file is read and never run. Text of six
+characters or more in it is blanked when it can be the value or a piece of it: joined with `+`, a
+fallback after `or` or in `get()`, or only decoded or stripped. Text given to any other call, such
+as the name of a keychain entry, is not. The event log names the setting once. The whole output is checked before it is cut to length,
 so a value that straddles the cut is not left half shown. If the values cannot be read, the reply
 falls back to a bare "see the event log", and a failed run's output is withheld. The other
 sensitive tools (email, notifications, webhooks, script creation) always return that bare message
@@ -257,24 +318,64 @@ cannot send Pushover's emergency priority, which repeats every ten minutes for u
 
 ## Credentials in replies
 
-A device's settings, a plugin's saved settings (`get_plugin_status` with `include_prefs`), and the
-settings Indigo keeps on variables and action groups can hold passwords. Claude Bridge replaces
-each of those values with `********` before any reply leaves it, for every key, admin included. A
-value is hidden when its plugin marks the field `secure`, or when its name reads as a credential:
-words such as password, passkey, pincode, secret and token anywhere in the name, and the short ones
-(pass, pin, key, pwd, psk, pw, logins, cookie, otp) only as a word of their own, so `apiKey` and
-`userPin` are hidden and `pingInterval`, `signalThreshold` and `gpioPin` are not. The same rule
-also hides a few ordinary names, such as `pinNumber`, `keyFobBattery` and `lastKeyPressed`. It looks
+A device's settings, a plugin's saved settings (`get_plugin_status` with `include_prefs`), the
+settings of a plugin's step or event in an automation, and the settings Indigo keeps on variables
+and action groups can hold passwords. Claude Bridge replaces
+each of those values with `********` before any reply leaves it, for every key, admin included. One
+rule decides, and it is the same for the replies, the event log line of a plugin action, the
+history tools and the change log.
+
+**By the plugin's own word.** A value is hidden when its plugin marks the field `secure` in
+`Devices.xml`, `Actions.xml`, `Events.xml` or `PluginConfig.xml`, in the JSON form of those files,
+or in a template file they bring in. A disabled plugin's fields count too. When a plugin's list
+cannot be read, only names can be judged, and `get_plugin_status` says so.
+
+**By its name.** Words such as password, passkey, pincode, secret and token hide a value anywhere in
+the name, and so do HomeKit's `setupCode`, `setupUri`, `setupPayload` and `qrCode`. The short words
+(pass, pin, key, pwd, psk, pw, logins, cookie, otp, signature) count as a word of their own, or run together
+with a word that makes them plain (`wifipass`, `mqttpass`, `dbpwd`), so `apiKey` and
+`userPin` are hidden and `pingInterval`, `signalThreshold`, `bypass` and `gpioPin` are not. The same
+rule also hides a few ordinary names, such as `pinNumber`, `keyFobBattery` and `lastKeyPressed`. In
+the settings of an action a plain `code` is hidden too, and in any settings the code of a door, a
+lock, an alarm or a pairing (`doorCode`, `userCode`, `alarmCode`, `pairingCode`), but not a
+`postCode`, an `errorCode`, an `irCode` and the like. A long picture under such a name reads
+`[image, 5120 characters]`.
+
+**By its shape.** It looks
 inside nested settings (Indigo's own dictionaries and lists included), lists of them, and text
 holding JSON, whether stored as text or as bytes, so a list of camera logins loses each password
 and keeps each user name. In a web address such as `rtsp://user:pass@camera/stream` it hides the
 `user:pass` part and keeps the rest, even when the password holds a `/` or an `@`. A password
-made only of digits and followed by a `/` reads exactly like a port number, so it is left alone. A device state with one of the long words in its name, such as a HomeKit bridge's `pincode`
-or a weather station's `passkey`, is hidden too. A count of tokens is not a token: a value whose
-name says token and nothing else of a credential, such as `happyHourTokens` holding 4 or
-`maxTokens` holding 2048, is shown when it is a number (or text of one to four digits), and a
-field marked `secure` stays hidden whatever it holds. A value under some other name is not
+made only of digits and followed by a `/` reads exactly like a port number, so it is left alone. In
+`http`, `https` and `rtsp` addresses a name on its own before the `@` is hidden as well, because it
+is as often a key, and so is a credential after the `?` (`?key=`, `?token=`, `?appid=`), in a
+connection string (`Server=x; Password=y`) and in a command (`--password=y`). What follows
+`Authorization:` is hidden up to its closing quote or the end of the line, whatever the scheme, and
+only the name of a well-known scheme (Basic, Bearer, Digest and the like) is kept. The `user:pass`
+of a `curl -u` command and a HomeKit `X-HM://` address are hidden wherever they stand. A device's
+address is treated the same way, and so is what a plugin's action answers.
+
+**States and history.** A device state with one of the unmistakable names, such as a HomeKit
+bridge's `pincode` or a weather station's `passkey`, is hidden, and so are its `.ui` twin and the
+display value that repeats it. `device_history` hides the values of a column with such a name and
+lists it in `masked_columns`. `variable_history` does the same for a variable with such a name, and
+says `masked`, and `get_automation` hides the value such a variable is set to or compared with.
+Reading the variable itself still gives its value.
+
+A count of tokens is not a token: a value whose name counts tokens and says nothing else of a
+credential, such as `happyHourTokens` holding 4 or
+`maxTokens` holding 2048, is shown when it is a number (or text of one to four digits). One token,
+such as `accessToken`, is hidden whatever it holds, and so is a
+field marked `secure`. A value under some other name is not
 seen, and Python run with an admin key can still read anything.
+
+## Text in the event log
+
+Claude can write to the event log, and a script, a client or another plugin can put its own words
+in a line Claude Bridge logs. One message always makes one entry: any line after the first is
+indented, so text with line breaks in it cannot pass for entries of its own. A request whose text
+holds half of an emoji, which no file can store and which can stop the plugin, is refused before
+anything runs.
 
 ## The change log
 
@@ -282,9 +383,9 @@ From 3.4.0 Claude Bridge keeps a record of every call that needs the write or ad
 whether it worked, failed or was refused. Refused means refused by its scope, by the delete
 setting, by the confirm step, for arguments it could not use (missing, empty, misspelt or of the
 wrong type), or by the rate limit. A key that keeps hitting the rate limit gets one entry a
-minute for each tool, not one for every call. Two things are not recorded: a call to a tool that does not exist,
-and a request sent without an id, which is refused before anything reads it as a call. Nothing
-ever deletes the log. Each entry says:
+minute for each tool, not one for every call. Three things are not recorded: a call to a tool that
+does not exist, a request sent without an id, and one whose text holds half of an emoji. The last
+two are refused before anything reads them as a call. Nothing ever deletes the log. Each entry says:
 
 - when, to the second
 - which access key, by the name it has in `scopes.json` ("default" when there is no
@@ -300,7 +401,10 @@ ever deletes the log. Each entry says:
 It never keeps the tool's reply.
 
 Secrets are blanked before anything is written. An argument whose name marks a credential (a
-lock `pin`, a `password`, a `token`) is replaced outright, and every credential value Claude
+lock `pin` or `code`, a `password`, a `token`) is replaced outright. Because the log is kept for good,
+the wider list of names used for `IndigoSecrets.py` decides, so `private` and `hubpass` count too.
+A login in a web address, a header or JSON text is hidden as it is in a
+[reply](#credentials-in-replies), in the Python as well, and every credential value Claude
 Bridge knows about (the same ones listed under [Running code](#running-code)) is replaced
 wherever it appears, inside Python included. If those values cannot be read, the arguments are
 left out of that entry rather than written unredacted.
@@ -318,10 +422,16 @@ The folder and files can be read only by the Mac user that runs Indigo. To read 
   text has the known credential values blanked, as it does for scripts. A search reads at most
   20,000 entries, and says `scan_limit_reached` if it stops there before it has a full page.
 
+Any other `changes-*.jsonl` file in that folder, such as a copy you made, is not read, and both
+ways of reading give its name.
+
 The entries are written by a thread of their own, so a busy log never slows a reply. If changes
 ever arrive faster than they can be written, or an entry cannot be written (a full disk, a folder
 the plugin cannot write to), the next entry that is written records how many were missed, the
-event log says so once, and `/health` shows the count to an admin key.
+event log says so once, and `/health` shows the count to an admin key. An entry whose arguments
+cannot be written at all is kept cut down to its time, key name, tool and outcome. If a write was
+cut off part-way, by a power cut say, the next entry starts on a line of its own, so only the
+cut-off one is lost.
 
 ## What a read-only key can see
 
@@ -329,11 +439,14 @@ A read key can see everything in the house that Claude Bridge can read, which is
 states:
 
 - **Scripts.** `read_script` and `list_python_scripts` reach every `.py` file in both of Indigo's
-  script folders, `Python Scripts` and `Scripts`. The one exception is the go-between script the
+  script folders, `Python Scripts` and `Scripts`, and `read_script` the backups kept in
+  `_backups`. A name with any other folder in it is refused. The one exception is the go-between script the
   plugin deploys into `Scripts` (`indigo_mcp_proxy.py`): it holds the access key, so no script
   tool will read, list, write, archive or run it, whatever the key.
 - **Automations.** `get_automation` returns a trigger's, schedule's or action group's steps,
-  including the source of any embedded script.
+  including the source of any embedded script. A credential in a plugin step's settings is
+  [hidden](#credentials-in-replies). One typed into a script is not, except that a key without
+  admin has the known credential values blanked.
 - **The event log.** `query_event_log`, `investigate_event` and the recent-log resource return
   the event log, which can hold whatever a plugin or script chose to write to it.
 - **Device and variable history.** `device_history` and `variable_history` read the SQL
@@ -392,10 +505,63 @@ every one of them checked against the firewall.
 For many receivers (Slack, Discord, IFTTT) the path or query of the URL is itself the password, so
 Claude Bridge shows a webhook's full URL once, in the reply to `webhook_create`, and from then on
 only its scheme and host, in `webhook_list` and in the Event Log. A message body has every known
-secret value blanked before it is sent, as a tool reply has. A webhook that waits for a state to
+secret value blanked before it is sent, as a tool reply has, and so is a login inside any other
+value (`rtsp://user:password@...`). A state or variable whose name marks it
+as a password, token or key is sent as `[redacted]` wherever it would appear, in the summary,
+the conditions and the `dedupe_key` too, so the receiver learns that it changed and not what to. The
+same goes for a lock's or an alarm's codes (`userCode`, `bypass_code`) and anything called
+`authorization` or `oauth`. A name that says only key or pin goes by its value: `lastKeyPressed` at 3
+is sent, while four digits, or eight characters with a digit among them, are not. In
+the `dedupe_key` a short mark stands in for such a value: it differs when the value differs, cannot
+be turned back into it, and changes when the plugin restarts. A plugin's own settings are never sent
+and cannot be a condition. A webhook that waits for a state to
 hold (a dwell) checks the device or variable again when the wait ends, and sends nothing if the
 state no longer matches or the device is gone. Those waits live in memory: a plugin restart or
 **Reload** drops any that were running, and they start again at the next change. Deleting a
 device or variable switches off every webhook that watched it, with a warning naming each one.
-A webhook the dispatcher switches off after repeated failed sends is logged when it happens, and
-**Plugins → Claude Bridge → Re-enable Quarantined Event Webhooks** turns it back on.
+
+### When a message cannot be delivered
+
+Some faults pass by themselves: the receiver's name cannot be looked up, nothing answers, a
+certificate does not verify, or the receiver says 408, 429 or any 5xx. The message is then tried
+again after about 1, 2 and 4 seconds, or after the time the receiver asks for, up to a minute. If
+that is not enough it is held and tried again later. Every try is checked against the firewall and
+signed afresh. How long it is held depends on whether the receiver can have acted on it:
+
+- **It cannot have:** no connection, or an answer of 408, 429, 502 or 503. The message is tried
+  after a minute, then after twice as long each time up to a quarter of an hour, for a day. A new
+  message brings the next try forward.
+- **It may have:** the message went and no answer came back within ten seconds, or the answer was
+  500 or another 5xx. The message is sent eight times at most, the last about an hour after the
+  first (sooner if new messages keep coming, but not under a quarter of an hour). Then the plugin
+  gives up on it and the Event Log says so.
+
+Messages arrive in the order they happened, so a new one waits behind one that is held. The
+exception is a message the receiver goes on failing while it takes others: after its quick tries
+and one more, about a minute later, the others go on without it.
+
+A message larger than the webhook's size limit, or one that cannot be put into a request, is not
+sent and holds up no other. The Event Log and `webhook_list` say so.
+
+Any other 4xx answer, a redirect, or an address the firewall blocks is a refusal. That message is
+not sent again.
+
+Five failed messages in a row switch the webhook off, and the Event Log says so once:
+
+- **After a passing fault** it is off only for now. It goes on watching the house and holds the
+  newest 20 messages. The oldest is sent as a trial after ten minutes and then every quarter of an
+  hour, with one more straight after it if it fails. A new message asks for a trial at once, though
+  not within a minute of the last. When one gets through, the webhook comes back on and the rest
+  follow.
+- **After a refusal** it stays off, and sends nothing, until you put the receiver right and choose
+  **Plugins → Claude Bridge → Re-enable Quarantined Event Webhooks**. The same menu item sends
+  what a waiting webhook holds without waiting for the next trial.
+
+`webhook_list` and **Print Event Webhook Subscriptions** say how each webhook is: working, waiting
+to try again and at what time, or switched off and why. Held messages live in memory, so a plugin
+restart or **Reload** loses them, with a line in the Event Log saying how many. Once the receiver
+has answered with a status, that is the answer: a reply that is slow to finish never makes the
+plugin send twice. A message can still arrive more than once, up to eight times, if the receiver
+acts on it and then answers late or with an error, so a receiver should answer first and act
+afterwards, and ignore an `event_id` it has seen. The webhooks take turns, so a receiver
+that does not answer holds up the others for one try, 15 seconds at most.

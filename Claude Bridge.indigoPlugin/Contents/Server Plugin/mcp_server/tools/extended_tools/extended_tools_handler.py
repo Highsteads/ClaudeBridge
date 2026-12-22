@@ -17,7 +17,6 @@
 # and log_tool_outcome on success — so logs match the rest of the plugin.
 
 import logging
-import math
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,11 +26,15 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler, interface_refusal
-from ...common import delete_effects
+from ...common import command_check, delete_effects, device_capabilities, timed_commands
+from ...common.arg_coercion import whole_number
+from ...common import names
+from ...common.names import as_id
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
+from ...common.web_address import ASSUMED, local_web_server
 from ...common.control_page import PAGE_FLAGS_WITH_ACTIONS, describe_element
 # One boolean coercion for the whole plugin. The name is kept because the
 # handlers here (and a test) use it.
@@ -50,9 +53,18 @@ def _coerce_id(value) -> int:
         raise ValueError(f"Expected numeric ID, got {value!r}")
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str) and as_id(value) is not None:
+        return as_id(value)
     raise ValueError(f"Expected numeric ID, got {value!r}")
+
+
+def _device_id(value) -> int:
+    """The id of the one device meant by an id or an exact name. Raises
+    ValueError saying why when there is none, or more than one."""
+    dev, why = names.resolve(indigo.devices, value, "device")
+    if dev is None:
+        raise ValueError(why)
+    return int(dev.id)
 
 
 def _folder_refusal(collection, fid: int, kind: str) -> Optional[Dict[str, Any]]:
@@ -91,23 +103,12 @@ def _moved_reply(collection, oid: int, fid: int, kind: str, name: str) -> Dict[s
             "message": f"Moved {kind} '{name}' to folder {fid}"}
 
 
-def _whole_number(value, name: str) -> int:
-    """A whole number from an int, a whole float or a numeric string. A
-    fraction, a boolean or anything that is not a finite number raises
-    ValueError naming the argument: int() silently cut 2.7 to 2, and sent the
-    cut value as if it had been asked for (finding 131)."""
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a whole number, got {value!r}")
-    if isinstance(value, int):
-        return value
-    try:
-        number = float(str(value).strip()) if isinstance(value, str) else float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a whole number, got {value!r}") from None
-    if not math.isfinite(number) or number != int(number) or (
-            isinstance(value, str) and "_" in value):
-        raise ValueError(f"{name} must be a whole number, got {value!r}")
-    return int(number)
+def _ours(cleared: int) -> str:
+    """How many of the removed timers were Claude Bridge's own. Nothing is said
+    when there were none: others may have been removed, which it cannot count."""
+    if not cleared:
+        return ""
+    return f", {cleared} of them set by Claude Bridge"
 
 
 # ── Z-Wave and ping replies ─────────────────────────────────────────────────
@@ -257,36 +258,49 @@ class ExtendedToolsHandler(BaseToolHandler):
         super().__init__(tool_name="extended_tools", logger=logger)
         self.data_provider = data_provider
 
-    def _settled(self, attr: str, device_id: int, previous: Any) -> Dict[str, Any]:
-        """Wait briefly for a device attribute to move after a command and say
-        what it reads now, rather than reporting the command as the result."""
-        poll = getattr(self.data_provider, "_poll_for_change", None)
-        current = previous
-        if callable(poll):
-            try:
-                current = poll(device_id, attr, previous)
-            except Exception:
-                current = previous
-        return {"previous": previous, "current": current, "changed": current != previous}
+    def _confirmed(self, device_id: int, attr: Any, previous: Any, requested: Any,
+                   what: str, **options) -> Dict[str, Any]:
+        """The data provider's one read-back, with the short wait of on and off
+        (it holds the web server's request thread)."""
+        provider = self.data_provider
+        return provider._confirmed_reply(device_id, attr, previous, requested, what,
+                                         timeout=provider.ONOFF_CONFIRM_TIMEOUT_S, **options)
+
+    @staticmethod
+    def _said(reply: Dict[str, Any]) -> str:
+        """The tail of a message: nothing once the device has read back."""
+        return "" if reply.get("confirmed") else " (not yet confirmed)"
 
     # ════════════════════════════════════════════════════════════════════════
     # Device CRUD + folder operations
     # ════════════════════════════════════════════════════════════════════════
 
+    def _deleted(self, tool: str, effects, before, reply: Dict[str, Any]) -> Dict[str, Any]:
+        """The reply to a delete Indigo has just been asked for: what is really
+        gone, and what else went or was left behind."""
+        reply = {"success": True, **reply}
+        delete_effects.note_effects(reply, effects, before)
+        self.log_tool_outcome(tool, reply["success"],
+                              reply.get("message") or reply.get("error", ""))
+        return reply
+
     def delete_device(self, device_id) -> Dict[str, Any]:
-        """Permanently delete a device. Cannot be undone."""
+        """Permanently delete a device, and only that one: Indigo's default is
+        to delete every device grouped with it too. Cannot be undone."""
         self.log_incoming_request("delete_device", {"device_id": device_id})
         try:
-            did = _coerce_id(device_id)
+            did = _device_id(device_id)
             dev = indigo.devices[did]
             name = dev.name
-            before = delete_effects.automation_snapshot()
-            indigo.device.delete(did)
-            msg = f"Deleted device '{name}' (ID {did})"
-            self.log_tool_outcome("delete_device", True, msg)
-            reply = {"success": True, "device_id": did, "name": name, "message": msg}
-            delete_effects.note_removed(reply, before)
-            return reply
+            effects = delete_effects.effects_of("device", [did])
+            before = delete_effects.snapshot(effects)
+            refused = delete_effects.delete_one_device(effects, name)
+            if refused:
+                self.log_tool_outcome("delete_device", False, refused)
+                return {"success": False, "device_id": did, "name": name, "error": refused}
+            return self._deleted("delete_device", effects, before,
+                                 {"device_id": did, "name": name,
+                                  "message": f"Deleted device '{name}' (ID {did})"})
         except Exception as exc:
             return self.handle_exception(exc, "delete_device")
 
@@ -297,10 +311,14 @@ class ExtendedToolsHandler(BaseToolHandler):
             did = _coerce_id(device_id)
             kwargs = {"duplicateName": new_name} if new_name else {}
             new_dev = indigo.device.duplicate(did, **kwargs)
+            new_id = int(new_dev.id)
             msg = f"Duplicated device {did} → '{new_dev.name}' (ID {new_dev.id})"
             self.log_tool_outcome("duplicate_device", True, msg)
+            # Indigo puts the copy in the original's group, and its client
+            # deletes a whole group at once.
             return {"success": True, "source_id": did,
-                    "new_device_id": new_dev.id, "name": new_dev.name, "message": msg}
+                    "new_device_id": new_id, "name": new_dev.name, "message": msg,
+                    **delete_effects.separate_copy(did, new_id)}
         except Exception as exc:
             return self.handle_exception(exc, "duplicate_device")
 
@@ -328,7 +346,7 @@ class ExtendedToolsHandler(BaseToolHandler):
         """Enable or disable a device's communication. NOT the same as on/off."""
         self.log_incoming_request("enable_device", {"device_id": device_id, "value": value})
         try:
-            did = _coerce_id(device_id)
+            did = _device_id(device_id)
             dev = indigo.devices[did]
             # Coerce stringy booleans once: a saved/strung 'false'/'0'/'no'/'off'/''
             # must mean disable, not enable (bool('false') would be True). Base the
@@ -361,7 +379,7 @@ class ExtendedToolsHandler(BaseToolHandler):
         self.log_incoming_request("rename_device",
                                   {"device_id": device_id, "new_name": new_name})
         try:
-            did = _coerce_id(device_id)
+            did = _device_id(device_id)
             new_name = (new_name or "").strip()
             if not new_name:
                 return {"success": False, "error": "new_name is required"}
@@ -390,7 +408,11 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             dev = indigo.devices[did]
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             previous = getattr(dev, "onState", None)
+            level = self.data_provider._brightness_of(dev)
             if isinstance(dev, indigo.DimmerDevice):
                 indigo.dimmer.toggle(did)
                 kind = "dimmer"
@@ -404,14 +426,43 @@ class ExtendedToolsHandler(BaseToolHandler):
                 return {"success": False,
                         "error": f"Device '{dev.name}' is not toggleable "
                                  f"({type(dev).__name__})"}
-            reply = self._settled("onState", did, previous)
-            msg = (f"Toggled {kind} '{dev.name}': "
-                   + (f"now {'on' if reply['current'] else 'off'}" if reply["changed"]
-                      else "no change reported yet"))
+            if isinstance(previous, bool):
+                reply = self._confirmed(did, "onState", previous, not previous,
+                                        "its on/off state",
+                                        say=self.data_provider.on_off_word)
+                msg = (f"Toggled {kind} '{dev.name}': "
+                       + (f"now {'on' if reply['current'] else 'off'}" if reply["confirmed"]
+                          else "no change reported yet"))
+            else:
+                reply = self.data_provider.unread_reply(dev, "its on/off state")
+                msg = f"Toggle sent to {kind} '{dev.name}'"
+            if level is not None:
+                reply["previous_brightness"] = level
             self.log_tool_outcome("device_toggle", True, msg)
-            return {"success": True, "device_id": did, "kind": kind, **reply, "message": msg}
+            return {**reply, "device_id": did, "kind": kind, "message": msg}
         except Exception as exc:
             return self.handle_exception(exc, "device_toggle")
+
+    def _step_brightness(self, dev, did: int, points: int, command, verb: str,
+                         tool: str) -> Dict[str, Any]:
+        """Brighten and dim, once their arguments are checked."""
+        refused = command_check.refused(dev)
+        if refused:
+            return refused
+        amount = abs(points)
+        previous = getattr(dev, "brightness", None)
+        command(did, by=amount)
+        if self.data_provider._brightness_of(dev) is not None:
+            target = min(100, max(0, previous + points))
+            reply = self._confirmed(did, "brightness", previous, target, "the brightness",
+                                    slack=self.data_provider.LEVEL_SLACK)
+            msg = (f"{verb} '{dev.name}' by {amount}%: {previous} -> {reply['current']}"
+                   f"{self._said(reply)}")
+        else:
+            reply = self.data_provider.unread_reply(dev, "its brightness")
+            msg = f"{verb} '{dev.name}' by {amount}%"
+        self.log_tool_outcome(tool, True, msg)
+        return {**reply, "device_id": did, "amount": amount, "message": msg}
 
     def dimmer_brighten_by(self, device_id, amount: int) -> Dict[str, Any]:
         """Increase brightness by N percent. Clamps at 100."""
@@ -420,7 +471,7 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                amount = _whole_number(amount, "amount")
+                amount = whole_number(amount, "amount")
             except ValueError as bad:
                 return {"success": False, "error": str(bad)}
             if amount <= 0:
@@ -430,13 +481,8 @@ class ExtendedToolsHandler(BaseToolHandler):
             dev = indigo.devices[did]
             if not isinstance(dev, indigo.DimmerDevice):
                 return {"success": False, "error": f"'{dev.name}' is not a dimmer"}
-            previous = getattr(dev, "brightness", None)
-            indigo.dimmer.brighten(did, by=amount)
-            reply = self._settled("brightness", did, previous)
-            msg = f"Brightened '{dev.name}' by {amount}%: {previous} -> {reply['current']}"
-            self.log_tool_outcome("dimmer_brighten_by", True, msg)
-            return {"success": True, "device_id": did, "amount": amount, **reply,
-                    "message": msg}
+            return self._step_brightness(dev, did, +amount, indigo.dimmer.brighten,
+                                         "Brightened", "dimmer_brighten_by")
         except Exception as exc:
             return self.handle_exception(exc, "dimmer_brighten_by")
 
@@ -447,7 +493,7 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                amount = _whole_number(amount, "amount")
+                amount = whole_number(amount, "amount")
             except ValueError as bad:
                 return {"success": False, "error": str(bad)}
             if amount <= 0:
@@ -457,13 +503,8 @@ class ExtendedToolsHandler(BaseToolHandler):
             dev = indigo.devices[did]
             if not isinstance(dev, indigo.DimmerDevice):
                 return {"success": False, "error": f"'{dev.name}' is not a dimmer"}
-            previous = getattr(dev, "brightness", None)
-            indigo.dimmer.dim(did, by=amount)
-            reply = self._settled("brightness", did, previous)
-            msg = f"Dimmed '{dev.name}' by {amount}%: {previous} -> {reply['current']}"
-            self.log_tool_outcome("dimmer_dim_by", True, msg)
-            return {"success": True, "device_id": did, "amount": amount, **reply,
-                    "message": msg}
+            return self._step_brightness(dev, did, -amount, indigo.dimmer.dim,
+                                         "Dimmed", "dimmer_dim_by")
         except Exception as exc:
             return self.handle_exception(exc, "dimmer_dim_by")
 
@@ -480,13 +521,12 @@ class ExtendedToolsHandler(BaseToolHandler):
             name = var.name
             # Indigo deletes the triggers watching the variable with it (X2);
             # read back which automations really went.
-            before = delete_effects.automation_snapshot()
+            effects = delete_effects.effects_of("variable", [vid])
+            before = delete_effects.snapshot(effects)
             indigo.variable.delete(vid)
-            msg = f"Deleted variable '{name}' (ID {vid})"
-            self.log_tool_outcome("variable_delete", True, msg)
-            reply = {"success": True, "variable_id": vid, "name": name, "message": msg}
-            delete_effects.note_removed(reply, before)
-            return reply
+            return self._deleted("variable_delete", effects, before,
+                                 {"variable_id": vid, "name": name,
+                                  "message": f"Deleted variable '{name}' (ID {vid})"})
         except Exception as exc:
             return self.handle_exception(exc, "variable_delete")
 
@@ -521,10 +561,12 @@ class ExtendedToolsHandler(BaseToolHandler):
             sid = _coerce_id(schedule_id)
             sched = indigo.schedules[sid]
             name = sched.name
+            effects = delete_effects.effects_of("schedule", [sid])
+            before = delete_effects.snapshot(effects)
             indigo.schedule.delete(sid)
-            msg = f"Deleted schedule '{name}' (ID {sid})"
-            self.log_tool_outcome("delete_schedule", True, msg)
-            return {"success": True, "schedule_id": sid, "name": name, "message": msg}
+            return self._deleted("delete_schedule", effects, before,
+                                 {"schedule_id": sid, "name": name,
+                                  "message": f"Deleted schedule '{name}' (ID {sid})"})
         except Exception as exc:
             return self.handle_exception(exc, "delete_schedule")
 
@@ -623,7 +665,8 @@ class ExtendedToolsHandler(BaseToolHandler):
             sid = _coerce_id(schedule_id)
             sched = indigo.schedules[sid]
             indigo.schedule.removeDelayedActions(sid)
-            msg = f"Removed delayed actions for schedule '{sched.name}'"
+            cleared = timed_commands.RECORD.clear("schedule", sid)
+            msg = f"Removed delayed actions for schedule '{sched.name}'{_ours(cleared)}"
             self.log_tool_outcome("schedule_remove_delayed_actions", True, msg)
             return {"success": True, "schedule_id": sid, "message": msg}
         except Exception as exc:
@@ -637,7 +680,8 @@ class ExtendedToolsHandler(BaseToolHandler):
             tid = _coerce_id(trigger_id)
             trig = indigo.triggers[tid]
             indigo.trigger.removeDelayedActions(tid)
-            msg = f"Removed delayed actions for trigger '{trig.name}'"
+            cleared = timed_commands.RECORD.clear("trigger", tid)
+            msg = f"Removed delayed actions for trigger '{trig.name}'{_ours(cleared)}"
             self.log_tool_outcome("trigger_remove_delayed_actions", True, msg)
             return {"success": True, "trigger_id": tid, "message": msg}
         except Exception as exc:
@@ -654,10 +698,12 @@ class ExtendedToolsHandler(BaseToolHandler):
             tid = _coerce_id(trigger_id)
             trig = indigo.triggers[tid]
             name = trig.name
+            effects = delete_effects.effects_of("trigger", [tid])
+            before = delete_effects.snapshot(effects)
             indigo.trigger.delete(tid)
-            msg = f"Deleted trigger '{name}' (ID {tid})"
-            self.log_tool_outcome("delete_trigger", True, msg)
-            return {"success": True, "trigger_id": tid, "name": name, "message": msg}
+            return self._deleted("delete_trigger", effects, before,
+                                 {"trigger_id": tid, "name": name,
+                                  "message": f"Deleted trigger '{name}' (ID {tid})"})
         except Exception as exc:
             return self.handle_exception(exc, "delete_trigger")
 
@@ -717,10 +763,12 @@ class ExtendedToolsHandler(BaseToolHandler):
             aid = _coerce_id(action_group_id)
             ag = indigo.actionGroups[aid]
             name = ag.name
+            effects = delete_effects.effects_of("action_group", [aid])
+            before = delete_effects.snapshot(effects)
             indigo.actionGroup.delete(aid)
-            msg = f"Deleted action group '{name}' (ID {aid})"
-            self.log_tool_outcome("delete_action_group", True, msg)
-            return {"success": True, "action_group_id": aid, "name": name, "message": msg}
+            return self._deleted("delete_action_group", effects, before,
+                                 {"action_group_id": aid, "name": name,
+                                  "message": f"Deleted action group '{name}' (ID {aid})"})
         except Exception as exc:
             return self.handle_exception(exc, "delete_action_group")
 
@@ -782,7 +830,7 @@ class ExtendedToolsHandler(BaseToolHandler):
                 except Exception:
                     return {"success": False,
                             "error": f"No {kind.replace('_', ' ')} called {entity_id!r}"}
-            deps = getattr(indigo, namespace).getDependencies(eid)
+            deps = delete_effects.server_dependencies(namespace, eid)
             return {"success": True, "kind": kind, "id": eid,
                     "dependencies": _deps_to_plain(deps)}
         except Exception as exc:
@@ -816,9 +864,9 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                pidx = _whole_number(param_index, "param_index")
-                psize = _whole_number(param_size, "param_size")
-                pval = _whole_number(param_value, "param_value")
+                pidx = whole_number(param_index, "param_index")
+                psize = whole_number(param_size, "param_size")
+                pval = whole_number(param_value, "param_value")
             except ValueError as bad:
                 return {"success": False, "error": str(bad)}
             if psize not in (1, 2, 4):
@@ -833,6 +881,12 @@ class ExtendedToolsHandler(BaseToolHandler):
                                  f"(allowed {low} to {high})"}
             wait = _coerce_bool(wait_for_ack, default=False)
             dev = indigo.devices[did]
+            # Only the device's own switch is asked. Indigo's Z-Wave interface
+            # sends this itself, so a stopped plugin does not stand in its way.
+            if command_check.is_disabled(dev):
+                return {"success": False,
+                        "error": (f"Device '{dev.name}' (ID {did}) is disabled in Indigo. Nothing "
+                                  f"was sent. Enable it first (enable_device), then ask again.")}
             reply = indigo.zwave.sendConfigParm(device=dev, paramIndex=pidx, paramSize=psize,
                                                 paramValue=pval, waitUntilAck=wait)
             read = read_zwave_reply(reply) if wait else None
@@ -991,9 +1045,9 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                zone_index = int(zone_index)
-            except (TypeError, ValueError):
-                return {"success": False, "error": "zone_index must be an integer"}
+                zone_index = whole_number(zone_index, "zone")
+            except ValueError as bad:
+                return {"success": False, "error": str(bad)}
             dev = indigo.devices[did]
             if not isinstance(dev, indigo.SprinklerDevice):
                 return {"success": False, "error": f"'{dev.name}' is not a sprinkler"}
@@ -1003,13 +1057,66 @@ class ExtendedToolsHandler(BaseToolHandler):
                 return {"success": False,
                         "error": f"zone must be 1-{zones if known else 'n'} for "
                                  f"'{dev.name}' (zones count from 1), got {zone_index}"}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
+            previous = self._zone_before(dev)
             indigo.sprinkler.setActiveZone(did, index=zone_index)
-            msg = f"Set sprinkler '{dev.name}' to zone {zone_index}"
+            reply = self._zone_reply(dev, did, previous, zone_index)
+            msg = f"Set sprinkler '{dev.name}' to zone {zone_index}{self._said(reply)}"
             self.log_tool_outcome("sprinkler_set_zone", True, msg)
-            return {"success": True, "device_id": did,
-                    "zone_index": zone_index, "message": msg}
+            return {**reply, "device_id": did, "zone_index": zone_index, "message": msg}
         except Exception as exc:
             return self.handle_exception(exc, "sprinkler_set_zone")
+
+    @staticmethod
+    def _active_zone(dev) -> Any:
+        """The zone running, counted from 1, and 0 when none is (Indigo gives
+        None for that). Raises when the device does not say."""
+        return dev.activeZone or 0
+
+    def _zone_before(self, dev) -> Any:
+        """The zone running before a command, or None when it cannot be read,
+        which must not stop the command: stopping the water matters more."""
+        try:
+            return self._active_zone(dev)
+        except Exception:                                      # noqa: BLE001
+            return None
+
+    def _zone_reply(self, dev, did: int, previous: Any, wanted: Any) -> Dict[str, Any]:
+        if previous is None:
+            return self.data_provider.unread_reply(dev, "which zone is running")
+        return self._confirmed(did, self._active_zone, previous, wanted, "the active zone")
+
+    @staticmethod
+    def _is_paused(dev) -> bool:
+        """Indigo keeps the paused zone's number in pausedScheduleZone, and
+        None when nothing is paused (measured on 2026.1). A device that does
+        not carry it reads as not paused."""
+        try:
+            return bool(dev.pausedScheduleZone)
+        except Exception:                                      # noqa: BLE001
+            return False
+
+    def _pause_reply(self, dev, did: int, was_paused: bool, pausing: bool) -> Dict[str, Any]:
+        """What pause or resume did. Paused is shown plainly. Not paused is
+        also what a device with nothing running reads, and one that never says,
+        so by itself it confirms nothing."""
+        def word(paused):
+            return "paused" if paused else "not paused"
+
+        reply = self._confirmed(did, self._is_paused, was_paused, pausing, "the programme",
+                                show=word, say=word)
+        if was_paused or reply["current"] == "paused":
+            return reply
+        why = ("The device does not show whether it is paused, so Claude Bridge cannot say "
+               "whether it acted on this. If no zone was running there was nothing to pause."
+               if pausing else
+               "The device did not show a paused programme beforehand, so there may have been "
+               "nothing to resume.")
+        return timed_commands.add_note(
+            {"success": True, "device_name": dev.name, "note": f"Command sent. {why}"},
+            timed_commands.pending_note("device", did))
 
     def _sprinkler_simple(self, device_id, action_name: str, indigo_fn) -> Dict[str, Any]:
         """Shared shape for sprinkler run/stop/pause/resume/next/prev."""
@@ -1019,10 +1126,24 @@ class ExtendedToolsHandler(BaseToolHandler):
             dev = indigo.devices[did]
             if not isinstance(dev, indigo.SprinklerDevice):
                 return {"success": False, "error": f"'{dev.name}' is not a sprinkler"}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
+            previous, was_paused = self._zone_before(dev), self._is_paused(dev)
             indigo_fn(did)
+            if action_name in ("pause", "resume"):
+                reply = self._pause_reply(dev, did, was_paused, action_name == "pause")
+            else:
+                # Stop ends at zone 0. Which zone run, next and previous reach
+                # is the device's to decide, so any move counts.
+                reply = self._zone_reply(
+                    dev, did, previous,
+                    0 if action_name == "stop" else self.data_provider._NO_TARGET)
             msg = f"Sprinkler '{dev.name}': {action_name}"
+            if "confirmed" in reply:
+                msg += self._said(reply)
             self.log_tool_outcome(f"sprinkler_{action_name}", True, msg)
-            return {"success": True, "device_id": did, "action": action_name, "message": msg}
+            return {**reply, "device_id": did, "action": action_name, "message": msg}
         except Exception as exc:
             return self.handle_exception(exc, f"sprinkler_{action_name}")
 
@@ -1061,14 +1182,24 @@ class ExtendedToolsHandler(BaseToolHandler):
                 "alwayson": indigo.kFanMode.AlwaysOn,
                 "always_on": indigo.kFanMode.AlwaysOn,
             }
-            key = (mode or "").strip().lower()
+            key = str(mode or "").strip().lower()
             if key not in mode_map:
                 return {"success": False,
                         "error": f"Unknown fan mode '{mode}'. Use 'auto' or 'alwaysOn'."}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
+            no_fan = device_capabilities.refusal(dev, "supportsHvacFanMode", "a fan mode")
+            if no_fan:
+                return {"success": False, "error": no_fan,
+                        "unsupported_capability": "supportsHvacFanMode"}
+            previous = getattr(dev, "fanMode", None)
             indigo.thermostat.setFanMode(did, value=mode_map[key])
-            msg = f"Set fan mode on '{dev.name}' to {mode}"
+            reply = self._confirmed(did, "fanMode", previous, mode_map[key], "the fan mode",
+                                    show=self.data_provider.fan_mode_name)
+            msg = f"Set fan mode on '{dev.name}' to {mode}{self._said(reply)}"
             self.log_tool_outcome("set_fan_mode", True, msg)
-            return {"success": True, "device_id": did, "mode": mode, "message": msg}
+            return {**reply, "device_id": did, "mode": mode, "message": msg}
         except Exception as exc:
             return self.handle_exception(exc, "set_fan_mode")
 
@@ -1083,7 +1214,7 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             try:
-                index = _whole_number(index, "index")
+                index = whole_number(index, "index")
             except ValueError as bad:
                 return {"success": False, "error": str(bad)}
             dev = indigo.devices[did]
@@ -1097,51 +1228,59 @@ class ExtendedToolsHandler(BaseToolHandler):
                 return {"success": False,
                         "error": f"index must be 0-{top if top is not None else 'n'} for "
                                  f"'{dev.name}', got {index}"}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             previous = getattr(dev, "speedIndex", None)
             indigo.speedcontrol.setSpeedIndex(did, value=index)
-            reply = self._settled("speedIndex", did, previous)
+            reply = self._confirmed(did, "speedIndex", previous, index, "the speed index")
             msg = f"Set '{dev.name}' speed index to {index} (reads {reply['current']})"
             self.log_tool_outcome("speedcontrol_set_index", True, msg)
-            return {"success": True, "device_id": did, "index": index, **reply,
-                    "confirmed": reply["current"] == index, "message": msg}
+            return {**reply, "device_id": did, "index": index, "message": msg}
         except Exception as exc:
             return self.handle_exception(exc, "speedcontrol_set_index")
 
-    def speedcontrol_increase(self, device_id) -> Dict[str, Any]:
-        """Increase the speed index by one."""
-        self.log_incoming_request("speedcontrol_increase", {"device_id": device_id})
+    def _step_speed(self, device_id, step: int, verb: str, tool: str) -> Dict[str, Any]:
+        """One index faster (step 1) or slower (-1)."""
+        self.log_incoming_request(tool, {"device_id": device_id})
         try:
             did = _coerce_id(device_id)
             dev = indigo.devices[did]
             if not isinstance(dev, indigo.SpeedControlDevice):
                 return {"success": False,
                         "error": f"'{dev.name}' is not a speed control device"}
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             previous = getattr(dev, "speedIndex", None)
-            indigo.speedcontrol.increaseSpeedIndex(did)
-            reply = self._settled("speedIndex", did, previous)
-            msg = f"Increased speed index on '{dev.name}': {previous} -> {reply['current']}"
-            self.log_tool_outcome("speedcontrol_increase", True, msg)
-            return {"success": True, "device_id": did, **reply, "message": msg}
+            if step > 0:
+                indigo.speedcontrol.increaseSpeedIndex(did)
+            else:
+                indigo.speedcontrol.decreaseSpeedIndex(did)
+            if isinstance(previous, int) and not isinstance(previous, bool):
+                target = max(0, previous + step)
+                count = getattr(dev, "speedIndexCount", None)
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    target = min(target, count - 1)
+                reply = self._confirmed(did, "speedIndex", previous, target,
+                                        "the speed index")
+                msg = (f"{verb} speed index on '{dev.name}': {previous} -> "
+                       f"{reply['current']}{self._said(reply)}")
+            else:
+                reply = self.data_provider.unread_reply(dev, "its speed index")
+                msg = f"{verb} speed index on '{dev.name}'"
+            self.log_tool_outcome(tool, True, msg)
+            return {**reply, "device_id": did, "message": msg}
         except Exception as exc:
-            return self.handle_exception(exc, "speedcontrol_increase")
+            return self.handle_exception(exc, tool)
+
+    def speedcontrol_increase(self, device_id) -> Dict[str, Any]:
+        """Increase the speed index by one."""
+        return self._step_speed(device_id, 1, "Increased", "speedcontrol_increase")
 
     def speedcontrol_decrease(self, device_id) -> Dict[str, Any]:
         """Decrease the speed index by one."""
-        self.log_incoming_request("speedcontrol_decrease", {"device_id": device_id})
-        try:
-            did = _coerce_id(device_id)
-            dev = indigo.devices[did]
-            if not isinstance(dev, indigo.SpeedControlDevice):
-                return {"success": False,
-                        "error": f"'{dev.name}' is not a speed control device"}
-            previous = getattr(dev, "speedIndex", None)
-            indigo.speedcontrol.decreaseSpeedIndex(did)
-            reply = self._settled("speedIndex", did, previous)
-            msg = f"Decreased speed index on '{dev.name}': {previous} -> {reply['current']}"
-            self.log_tool_outcome("speedcontrol_decrease", True, msg)
-            return {"success": True, "device_id": did, **reply, "message": msg}
-        except Exception as exc:
-            return self.handle_exception(exc, "speedcontrol_decrease")
+        return self._step_speed(device_id, -1, "Decreased", "speedcontrol_decrease")
 
     # ════════════════════════════════════════════════════════════════════════
     # Server-level tools
@@ -1189,11 +1328,16 @@ class ExtendedToolsHandler(BaseToolHandler):
             return self.handle_exception(exc, "get_latitude_longitude")
 
     def get_web_server_url(self) -> Dict[str, Any]:
-        """Return the local Indigo web server URL."""
+        """Return the address of Indigo's web server on this Mac, never the
+        Reflector's, with a note when it could only be assumed."""
         self.log_incoming_request("get_web_server_url", {})
         try:
-            url = indigo.server.getWebServerURL() or ""
-            return {"success": True, "url": url}
+            url, source = local_web_server()
+            result = {"success": True, "url": url}
+            if source == ASSUMED:
+                result["note"] = ("Indigo could not say which address its web server uses, "
+                                  "so this is Indigo's usual one.")
+            return result
         except Exception as exc:
             return self.handle_exception(exc, "get_web_server_url")
 
@@ -1224,7 +1368,8 @@ class ExtendedToolsHandler(BaseToolHandler):
         self.log_incoming_request("remove_all_delayed_actions", {})
         try:
             indigo.server.removeAllDelayedActions()
-            msg = "Removed all pending delayed actions"
+            cleared = timed_commands.RECORD.clear()
+            msg = f"Removed all pending delayed actions{_ours(cleared)}"
             self.log_tool_outcome("remove_all_delayed_actions", True, msg)
             return {"success": True, "message": msg}
         except Exception as exc:
@@ -1399,8 +1544,12 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             dev = indigo.devices[did]
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             indigo.device.beep(did)
-            msg = f"Beep sent to '{dev.name}' (unsupported devices ignore it silently)"
+            msg = (f"Beep sent to '{dev.name}'. Claude Bridge cannot tell whether it sounded: "
+                   f"a device that cannot beep ignores it silently")
             self.log_tool_outcome("beep_device", True, msg)
             return {"success": True, "device_id": did, "message": msg}
         except Exception as exc:
@@ -1491,6 +1640,9 @@ class ExtendedToolsHandler(BaseToolHandler):
         try:
             did = _coerce_id(device_id)
             dev = indigo.devices[did]
+            refused = command_check.refused(dev)
+            if refused:
+                return refused
             previous = getattr(dev, "energyAccumTotal", None)
             if previous is None:
                 return {
@@ -1536,7 +1688,8 @@ class ExtendedToolsHandler(BaseToolHandler):
             did = _coerce_id(device_id)
             dev = indigo.devices[did]
             indigo.device.removeDelayedActions(did)
-            msg = f"Cleared delayed actions for '{dev.name}'"
+            cleared = timed_commands.RECORD.clear("device", did)
+            msg = f"Cleared delayed actions for '{dev.name}'{_ours(cleared)}"
             self.log_tool_outcome("device_remove_delayed_actions", True, msg)
             return {"success": True, "device_id": did, "message": msg}
         except Exception as exc:

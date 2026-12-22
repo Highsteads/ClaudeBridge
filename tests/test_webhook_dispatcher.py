@@ -170,7 +170,7 @@ def test_when_every_address_fails_the_last_error_is_raised(monkeypatch):
         raise ConnectionRefusedError(61, f"refused by {address[0]}")
     monkeypatch.setattr(wd.socket, "create_connection", _connect)
     d = WebhookDispatcher(allowlist_provider=lambda: None)
-    with _pytest.raises(ConnectionRefusedError, match="192.0.2.2"):
+    with _pytest.raises(wd.NotSent, match="192.0.2.2"):
         d._post_pinned("https://hooks.example/h", ["192.0.2.1", "192.0.2.2"], {}, b"{}", True)
     assert tried == ["192.0.2.1", "192.0.2.2"]
 
@@ -190,7 +190,7 @@ def test_the_addresses_share_one_delivery_deadline(monkeypatch):
     monkeypatch.setattr(wd.socket, "create_connection", _slow)
     d = WebhookDispatcher(allowlist_provider=lambda: None, connect_timeout=5, total_timeout=0.3)
     started = time.monotonic()
-    with _pytest.raises(socket.timeout):
+    with _pytest.raises(wd.NotSent, match="exceeded"):
         d._post_pinned("https://hooks.example/h", ["192.0.2.1", "192.0.2.2"], {}, b"{}", True)
     assert [ip for ip, _ in tried] == ["192.0.2.1"]
     assert tried[0][1] <= 0.3                     # the connect had only the time left

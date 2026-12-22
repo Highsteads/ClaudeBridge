@@ -1,9 +1,9 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    test_script_path_safety.py
-# Description: script_tools._resolve must collapse any client-supplied name to a
-#              flat basename inside the scripts folder — no path traversal or
-#              absolute-path injection.
+# Description: script_tools._resolve must never reach outside the script
+#              folders: a name with any other folder part is refused, by name,
+#              and never tried under its bare file name instead.
 # Author:      CliveS & Claude Opus 4.8
 # Date:        06-06-2026
 # Version:     1.0
@@ -34,14 +34,12 @@ def fake_scripts_dir(tmp_path, monkeypatch):
     "../../../Library/LaunchAgents/evil",
     "subdir/../../escape",
 ])
-def test_traversal_collapses_to_flat_name_inside_scripts(evil, fake_scripts_dir):
-    resolved = os.path.realpath(st._resolve(evil))
-    base = os.path.realpath(str(fake_scripts_dir))
-    # Resolved path stays inside the scripts folder...
-    assert resolved == base or resolved.startswith(base + os.sep)
-    # ...and is a single flat .py file (no directory components survived).
-    assert os.path.dirname(resolved) == base
-    assert resolved.endswith(".py")
+def test_a_path_that_leaves_the_script_folders_is_refused(evil, fake_scripts_dir):
+    # The bare name exists, so falling back to it would find a file.
+    (fake_scripts_dir / (os.path.basename(evil) + ".py")).write_text("x = 1\n")
+    with pytest.raises(st.ScriptFolderError) as refused:
+        st._resolve(evil)
+    assert os.path.dirname(evil) in str(refused.value)
 
 
 def test_empty_name_rejected(fake_scripts_dir):

@@ -104,15 +104,15 @@ def test_paging_refuses_infinity_in_its_own_words(value):
 
 @pytest.mark.parametrize("value", [2.7, "2.7", True, float("inf"), "1_0"])
 def test_whole_number_refuses_what_int_would_cut(value):
-    from mcp_server.tools.extended_tools.extended_tools_handler import _whole_number
+    from mcp_server.common.arg_coercion import whole_number
     with pytest.raises(ValueError, match="index"):
-        _whole_number(value, "index")
+        whole_number(value, "index")
 
 
 @pytest.mark.parametrize("value, expected", [(2, 2), (2.0, 2), ("3", 3), (" 4 ", 4)])
 def test_whole_number_keeps_a_whole_value(value, expected):
-    from mcp_server.tools.extended_tools.extended_tools_handler import _whole_number
-    assert _whole_number(value, "index") == expected
+    from mcp_server.common.arg_coercion import whole_number
+    assert whole_number(value, "index") == expected
 
 
 # ── finding 179: a name or a fraction is refused plainly, not raised or truncated ──

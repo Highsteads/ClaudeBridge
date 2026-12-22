@@ -11,6 +11,14 @@ from ...common.json_encoder import filter_json, KEYS_TO_KEEP_MINIMAL_DEVICES
 # what was asked (see EntityIndex._score); below it, only some words do.
 STRONG_MATCH = 0.6
 
+
+def is_full_match(hit: Dict[str, Any]) -> bool:
+    """Whether an index hit holds everything that was asked for. A name that
+    only looks alike does not, whatever its score."""
+    return ((hit.get("_similarity_score") or 0) >= STRONG_MATCH
+            and hit.get("_match_kind") != "fuzzy")
+
+
 class ResultFormatter:
     """Formats search results for different output requirements."""
     

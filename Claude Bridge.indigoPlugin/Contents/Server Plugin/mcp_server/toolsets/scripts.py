@@ -23,7 +23,10 @@ _JOB_NOTE = (
     f"Results are kept {exec_lock.RESULT_TTL_SECONDS // 60} minutes. What the run's code prints "
     "is captured, including from threads it starts while it runs; a thread still running "
     "after the run ends prints to the plugin host's own output, and what the rest of the "
-    "plugin prints never reaches the reply.")
+    "plugin prints never reaches the reply. The first 1 MB printed is kept and the rest is "
+    "counted; the reply shows the start, with the full length.")
+_FOLDER_NOTE = (". A folder is accepted only if it is 'Python Scripts' or 'Scripts', by name or "
+                "full path; any other is refused.")
 
 
 # Neither script reader is cached. Scripts are edited outside Claude Bridge
@@ -33,7 +36,8 @@ _JOB_NOTE = (
 @tool("list_python_scripts", scope="read",
       description=("List the Python scripts (.py files) in the Indigo script folders with "
                    "name, size, last-modified date and full path. With backups_for, list the "
-                   "automatic backups kept for that one script instead, newest first."),
+                   "automatic backups kept for that one script instead, newest first (the newest "
+                   "five, and all from the last 30 days)."),
       properties={"backups_for": string("Optional script filename whose backups to list")})
 def list_python_scripts(ctx, backups_for=None):
     if backups_for:
@@ -42,8 +46,10 @@ def list_python_scripts(ctx, backups_for=None):
 
 
 @tool("read_script", scope="read", redact_output=True,
-      description="Read the full content of a Python script from the Indigo Scripts folder.",
-      properties={"name": string("Script filename (with or without .py)")},
+      description=("Read the full content of a Python script from the Indigo script folders, or "
+                   "of one of its backups."),
+      properties={"name": string("Script filename (with or without .py)" + _FOLDER_NOTE
+                                 + " For a backup, '_backups/<filename>'")},
       required=["name"])
 def read_script(ctx, name):
     return ctx.script_tools_handler.read_script(name)
@@ -52,10 +58,11 @@ def read_script(ctx, name):
 @tool("write_script", scope="admin", invalidates={"script"}, sensitive=True,
       description=("Write a Python script in the Indigo Scripts folder. By default it overwrites "
                    "an EXISTING script, taking a timestamped backup first, and refuses a missing "
-                   "one. create=true makes a NEW script instead and refuses one that already "
+                   "one. The newest five backups are kept, and all from the last 30 days. Text "
+                   "the same as the file is not written and takes no backup. create=true makes a NEW script instead and refuses one that already "
                    "exists."),
       properties={
-          "name": string("Script filename (with or without .py)"),
+          "name": string("Script filename (with or without .py)" + _FOLDER_NOTE),
           "content": string("Full Python source code"),
           "create": boolean("true to create a new script (default false: overwrite an "
                             "existing one)"),
@@ -73,7 +80,7 @@ def write_script(ctx, name, content, create=False):
                    "permanently delete — can be recovered manually. Because nothing is lost, "
                    "it is not held by the 'Allow deletions' setting. Claude Bridge's own MCP "
                    "proxy script is refused."),
-      properties={"name": string("Script filename to archive")},
+      properties={"name": string("Script filename to archive" + _FOLDER_NOTE)},
       required=["name"])
 def delete_script(ctx, name):
     return ctx.script_tools_handler.delete_script(name)
@@ -90,7 +97,7 @@ def delete_script(ctx, name):
                    "too. sys.path, the working folder and the default socket timeout are put "
                    "back after each run."
                    + _JOB_NOTE),
-      properties={"name": string("Script filename (with or without .py extension)"),
+      properties={"name": string("Script filename (with or without .py)" + _FOLDER_NOTE),
                   "wait_seconds": _WAIT, "job_id": _JOB_ID})
 def run_script(ctx, name=None, wait_seconds=None, job_id=None):
     return ctx.script_tools_handler.run_script(name, wait_seconds=wait_seconds, job_id=job_id)
@@ -142,7 +149,8 @@ def execute_plugin_menu_item(ctx, plugin_name, menu_item_name, timeout=15):
           "of clicking it, which is how you find an item's current label: several are toggles "
           "that rename themselves, and the Z-Wave one reads 'Disable' when on and 'Enable' when "
           "off. Listing does not bring the client to the front. Clicking does. Refuses Claude "
-          "Bridge's own submenu and Quit. Requires the Indigo GUI client running and System "
+          "Bridge's own submenu, Quit, the Apple menu, and the Indigo menu's items that stop or "
+          "start the server or connect to another. Requires the Indigo GUI client running and System "
           "Events permission. ADMIN scope."),
       properties={
           "path": {"type": "array", "items": {"type": "string"},

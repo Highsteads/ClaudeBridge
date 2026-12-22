@@ -100,7 +100,10 @@ def server_info(ctx, date_iso=None):
         return {k: result.get(k) for k in keys}
 
     reply["paths"] = _part("paths", st.get_indigo_paths(), "paths")
-    reply["web_server_url"] = _part("web_server_url", ext.get_web_server_url(), "url") or None
+    web = ext.get_web_server_url()
+    reply["web_server_url"] = _part("web_server_url", web, "url") or None
+    if isinstance(web, dict) and web.get("note"):
+        reply["web_server_url_note"] = web["note"]
     url = _part("reflector_url", st.get_reflector_url(), "url")
     # getReflectorURL() hands back None, not "", when the Reflector is off.
     reply["reflector"] = {"url": url or None,
@@ -268,7 +271,8 @@ def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=Non
           "Filters match exactly, ignoring case. Argument text is cut to 200 characters "
           "unless full=true. A search reads at most 20,000 entries; if it stops there the "
           "reply says scan_limit_reached, so narrow it with since. Kept in monthly files in "
-          "the plugin's Preferences folder, which nothing deletes."),
+          "the plugin's Preferences folder, which nothing deletes; files_not_read names any "
+          "other changes file there."),
       properties={
           "limit":   integer("Most entries to return, newest first (default 20, most 500)"),
           "since":   string("Only entries at or after this local time: '2026-09-25' or "
@@ -297,6 +301,8 @@ def change_log(ctx, limit=20, since=None, tool=None, key=None, outcome=None, ful
                              "entries": entries, "folder": log.folder}
     if found["unreadable_lines"]:
         reply["unreadable_lines"] = found["unreadable_lines"]
+    if found.get("files_not_read"):
+        reply["files_not_read"] = found["files_not_read"]
     if found.get("scan_limit_reached"):
         reply["scan_limit_reached"] = True
         reply["note"] = (f"The search stopped after reading {found['lines_scanned']} entries "

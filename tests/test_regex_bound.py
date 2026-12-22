@@ -112,10 +112,10 @@ def _search_ms(compiled, value, cap_s=2.0):
     on_main = threading.current_thread() is threading.main_thread()
     if on_main:
         signal.setitimer(signal.ITIMER_REAL, cap_s)
-    started = time.perf_counter()
+    started = time.thread_time()
     try:
         compiled.search(value)
-        return (time.perf_counter() - started) * 1000
+        return (time.thread_time() - started) * 1000
     except _Stop:
         return cap_s * 1000
     finally:
@@ -214,10 +214,10 @@ def test_ordinary_filters_are_accepted(pattern):
 def test_every_audit_bypass_is_refused(pattern):
     assert len(pattern) <= sf.REGEX_MAX_PATTERN
     assert regex_problem(pattern) is not None
-    started = time.perf_counter()
+    started = time.thread_time()
     assert StateFilter.matches_state({"name": "e" * 200, "states": {}},
                                      {"name": {"regex": pattern}}) is False
-    assert time.perf_counter() - started < 0.5
+    assert time.thread_time() - started < 0.5
 
 
 @pytest.mark.parametrize("pattern", [
@@ -567,17 +567,17 @@ def test_the_checker_is_fast_on_hostile_patterns():
                "(.|.|.)" * 14 + "!"]
     for pattern in hostile:
         sf._cached_problem.cache_clear()
-        started = time.perf_counter()
+        started = time.thread_time()
         regex_problem(pattern[:sf.REGEX_MAX_PATTERN])
-        assert (time.perf_counter() - started) * 1000 < 50, pattern
+        assert (time.thread_time() - started) * 1000 < 50, pattern
 
 
 def test_an_allowed_pattern_with_large_counts_compiles_fast():
     for pattern in ("(?:(?:a{1000}){1000}){1000}", "(?:ab){1000}", "a{1000}"):
         sf._cached_problem.cache_clear()
-        started = time.perf_counter()
+        started = time.thread_time()
         assert regex_problem(pattern) is None
-        assert (time.perf_counter() - started) * 1000 < 50
+        assert (time.thread_time() - started) * 1000 < 50
         assert _slowest_ms(pattern) < LIMIT_MS
 
 

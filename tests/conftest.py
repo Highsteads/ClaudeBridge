@@ -189,6 +189,15 @@ def _scratch_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
 
 
+@pytest.fixture(autouse=True)
+def _no_timers_left_over():
+    """The record of timers Claude Bridge has set lives as long as the plugin
+    does, so a timed command in one test would put a note in another's reply."""
+    from mcp_server.common import timed_commands
+    timed_commands.RECORD.clear()
+    yield
+
+
 def call_tool(ctx, tool_name, /, **args):
     """Run a registry tool the way the handler does — the same wrapper that
     serialises a dict and turns an exception into a failure payload — and

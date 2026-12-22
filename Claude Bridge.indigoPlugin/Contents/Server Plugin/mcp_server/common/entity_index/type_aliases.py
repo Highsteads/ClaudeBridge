@@ -16,8 +16,8 @@
 from typing import Any, Dict
 
 # deviceTypeId -> space-separated synonym string. Lower-case throughout; matched
-# as plain substring/word membership by EntityIndex._score (no stemming), so
-# include the common singular forms a user would actually type.
+# word by word by EntityIndex, which folds simple plurals on both sides, so the
+# singular is enough.
 TYPE_ALIASES: Dict[str, str] = {
     # ── Lights / dimmers ────────────────────────────────────────────────
     "z2mLight":            "light lamp bulb dimmer dimmable lighting",

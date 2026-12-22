@@ -23,6 +23,7 @@ from mcp_server.security.egress_guard import (Allowlist, EgressDenied, display_u
 from mcp_server.webhooks.event_model import Event
 from mcp_server.webhooks.subscription_model import Subscription
 from mcp_server.webhooks.webhook_dispatcher import WebhookDispatcher
+from webhook_rig import deliver_now
 
 _DEVICE = 627401958                       # made up
 SECRET = "SECRETKEY42"
@@ -76,7 +77,7 @@ def test_a_stored_url_http_client_would_refuse_is_never_logged(log, path):
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log, max_retries=0)
     sub = Subscription(webhook_url=f"http://127.0.0.1:9{path}", entity_type="device",
                        entity_id=_DEVICE)
-    d._deliver(sub, _event())
+    deliver_now(d, sub, _event())
     assert sub.stats["consecutive_failures"] == 1
     assert SECRET not in sub.stats["last_error"]
     assert not [line for line in log.rec.lines if SECRET in line]
@@ -98,7 +99,7 @@ def test_any_delivery_error_quoting_the_url_is_masked(log, monkeypatch, quote):
     monkeypatch.setattr(wd, "vet_url", lambda *a, **k: ["127.0.0.1"])
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log, max_retries=0)
     sub = Subscription(webhook_url=url, entity_type="device", entity_id=_DEVICE)
-    d._deliver(sub, _event())
+    deliver_now(d, sub, _event())
     assert sub.stats["consecutive_failures"] == 1
     assert SECRET not in sub.stats["last_error"]
     assert not [line for line in log.rec.lines if SECRET in line]

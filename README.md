@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.14.0
+**Version:** 3.14.1
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -53,6 +53,44 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
 
+### 3.14.1 (2026-12-22)
+The first part of a full error check: the faults that could do harm in a house, and the places where a password could still show.
+
+**Switching things**
+- **Half an emoji can no longer hang Indigo.** Text cut through the middle of an emoji stopped the plugin dead and left Indigo's web server hanging until it was restarted. The fault is Indigo's own (seen on 2026.1). Claude Bridge now refuses such text before Indigo sees any of it.
+- **A name switches only the device it names.** Part of a word was enough, so "Socket 1 Pump" could switch Socket 12 Pump. Every word must now be a whole word of one device's name, with its number beside it, and no other device may come close. Anything less is refused, with the nearest names and their ids. A name that two things share is refused too.
+- **"On for half a second" no longer leaves a device on.** Indigo works in whole seconds and took 0.5 as no limit at all. Part of a second is now refused. So is turning a trigger or schedule off for a while when it is already off, because Indigo would have switched it on at the end.
+- **A command that would go nowhere is refused.** A change of level, colour, mode, speed or zone, or an action, sent to a disabled device or to one whose plugin is stopped was usually reported as done.
+- **More changes are read back.** After a change of level, mode, speed, colour or sprinkler zone, or of whether a trigger or schedule is on, Claude Bridge looks again and the reply says whether the change was seen.
+- **An earlier timer is mentioned.** If Claude Bridge set a timer that has yet to run out, a later command to that device says when it will act and how to cancel it.
+
+**Deleting and copying**
+- **Deleting a copy leaves the original alone.** On a real Indigo server, deleting a device also deletes the devices grouped with it, and a copy joins its original's group. `delete_device` now deletes only the device it is given, and `duplicate` takes the copy out of the group.
+- **You see what goes with it first.** `delete_device`, `rename_device` and `enable_device` take an exact name as well as an id. Before you confirm a delete, the reply names the triggers, schedules and action groups that would go or lose a step. A device folder is not deleted with its devices when one of them is grouped with a device outside it. A delete that Indigo did not carry out is reported as a failure.
+
+**The confirm step**
+- **It looks behind virtual devices.** Switching one of Indigo's own virtual devices can run an action group or a script, or switch a group of devices. That now asks first when what is behind it would have.
+- **It finds a device's id inside text.** One in a list, in JSON text or used as the name of a setting is now seen. Quoting a lock's state in a message holds nothing.
+
+**Passwords**
+- **One rule hides credentials everywhere.** Door codes in an automation's steps, HomeKit pairing codes, a login inside a web address and passwords under unusual names could still show in a reply, a device's history, the event log, the change log or a webhook. All of them now go through the same rule. Entries already in the change log are left as they were, so a code recorded before this version is still in that file.
+- **A setting that cannot be read is named.** If `IndigoSecrets.py` works out a password when it runs, Claude Bridge cannot know the result, and the event log says once which setting that is.
+
+**Webhooks**
+- **A message survives an outage.** One that could not be delivered was dropped after a few seconds, and a receiver that was away for a while was switched off for good. It is now held and tried again for up to a day, and the webhook comes back by itself within a quarter of an hour, or at the next message. `webhook_list` says in words how each one is doing.
+
+**Setting up**
+- **Claude Code is given this Mac's own address.** With a Reflector set up, the connection was written with the Reflector's address, so Claude went out over the internet to reach the Mac it was running on. An entry you have pointed somewhere else yourself is left alone.
+- **Print MCP Client Connection Information** shows only addresses that can work, and says when to use each.
+
+**Scripts**
+- **A folder in a script's name is obeyed.** Only *Python Scripts* and *Scripts* are taken.
+- **Backups last longer.** Every backup from the last 30 days is kept, as well as the newest five of each script, and Claude can read them. Saving a script that has not changed makes no backup.
+- **Printing has a limit.** About a million characters of what a script prints are kept, and the reply says how much there was.
+- **Claude can no longer click Stop Server** or anything in the Apple menu.
+
+Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new wording.
+
 ### 3.14.0 (2026-12-17)
 - **Another plugin's tool can ask for an admin key.** A plugin that gives Claude its own tools could only ask for a read or a write key. With `"admin": true` in its manifest a tool is now offered to, and run for, an admin key alone, whether it reads or writes. Tools that do not ask are as they were. See [Letting your plugin add tools](https://highsteads.github.io/ClaudeBridge/providers.html).
 - **A plugin's tools can only be run as tools.** `execute_device_action` could run the hidden action behind another plugin's tools directly, which went round the confirm step those tools ask for. It now refuses that action and names the tools to call instead.
@@ -60,9 +98,6 @@ The three most recent releases, word for word. Every release before these is in
 ### 3.13.2 (2026-12-13)
 - **Webhooks no longer send infinity.** A device state holding infinity or "not a number" went into the webhook body as a word JSON does not have, so a receiver could refuse the whole event. Those values are now sent as empty (`null`).
 - **A reading stuck at "not a number" no longer fires a webhook on every update.** It counted as changed each time, because such a value never equals itself.
-
-### 3.13.1 (2026-12-12)
-- **Every rule comparison has a name.** `get_automation` read a device-state rule's "is equal to" as `unknown (code 2)` and called "is less than" a `numeric comparison against value`. Device-state and variable rules now name all six comparisons: is true, is false, is equal to, is not equal to, is greater than and is less than. Only true, false and (for a device) less than have been seen in a real database, so the other names say "(unverified)". The code number is still given beside each name.
 
 ## Authors & licence
 

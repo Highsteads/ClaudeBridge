@@ -24,7 +24,8 @@ PluginConfig.xml marks the field secure="true". The name test
 words (password, passkey, secret, token...) anywhere in the name, so
 "serverpassword" is caught, and the short ambiguous ones (pass, pin, key,
 pwd, psk, pw, logins) only as a word of their own, as in "dahuaPass",
-"apiKey" or "cameraLogins". A hidden value is hidden whatever its type, lists
+"apiKey" or "cameraLogins", or run together with a word that makes them plain
+("wifipass"). A hidden value is hidden whatever its type, lists
 and dicts included: a Z-Wave network key is stored as a list of numbers. The
 search goes into dicts, lists of dicts and text holding JSON, so a list of
 accounts each with its own password is hidden account by account.
@@ -89,7 +90,9 @@ def mask(prefs: Dict[str, Any], secure: FrozenSet[str]) -> Tuple[Dict[str, Any],
 
 
 def read(plugin_id: str) -> Dict[str, Any]:
-    """{"prefs": {...}, "hidden": [...], "path": ...} or {"error": ...}."""
+    """{"prefs": {...}, "hidden": [...], "path": ..., "secure_fields_read":
+    whether the plugin's own list of secure fields could be read} or
+    {"error": ...}."""
     folder = prefs_dir()
     if not folder:
         return {"error": "Could not find Indigo's Preferences/Plugins folder"}
@@ -109,6 +112,7 @@ def read(plugin_id: str) -> Dict[str, Any]:
     raw = _value(root)
     if not isinstance(raw, dict):
         return {"error": f"{name} does not hold a settings dictionary"}
-    secure = device_props._secure_fields(plugin_id, "PluginConfig.xml")
+    secure, known = device_props.secure_fields_read(plugin_id, "PluginConfig.xml")
     prefs, hidden = mask(raw, secure)
-    return {"prefs": prefs, "hidden": sorted(hidden), "path": path}
+    return {"prefs": prefs, "hidden": sorted(hidden), "path": path,
+            "secure_fields_read": known}

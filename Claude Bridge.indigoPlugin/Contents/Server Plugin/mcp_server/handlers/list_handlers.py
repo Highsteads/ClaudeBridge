@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ..adapters.indigo_data_provider import IndigoDataProvider
+from ..common import names
 from ..common.state_filter import StateFilter
 from ..common.indigo_device_types import DeviceClassifier
 from ..tools.base_handler import BaseToolHandler
@@ -175,21 +176,15 @@ class ListHandlers(BaseToolHandler):
         """
         folders = self.data_provider.get_device_folders()
         text = str(folder).strip()
-        if text.lstrip("-").isascii() and text.lstrip("-").isdigit():
-            wanted = int(text)
-            if wanted == 0 or any(f["id"] == wanted for f in folders):
-                return wanted, None
-        # Digits that are no folder's id may still be a folder's name ("2024").
-        for same in (lambda f: f["name"] == text,
-                     lambda f: f["name"].lower() == text.lower()):
-            hits = [f for f in folders if same(f)]
-            if len(hits) == 1:
-                return hits[0]["id"], None
-            if len(hits) > 1:
-                return None, (f"{len(hits)} device folders are called '{text}'; "
-                              f"use the folder id: {[f['id'] for f in hits]}")
-        names = sorted(f["name"] for f in folders)
-        return None, f"No device folder '{text}'. Device folders: {names}"
+        if text in ("0", "0.0"):
+            return 0, None                                 # the top level
+        found = names.find_folder(folders, folder, "device folder")
+        if found.obj is not None:
+            return found.obj["id"], None
+        if found.several:
+            return None, found.why
+        known = sorted(f["name"] for f in folders)
+        return None, f"No device folder '{text}'. Device folders: {known}"
 
     @staticmethod
     def project_fields(devices: List[Dict[str, Any]], fields: List[str]):

@@ -107,6 +107,12 @@ def indigo_stub(monkeypatch):
         raising=False)
     monkeypatch.setattr(ind, "trigger", MagicMock(), raising=False)
     monkeypatch.setattr(ind, "schedule", MagicMock(), raising=False)
+
+    def _enable(elem, value=True, delay=0, duration=0):
+        if not delay:                     # with one, Indigo changes it later
+            elem.enabled = value
+
+    ind.trigger.enable.side_effect = ind.schedule.enable.side_effect = _enable
     return ind
 
 
@@ -198,6 +204,7 @@ def test_disable_trigger_with_auto_revert(handler, indigo_stub):
 
 
 def test_enable_schedule_with_delay_and_duration(handler, indigo_stub):
+    indigo_stub.schedules[SCHED_ID].enabled = False
     result = handler.enable_schedule(SCHED_ID, delay_seconds=60,
                                      duration_seconds=3600)
     assert result["success"] is True

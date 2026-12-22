@@ -111,13 +111,22 @@ not expose. `handlers/`, `common/` and `webhooks/` are the plumbing.
 ## Keeping search current
 
 `search_entities` answers from an index held in memory: every device, variable and action group,
-with its name, description and model. Indigo tells the plugin when one of them is added, removed,
+with its name, description, model, kind and device folder. Indigo tells the plugin when one of them is added, removed,
 renamed, moved to another folder, enabled or disabled, and the plugin marks the index out of date.
 The next search rebuilds it before answering. A plain state change, such as a lamp switching on,
 does not count, and that is most of what Indigo reports. The tools that delete, rename or duplicate
 things rebuild it as soon as they finish, and the whole index is rebuilt every five minutes in case
-anything slipped past. The states and values a search result shows come from the index too, so
-they can be up to five minutes old: ask for the device or variable itself for a live reading.
+anything slipped past. The index only decides what matches: the states and values a search result
+shows, and those a state filter judges, are read from Indigo as it answers.
+
+A search compares whole words. A plural finds its singular, small words such as "the" and "in" are
+left out once the whole phrase has been tried, and a filter by state or type runs over every match
+before the list is cut to length. Part of a word, a similar spelling or a number after a different
+word is shown as a near miss. A device is only switched by name when every word asked for is a whole
+word of that one device's name, with each number after the same word, so "Socket 1 Pump" never
+switches "Socket 12 Pump". A number written with marks in it, such as 1.05 or 1/2, is one number, and
+leading zeros are ignored only for a number standing by itself ("Light 01" is "Light 1"). Names that differ only in capitals are refused with their ids unless one
+of them is written exactly as asked. The confirm step and the tools look a name up the same way.
 
 ## Long runs
 

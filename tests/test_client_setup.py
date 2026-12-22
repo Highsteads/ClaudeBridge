@@ -351,7 +351,7 @@ def test_startup_passes_the_web_server_url(monkeypatch, tmp_path):
     monkeypatch.setattr(ind, "server", SimpleNamespace(
         getInstallFolderPath=lambda: str(tmp_path / "Indigo 2025.2"), getWebServerURL=_raises))
     p._configure_claude_code()
-    assert setup.call_args.kwargs["web_server_url"] == ""
+    assert setup.call_args.kwargs["web_server_url"] == "http://localhost:8176"
 
 
 # ── 1.3: Claude Code straight to Indigo over HTTP (3.8.0) ────────────────────

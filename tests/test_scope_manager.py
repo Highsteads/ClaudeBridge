@@ -229,3 +229,51 @@ def test_known_scope_names_raise_no_warning(tmp_path, caplog):
     with caplog.at_level(_logging.WARNING, logger=log.name):
         _SM(scopes_file=str(path), logger=log)
     assert not [r for r in caplog.records if "does not know" in r.getMessage()]
+
+
+# ── A key pasted among the scopes ────────────────────────────────────────────
+
+PASTED = "cb-made-up-access-key-0123456789"
+
+
+@pytest.mark.parametrize("data", [
+    {"tokens": {"tablet": {"name": "tablet", "scopes": ["read", PASTED]}}},
+    {"tokens": {"desk": {"name": "desk", "scopes": ["admin"]}}, "default_scopes": ["read", PASTED]},
+])
+def test_a_key_among_the_scopes_is_never_shown_when_a_call_is_refused(tmp_path, data, caplog,
+                                                                      monkeypatch):
+    """The refusal's text goes to the caller, the event log and the change log."""
+    import logging
+
+    import conftest
+
+    monkeypatch.setattr(conftest, "DISPATCH_AUTH", {"Authorization": "Bearer tablet"})
+    kept = []
+    log = logging.getLogger("pasted")
+    with caplog.at_level(logging.DEBUG):
+        mgr = ScopeManager(scopes_file=_write(tmp_path, data), logger=log)
+        with pytest.raises(ScopeDenied) as refusal:
+            mgr.check("tablet", "restart_plugin")
+        monkeypatch.setattr("mcp_server.security.ScopeManager", lambda **kw: mgr)
+        reply = conftest.dispatch_tool(
+            tmp_path, "restart_plugin", {"plugin_id": "com.example.x"},
+            change_log=type("Log", (), {"record": lambda self, **kw: kept.append(kw)})())
+    assert refusal.value.granted == ["read", "1 unknown"]
+    assert "requires scope 'admin'" in str(refusal.value)
+    assert kept and "requires scope 'admin'" in json.dumps(reply)
+    for text in (str(refusal.value), json.dumps(reply), repr(kept), caplog.text):
+        assert PASTED not in text and PASTED[:12] not in text
+
+
+def test_a_refused_resource_read_does_not_log_a_pasted_key(tmp_path, caplog):
+    import logging
+
+    from mcp_server.mcp_handler import MCPHandler
+    h = object.__new__(MCPHandler)
+    h.logger = logging.getLogger("pasted")
+    h.scope_manager = ScopeManager(scopes_file=_write(tmp_path, {"tokens": {
+        "tablet": {"name": "tablet", "scopes": [PASTED]}}}), logger=h.logger)
+    with caplog.at_level(logging.DEBUG):
+        reply = h._resources_scope_denied(1, {"Authorization": "Bearer tablet"})
+    assert "Resource access requires" in json.dumps(reply)
+    assert "1 unknown" in caplog.text and PASTED not in caplog.text

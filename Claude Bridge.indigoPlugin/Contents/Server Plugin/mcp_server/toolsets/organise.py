@@ -21,7 +21,8 @@ _DUPLICATE = {"device": "duplicate_device", "trigger": "duplicate_trigger",
                    "schedule is switched off, so it does not run alongside the original; the "
                    "reply says so, or says it could not be. A trigger copy watches the same "
                    "event until update_automation points it elsewhere; set_enabled switches "
-                   "it on. A trigger, schedule or action group may be given by its exact name. "
+                   "it on. A device's copy is taken out of the original's group. A trigger, "
+                   "schedule or action group may be given by its exact name. "
                    "A copy of a trigger, schedule or action group that reaches a lock, door "
                    "or listed device, or of such a device, goes through the confirm step."),
       properties={
@@ -77,12 +78,13 @@ def create_folder(ctx, kind, name):
 
 
 @tool("delete_folder", scope="admin", destructive=True, refresh_search=True,
-      invalidates={"device", "variable"},
+      invalidates={"device", "variable", "trigger", "schedule", "action_group"},
       description=("Delete a device or variable folder by id or name. Refuses a non-empty "
                    "folder unless delete_children=true, which deletes the devices or variables "
-                   "inside it — irreversible. Indigo then also deletes the triggers, "
-                   "schedules and action groups that watch, test or act on those objects; "
-                   "the reply lists them in also_deleted."),
+                   "inside it — irreversible. Triggers, schedules and action groups that use "
+                   "them go too, or lose a step: the refusal that asks for confirm=true "
+                   "names them, and the reply lists in also_deleted what went. Refused when "
+                   "a device in it is grouped with one outside."),
       properties={
           "kind": enum(["device", "variable"], "device or variable folder"),
           "folder": id_or_name("Folder id or name"),

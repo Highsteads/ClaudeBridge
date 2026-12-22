@@ -26,9 +26,9 @@ def test_a_pattern_that_could_stall_the_server_is_refused(pattern):
     assert sf.regex_problem(pattern)
     with pytest.raises(ValueError):
         StateFilter.filter_by_state([LONG], {"name": {"regex": pattern}})
-    started = time.perf_counter()
+    started = time.thread_time()
     assert StateFilter.matches_state(LONG, {"name": {"regex": pattern}}) is False
-    assert time.perf_counter() - started < 0.5
+    assert time.thread_time() - started < 0.5
 
 
 @pytest.mark.parametrize("pattern,name,hit", [

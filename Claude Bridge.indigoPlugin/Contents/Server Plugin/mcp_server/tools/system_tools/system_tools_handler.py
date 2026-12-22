@@ -33,7 +33,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler
-from ...common import delete_effects
+from ...common import delete_effects, names
 from ..script_tools.script_tools_handler import is_protected_script
 from typing import TYPE_CHECKING
 
@@ -794,15 +794,19 @@ class SystemToolsHandler(BaseToolHandler):
             if not name:
                 return {"success": False, "error": "Folder name is required"}
 
-            for existing in indigo.devices.folders:
-                if existing.name.lower() == name.lower():
-                    return {
-                        "success":   True,
-                        "created":   False,
-                        "folder_id": existing.id,
-                        "name":      existing.name,
-                        "message":   f"Device folder '{existing.name}' already exists",
-                    }
+            there = names.called(indigo.devices.folders, name)
+            if len(there) > 1:
+                return {"success": False,
+                        "error": names.shared_name(there, name, "device folder")}
+            if there:
+                existing = there[0]
+                return {
+                    "success":   True,
+                    "created":   False,
+                    "folder_id": existing.id,
+                    "name":      existing.name,
+                    "message":   f"Device folder '{existing.name}' already exists",
+                }
 
             folder = indigo.devices.folder.create(name)
             result = {
@@ -825,15 +829,19 @@ class SystemToolsHandler(BaseToolHandler):
             if not name:
                 return {"success": False, "error": "Folder name is required"}
 
-            for existing in indigo.variables.folders:
-                if existing.name.lower() == name.lower():
-                    return {
-                        "success":   True,
-                        "created":   False,
-                        "folder_id": existing.id,
-                        "name":      existing.name,
-                        "message":   f"Variable folder '{existing.name}' already exists",
-                    }
+            there = names.called(indigo.variables.folders, name)
+            if len(there) > 1:
+                return {"success": False,
+                        "error": names.shared_name(there, name, "variable folder")}
+            if there:
+                existing = there[0]
+                return {
+                    "success":   True,
+                    "created":   False,
+                    "folder_id": existing.id,
+                    "name":      existing.name,
+                    "message":   f"Variable folder '{existing.name}' already exists",
+                }
 
             folder = indigo.variables.folder.create(name)
             result = {
@@ -852,46 +860,40 @@ class SystemToolsHandler(BaseToolHandler):
     # v2.9.0 — folder deletion + API coverage audit
     # ────────────────────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _find_folder(collection, folder):
-        """Resolve a folder by numeric ID or (case-insensitive) name."""
-        try:
-            fid = int(str(folder).strip())
-            for f in collection.folders:
-                if f.id == fid:
-                    return f
-        except (TypeError, ValueError):
-            pass
-        name = str(folder).strip().lower()
-        for f in collection.folders:
-            if f.name.lower() == name:
-                return f
-        return None
-
     def delete_device_folder(self, folder, delete_children: bool = False) -> Dict[str, Any]:
         """Delete a device folder by ID or name. Refuses a non-empty folder
         unless delete_children=True (which deletes the devices inside it!)."""
         self.log_incoming_request("delete_device_folder",
                                   {"folder": folder, "delete_children": delete_children})
         try:
-            f = self._find_folder(indigo.devices, folder)
-            if f is None:
-                return {"success": False, "error": f"Device folder {folder!r} not found"}
-            members = [d.name for d in indigo.devices.iter() if d.folderId == f.id]
+            found = names.find_folder(indigo.devices.folders, folder, "device folder")
+            if found.obj is None:
+                return {"success": False, "error": f"{found.why.rstrip('.')}. Nothing was deleted."}
+            f = found.obj
+            held = delete_effects.folder_members(indigo.devices, f)
+            members = list(held.values())
             if members and not delete_children:
                 return {"success": False,
                         "error": f"Folder '{f.name}' contains {len(members)} device(s) — "
                                  f"refusing to delete. Move them out first, or pass "
                                  f"delete_children=true to delete the devices too.",
                         "members": members[:20]}
-            before = delete_effects.automation_snapshot() if members else {}
+            effects = delete_effects.effects_of("device", held, f.id)
+            refused = delete_effects.folder_group_refusal(effects)
+            if refused:
+                error = f"Folder '{f.name}' was not deleted. {refused}"
+                self.log_tool_outcome("delete_device_folder", False, error)
+                return {"success": False, "error": error, "members": members[:20]}
+            before = delete_effects.snapshot(effects) if members else None
+            count = len(effects.ids)
             indigo.devices.folder.delete(f, deleteAllChildren=bool(members))
-            msg = (f"Deleted device folder '{f.name}'"
-                   + (f" and its {len(members)} device(s)" if members else ""))
-            self.log_tool_outcome("delete_device_folder", True, msg)
-            reply = {"success": True, "message": msg, "deleted_children": len(members)}
+            msg = (f"Deleted device folder '{f.name}' (ID {f.id})"
+                   + (f" and its {count} device(s)" if members else ""))
+            reply = {"success": True, "message": msg, "deleted_children": count}
             if members:
-                delete_effects.note_removed(reply, before)
+                delete_effects.note_effects(reply, effects, before)
+            self.log_tool_outcome("delete_device_folder", reply["success"],
+                                  reply.get("message") or reply.get("error", ""))
             return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_device_folder")
@@ -902,24 +904,28 @@ class SystemToolsHandler(BaseToolHandler):
         self.log_incoming_request("delete_variable_folder",
                                   {"folder": folder, "delete_children": delete_children})
         try:
-            f = self._find_folder(indigo.variables, folder)
-            if f is None:
-                return {"success": False, "error": f"Variable folder {folder!r} not found"}
-            members = [v.name for v in indigo.variables.iter() if v.folderId == f.id]
+            found = names.find_folder(indigo.variables.folders, folder, "variable folder")
+            if found.obj is None:
+                return {"success": False, "error": f"{found.why.rstrip('.')}. Nothing was deleted."}
+            f = found.obj
+            held = delete_effects.folder_members(indigo.variables, f)
+            members = list(held.values())
             if members and not delete_children:
                 return {"success": False,
                         "error": f"Folder '{f.name}' contains {len(members)} variable(s) — "
                                  f"refusing to delete. Move them out first, or pass "
                                  f"delete_children=true to delete the variables too.",
                         "members": members[:20]}
-            before = delete_effects.automation_snapshot() if members else {}
+            effects = delete_effects.effects_of("variable", held)
+            before = delete_effects.snapshot(effects) if members else None
             indigo.variables.folder.delete(f, deleteAllChildren=bool(members))
-            msg = (f"Deleted variable folder '{f.name}'"
+            msg = (f"Deleted variable folder '{f.name}' (ID {f.id})"
                    + (f" and its {len(members)} variable(s)" if members else ""))
-            self.log_tool_outcome("delete_variable_folder", True, msg)
             reply = {"success": True, "message": msg, "deleted_children": len(members)}
             if members:
-                delete_effects.note_removed(reply, before)
+                delete_effects.note_effects(reply, effects, before)
+            self.log_tool_outcome("delete_variable_folder", reply["success"],
+                                  reply.get("message") or reply.get("error", ""))
             return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_variable_folder")

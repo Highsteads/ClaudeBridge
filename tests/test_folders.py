@@ -29,16 +29,22 @@ class _FakeFolder:
 def _fake_collection(monkeypatch, attr, folders, members):
     """Install a fake indigo.<devices|variables> with folders + iter()."""
     ind = sys.modules["indigo"]
-    coll = types.SimpleNamespace()
+    coll = MagicMock()
     coll.folders = folders
     coll.iter = lambda: iter(members)
+    coll.__iter__.side_effect = coll.iter
     coll.folder = MagicMock()
+
+    def _delete(folder, deleteAllChildren=False):
+        if deleteAllChildren:
+            members[:] = [m for m in members if m.folderId != folder.id]
+    coll.folder.delete.side_effect = _delete
     monkeypatch.setattr(ind, attr, coll, raising=False)
     return coll
 
 
 def test_delete_device_folder_refuses_non_empty(monkeypatch):
-    member = types.SimpleNamespace(name="Lamp", folderId=7)
+    member = types.SimpleNamespace(id=71, name="Lamp", folderId=7)
     coll = _fake_collection(monkeypatch, "devices", [_FakeFolder(7, "Spare")], [member])
     h = SystemToolsHandler(data_provider=MagicMock(), logger=_LOGGER)
     result = h.delete_device_folder("Spare")
@@ -57,7 +63,7 @@ def test_delete_device_folder_deletes_empty_by_name_or_id(monkeypatch):
 
 
 def test_delete_variable_folder_cascades_only_when_asked(monkeypatch):
-    member = types.SimpleNamespace(name="old_var", folderId=9)
+    member = types.SimpleNamespace(id=91, name="old_var", folderId=9)
     coll = _fake_collection(monkeypatch, "variables", [_FakeFolder(9, "Retired")], [member])
     h = SystemToolsHandler(data_provider=MagicMock(), logger=_LOGGER)
     result = h.delete_variable_folder("Retired", delete_children=True)

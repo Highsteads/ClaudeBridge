@@ -80,30 +80,50 @@ def _is_self_plugin_name(name: str) -> bool:
     return (name or "").strip().lower() in _SELF_MENU_NAMES
 
 
-# Menu paths execute_client_menu_item refuses outright, matched case-insensitively
-# on the whole path. Two kinds, and both are the same lesson as the self-restart
-# guard below: a general tool reaches every route the specific ones were fenced off
-# from, so the fences have to be rebuilt here rather than inherited.
-#   * Quitting the client removes the GUI this tool works through, so it is the one
-#     click that cannot be undone by another click.
-#   * The Plugins -> Claude Bridge submenu is handled separately by
-#     _path_targets_self(), which catches it at any depth.
-_FORBIDDEN_PATH_PREFIXES = (
-    ("file", "quit"),
+# Menu paths execute_client_menu_item refuses outright, matched case-insensitively.
+# The same lesson as the self-restart guard below: a general tool reaches every
+# route the specific ones were fenced off from, so the fences have to be rebuilt
+# here rather than inherited. Each is a click no later click could undo.
+# The Plugins -> Claude Bridge submenu is handled separately by
+# _path_targets_self(), which catches it at any depth.
+_QUIT_REASON = ("Refusing to quit the Indigo client: it is the GUI this tool works "
+                "through, so nothing could start it again from here.")
+_APPLE_MENU_REASON = ("Refusing to click anything in the Apple menu: it restarts, shuts down "
+                      "or logs out this Mac, which has nothing to do with Indigo's own menus.")
+_SERVER_REASON = ("Refusing to stop or start the Indigo server: every plugin stops with it, "
+                  "Claude Bridge included, so nothing could start it again from here. Do it "
+                  "in the Indigo client itself.")
+_CONNECTION_REASON = ("Refusing to change which server the Indigo client is connected to: "
+                      "later clicks would act on the wrong server, or on none. Do it in the "
+                      "Indigo client itself.")
+# Under the application menu ("Indigo 2025.2"), what an item's name starts with.
+_INDIGO_MENU_REFUSALS = (
+    (("quit",), _QUIT_REASON),
+    (("stop", "start", "restart", "shut down"), _SERVER_REASON),
+    (("connect", "disconnect", "close connection"), _CONNECTION_REASON),
 )
+
+
+def _forbidden_reason(path) -> Optional[str]:
+    """Why this tool will not click a path whatever the caller says, or None."""
+    lowered = [str(seg or "").strip().lower() for seg in path]
+    menu, items = (lowered[0], lowered[1:]) if lowered else ("", [])
+    if menu in ("apple", "\uf8ff"):         # the second is the Apple logo itself
+        return _APPLE_MENU_REASON
+    if menu == "file" and any(item.startswith("quit") for item in items):
+        return _QUIT_REASON
+    # The application menu's title carries the version, so only its start is
+    # matched.
+    if menu.startswith("indigo"):
+        for starts, reason in _INDIGO_MENU_REFUSALS:
+            if any(item.startswith(starts) for item in items):
+                return reason
+    return None
 
 
 def _is_forbidden_path(path) -> bool:
     """True for a path this tool will not click whatever the caller says."""
-    lowered = tuple((seg or "").strip().lower() for seg in path)
-    for bad in _FORBIDDEN_PATH_PREFIXES:
-        if lowered[:len(bad)] == bad:
-            return True
-    # "Indigo 2025.2 -> Quit Indigo 2025.2" — the application menu, whose first
-    # segment carries the version, so it cannot be matched literally.
-    if len(lowered) >= 2 and lowered[0].startswith("indigo") and lowered[1].startswith("quit"):
-        return True
-    return False
+    return _forbidden_reason(path) is not None
 
 
 def _path_targets_self(path) -> bool:
@@ -207,8 +227,10 @@ class ScriptingShellHandler(BaseToolHandler):
 
             failed = error_msg is not None
             result: Dict[str, Any] = {"success": not failed, "mode": mode}
-            clip_into(result, "stdout", captured_out.getvalue(), 8000, failed=failed)
-            clip_into(result, "stderr", captured_err.getvalue(), 4000, failed=failed)
+            clip_into(result, "stdout", captured_out.getvalue(), 8000,
+                      failed=failed, total=captured_out.total)
+            clip_into(result, "stderr", captured_err.getvalue(), 4000,
+                      failed=failed, total=captured_err.total)
             if mode == "eval" and value_repr is not None:
                 clip_into(result, "value", value_repr, 4000, failed=failed)
             if error_msg:
@@ -414,14 +436,9 @@ class ScriptingShellHandler(BaseToolHandler):
                     "session running this tool. Use the Indigo Plugins menu directly."
                 ),
             }
-        if not list_only and _is_forbidden_path(path):
-            return {
-                "success": False,
-                "error": (
-                    "Refusing to quit the Indigo client: it is the GUI this tool works "
-                    "through, so nothing could start it again from here."
-                ),
-            }
+        refusal = None if list_only else _forbidden_reason(path)
+        if refusal:
+            return {"success": False, "error": refusal}
 
         try:
             timeout = int(timeout)

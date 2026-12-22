@@ -57,7 +57,7 @@ def test_a_credential_named_argument_is_replaced_whatever_it_holds():
 
 def test_a_known_secret_is_blanked_inside_the_python_but_the_rest_is_kept():
     code = f"import requests\nrequests.get(url, params={{'appid': '{SECRET}'}})\nprint('done')"
-    got = cl.redact_args({"code": code}, VALUES)["code"]
+    got = cl.redact_args({"code": code}, VALUES, tool="execute_indigo_python")["code"]
     assert SECRET not in got
     assert "[redacted OWM_API_KEY]" in got and "print('done')" in got
 
@@ -71,7 +71,8 @@ def test_nested_arguments_are_redacted_too():
 
 
 def test_a_very_long_string_is_capped_and_says_so():
-    got = cl.redact_args({"code": "x" * (cl.MAX_STRING_CHARS + 50)}, {})["code"]
+    got = cl.redact_args({"code": "x" * (cl.MAX_STRING_CHARS + 50)}, {},
+                         tool="execute_indigo_python")["code"]
     assert got.startswith("x" * 100) and got.endswith("[50 more characters not kept]")
 
 
@@ -366,3 +367,112 @@ def test_the_writer_is_off_the_request_thread(tmp_path):
     gate.set()
     assert len(_entries(h.change_log)) == 1
     h.change_log.stop()
+
+
+# ── an entry that is hard to write, and files that are not the log's ────────
+
+def test_half_an_emoji_in_the_arguments_does_not_lose_the_entry(tmp_path):
+    log = _log(tmp_path)
+    log.record(key="desk", tool="variable_update", args={"value": "hi \ud83d"}, outcome="ok")
+    (entry,) = _entries(log)
+    assert entry["tool"] == "variable_update" and entry["args"] == {"value": "hi \ufffd"}
+    assert log.stats()["write_failures_total"] == 0
+
+
+def test_an_entry_that_cannot_be_written_whole_is_cut_down_not_lost(tmp_path, monkeypatch):
+    class Awkward:
+        def __str__(self):
+            raise RuntimeError("no text for this")
+
+    real = cl.redact_args
+    monkeypatch.setattr(cl, "redact_args", lambda args, values, name="", tool="":
+                        {"thing": Awkward()} if args == {"v": 1}
+                        else real(args, values, name, tool))
+    log = _log(tmp_path)
+    log.record(key="desk", tool="write_script", args={"v": 1}, outcome="failed", error="x")
+    log.record(key="desk", tool="send_email", args={"v": 2}, outcome="ok")
+    first, second = _entries(log)
+    assert (first["key"], first["tool"], first["outcome"]) == ("desk", "write_script", "failed")
+    assert datetime.fromisoformat(first["time"]) and "RuntimeError" in first["cut_down"]
+    assert "args" not in first and "not_written_before_this" not in second
+    found = log.read(tool="write_script")
+    assert len(found["entries"]) == 1 and found["unreadable_lines"] == 0
+
+
+def test_a_cut_down_entry_still_says_what_was_lost_before_it():
+    line = cl._line_for({"time": "2026-12-21T12:00:00+00:00", "key": "desk", "tool": "x",
+                         "outcome": "ok", "args": {("not", "a", "name"): 1},
+                         "missed_before_this": 3, "not_written_before_this": 2})
+    entry = json.loads(line)
+    assert "cut_down" in entry and "args" not in entry
+    assert (entry["missed_before_this"], entry["not_written_before_this"]) == (3, 2)
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\x85", "\u2028"])
+def test_an_error_of_several_lines_is_described_on_one(line_break):
+    text = cl.describe({"time": "2026-12-21T12:00:00+00:00", "key": "desk", "tool": "x",
+                        "outcome": "failed", "error": f"first{line_break}second"})
+    assert "first second" in text and len(text.splitlines()) == 1
+
+
+@pytest.mark.parametrize("scope", ["admin", "write"])
+def test_the_reply_without_admin_holds_no_half_character(scope):
+    """An older entry, or one written by hand, may hold one as an escape."""
+    out = cl.withhold_admin_args('{"entries": [{"tool": "x\\ud83d", "scope": "%s"}]}' % scope)
+    out.encode("utf-8")
+    assert json.loads(out)["entries"][0]["tool"] == "x\ufffd"
+
+
+def test_a_line_cut_off_part_way_does_not_swallow_the_next_entry(tmp_path):
+    log = _log(tmp_path)
+    log.record(key="desk", tool="one", args={}, outcome="ok")
+    assert log.flush()
+    (path,) = log.files()
+    with open(path, "ab") as fh:
+        fh.write(b'{"time": "2026-12-2')            # the power went here
+    before = open(path, "rb").read()
+    log.record(key="desk", tool="two", args={}, outcome="ok")
+    log.record(key="desk", tool="three", args={}, outcome="ok")
+    assert log.flush()
+    found = log.read()
+    assert [e["tool"] for e in found["entries"]] == ["three", "two", "one"]
+    assert found["unreadable_lines"] == 1
+    after = open(path, "rb").read()
+    assert after.startswith(before), "nothing already in the file may be removed"
+    assert b"\n\n" not in after
+
+
+def test_only_the_logs_own_months_are_read_and_the_rest_are_named(tmp_path):
+    log = _log(tmp_path)
+    log.record(key="desk", tool="real", args={}, outcome="ok")
+    assert log.flush() and "files_not_read" not in log.read()
+    folder = tmp_path / "change-log"
+    strangers = ["changes-2026-13.jsonl", "changes-copy.jsonl", "changes-old-2026-09.jsonl"]
+    for name in strangers:
+        (folder / name).write_text('{"time": "2030-01-01T00:00:00+00:00", "tool": "fake"}\n')
+    assert len(log.files()) == 1
+    for how in ({}, {"limit": 1}, {"since": "2020-01-01"}, {"since": "2100-01-01"},
+                {"tool": "none"}):
+        found = log.read(**how)
+        assert found["files_not_read"] == strangers, how
+        assert all(e["tool"] == "real" for e in found["entries"])
+
+
+def test_the_tool_and_the_menu_name_the_files_not_read(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import indigo
+    from conftest import dispatch_tool, load_plugin_module
+    log = _log(tmp_path)
+    log.record(key="desk", tool="real", args={}, outcome="ok")
+    assert log.flush()
+    (tmp_path / "change-log" / "changes-copy.jsonl").write_text("{}\n")
+    out = dispatch_tool(tmp_path, "change_log", {}, change_log=log)
+    assert out["files_not_read"] == ["changes-copy.jsonl"] and out["count"] == 1
+    lines = []
+    monkeypatch.setattr(indigo.server, "log", lambda text, **kw: lines.append(text),
+                        raising=False)
+    mod = load_plugin_module()
+    mod.Plugin.show_changes_menu(SimpleNamespace(
+        mcp_handler=SimpleNamespace(change_log=log)))
+    assert len(lines) == 1 and "changes-copy.jsonl" in lines[0]

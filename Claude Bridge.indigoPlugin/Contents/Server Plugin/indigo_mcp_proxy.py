@@ -128,8 +128,8 @@ import time
 import http.client
 
 # INDIGO_SCHEME, INDIGO_HOST and INDIGO_PORT are patched in by the plugin at
-# start-up, like BEARER_TOKEN below, from indigo.server.getWebServerURL(): the
-# host stays "localhost" when the web server is on this Mac. These are the
+# start-up, like BEARER_TOKEN below, from its web_address.local_web_server_url():
+# the host stays "localhost" when the web server is on this Mac. These are the
 # defaults when it cannot tell.
 INDIGO_SCHEME          = "http"
 INDIGO_HOST            = "localhost"

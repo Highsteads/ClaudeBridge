@@ -9,10 +9,10 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 
 ## Devices
 
-- **Find any device** by name (whole or part, capitals optional), by id, by type — relay, dimmer, sensor, thermostat, fan, sprinkler — by the plugin it belongs to, by folder, or by its current state. Asking for "light" finds your lamps and dimmers, and "plug" finds your sockets. Long lists come a page at a time, sorted by name. When nothing is called what you asked for, Claude is told the closest results are near misses, not answers.
+- **Find any device** by name (all of it or some of its words, capitals and plurals optional), by id, by type — relay, dimmer, sensor, thermostat, fan, sprinkler — by the plugin it belongs to, by folder, or by its current state. Asking for "light" finds your lamps and dimmers, and "plug" finds your sockets. Long lists come a page at a time, sorted by name. When nothing is called what you asked for, Claude is told the closest results are near misses, not answers.
 - **Read a device in full** — every state and setting, as it is right now.
 - **Switch devices** on, off or over, set brightness, brighten and dim, set a colour or colour temperature, ask a device for its status, and beep or ping it. Claude can use the device's name, and if a name could mean two devices, nothing is switched and Claude is shown both instead.
-- **Switch something for a set time** — "turn the fan on for ten minutes" or "switch that off in half an hour" is one request. Indigo's own timer does the timing, so it happens even after the conversation has ended, and Claude can cancel a waiting one on a single device without disturbing anything else.
+- **Switch something for a set time** — "turn the fan on for ten minutes" or "switch that off in half an hour" is one request. Indigo's own timer does the timing, so it happens even after the conversation has ended, and Claude can cancel a waiting one on a single device without disturbing anything else. The time is in whole seconds. A plain "on" later does not cancel the timer, so if Claude Bridge set one that is still to come, the reply says when it will act.
 - **Fans, sprinklers and locks** — fan speeds, a sprinkler's programme and zones, and locking and unlocking. Locks need **admin**, because they are the security of the house.
 - **A confirm step for doors and locks.** Locks, garage and door controllers, and any device you list wait for Claude to confirm that you asked for the action yourself, so an instruction it read somewhere is much less likely to open a door. Automations that reach a door, and plugin actions with a lock in their settings, wait too. Python, scripts and raw server requests are not covered. You are not asked anything. See [Security](security.md#the-confirm-step).
 - **Turn a device's communication off and on**, rename it, copy it and move it to another folder.
@@ -45,7 +45,7 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 ## Scripts
 
 - **Read, write, create and run** the Python scripts in both of Indigo's script folders, `Python Scripts` and `Scripts`. Writing and running scripts needs **admin**.
-- **A backup before every change.** Each time Claude changes a script, the old version is saved first, and the five most recent backups of each script are kept. Deleting a script only moves it to an `_archived` folder.
+- **A backup before every change.** Each time Claude changes a script, the old version is saved first, and the newest five backups of each script are kept, along with every one from the last 30 days. If the new text is the same as the old, nothing is written and no backup is made. Deleting a script only moves it to an `_archived` folder.
 - **Long runs carry on in the background.** A script that takes more than a few seconds keeps running while Claude collects the result later, so Indigo's web server — and your control pages and dashboards — never wait for it.
 
 ## Plugins

@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, Optional
 
 from ..base_handler import BaseToolHandler
 from ...security.egress_guard import EgressDenied, display_url, vet_url
+from ...webhooks.blanking import SETTINGS_BLOCKS
 from ...webhooks.subscription_model import (
     DEFAULT_MAX_BODY_BYTES,
     MAX_DWELL_SECONDS,
@@ -41,6 +42,9 @@ def conditions_refusal(conditions: Dict[str, Any]) -> Optional[str]:
     if "any_change" in conditions and conditions["any_change"] is not True:
         return "any_change only accepts true; leave it out to match on other conditions"
     for key, cond in conditions.items():
+        if key in SETTINGS_BLOCKS:
+            return (f"{key} cannot be a condition: it holds a plugin's settings, passwords "
+                    f"included. Name a state instead")
         if isinstance(cond, dict):
             unknown = [op for op in cond if op not in _OPERATORS]
             if unknown:

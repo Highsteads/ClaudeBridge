@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import indigo
@@ -19,9 +19,10 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common import plugin_actions
+from ...common import command_check, names, plugin_actions
 from ...common.exec_lock import MAX_WAIT_SECONDS
 from ...common.indigo_plain import to_plain
+from ...common.text_safety import server_log, short_label
 from ...external_tools.discovery import runs_provider_tools
 from ..base_handler import BaseToolHandler
 from .plugin_scanner import PluginScanner
@@ -54,7 +55,7 @@ def _echo_value(value: Any) -> Any:
             f"shortened here; the plugin got all of it)")
 
 
-def _log_value(value: Any) -> str:
+def _log_value(value: Any, secure: frozenset = frozenset()) -> str:
     """One prop value as the event log line shows it, never longer than the limit and a note.
 
     The prop's own name is checked by the caller (_is_secret_prop). A
@@ -63,9 +64,10 @@ def _log_value(value: Any) -> str:
     masker the device and settings tools use before it is printed. If that
     check fails, the value is not printed at all.
     """
-    from ...common.device_props import mask_tree
+    from ...common import device_props
     try:
-        value = mask_tree(value)
+        value = device_props.mask_tree(value, secure,
+                                       is_secret=device_props.is_secret_action_name)
     except Exception:                                              # noqa: BLE001
         return "<not shown: it could not be checked for credentials>"
     text = repr(value)
@@ -75,11 +77,43 @@ def _log_value(value: Any) -> str:
 
 
 def _is_secret_prop(key: Any) -> bool:
-    """A prop whose value must not be written to the event log. Uses the
-    redactor's credential-name rule, plus the PIN and code names locks use."""
-    from ...security.secret_redactor import is_credential_name
-    k = str(key)
-    return is_credential_name(k) or any(w in k.lower() for w in ("pin", "code", "pwd", "psk"))
+    """A prop whose value must not be written to the event log: the shared rule
+    for an action's fields, which knows the codes locks use."""
+    from ...common.device_props import is_secret_action_name
+    return is_secret_action_name(key)
+
+
+def _shown_props(props: Any, plugin_id: str) -> Tuple[str, Dict[str, Any]]:
+    """The props of an action as the event log line shows them, and as the
+    reply echoes them, with credentials masked in both. If they cannot be
+    checked, no value is shown."""
+    from ...common import device_props
+    props = props or {}
+    secure = device_props._secure_fields(plugin_id, "Actions.xml")
+    line = ", ".join(
+        f"{short_label(k)}=" + ("***" if str(k) in secure or (
+            _is_secret_prop(k) and not device_props.is_token_count(k, v))
+            else _log_value(v, secure))
+        for k, v in sorted(props.items()))
+    try:
+        echo = {k: _echo_value(v) for k, v in
+                device_props.redact_action_props(props, plugin_id).items()}
+    except Exception:                                              # noqa: BLE001
+        echo = {k: "<not shown: it could not be checked for credentials>" for k in props}
+    return line, echo
+
+
+def _shown_reply(returned: Any, plugin_id: str) -> Any:
+    """What a plugin answered, with credentials masked. Names are judged as a
+    device state's are: a reply is read for what it says, and "key" or "code"
+    there is as often an ordinary word."""
+    from ...common import device_props
+    try:
+        return device_props.mask_tree(returned,
+                                      device_props._secure_fields(plugin_id, "Actions.xml"),
+                                      is_secret=device_props.is_secret_state_name)
+    except Exception:                                              # noqa: BLE001
+        return "<not shown: it could not be checked for credentials>"
 
 
 class PluginControlHandler(BaseToolHandler):
@@ -412,14 +446,13 @@ class PluginControlHandler(BaseToolHandler):
             if runs_provider_tools(plugin.pluginFolderPath, action_type_id):
                 return self._is_a_tool(action_type_id, [])
 
-            if not plugin.isRunning():
+            stopped = command_check.plugin_refusal(plugin_id)
+            if stopped:
                 return {
                     "success": False,
-                    "error": (f"Plugin '{plugin_id}' is installed but not running "
-                              f"(enabled={plugin.isEnabled()}). Indigo would swallow the "
-                              f"action and report nothing."),
-                    "plugin": {"id": plugin_id, "installed": True,
-                               "enabled": plugin.isEnabled(), "running": False},
+                    "error": stopped,
+                    "plugin": {"id": plugin_id, "installed": True, "running": False,
+                               "state": command_check.plugin_state(plugin_id)},
                     "suggestion": "Enable or restart the plugin, then retry",
                 }
 
@@ -473,6 +506,11 @@ class PluginControlHandler(BaseToolHandler):
                     f"action id or a missing device would fail silently."
                 )
 
+            if device is not None and command_check.is_disabled(device):
+                warnings.append(
+                    f"Device '{device.name}' ({dev_id}) is disabled in Indigo. The action was "
+                    f"sent, but the plugin may ignore it. enable_device switches it back on.")
+
             # ── Dispatch ───────────────────────────────────────────────────
             # Audit trail in the Indigo event log: an action fired by an AI
             # caller must be as visible afterwards as one fired from the UI.
@@ -480,10 +518,8 @@ class PluginControlHandler(BaseToolHandler):
             # Values of credential-shaped props are masked: Lock Manager's
             # Actions.xml has a userPin field, and this line lands in the event
             # log file on disk, where query_event_log and Log_Error_Watch read it.
-            prop_desc = ", ".join(
-                f"{k}={'***' if _is_secret_prop(k) else _log_value(v)}"
-                for k, v in sorted((props or {}).items()))
-            indigo.server.log(
+            prop_desc, props_echo = _shown_props(props, plugin_id)
+            server_log(
                 f"execute_device_action: '{action_type_id}'{target} via {plugin_id}"
                 + (f" [{prop_desc}]" if prop_desc else " [no props]")
             )
@@ -506,13 +542,13 @@ class PluginControlHandler(BaseToolHandler):
                 "action_type_id": action_type_id,
                 "device_id": dev_id,
                 "device_name": device.name if device is not None else None,
-                "props_sent": {k: _echo_value(v) for k, v in (props or {}).items()},
+                "props_sent": props_echo,
                 "wait_until_done": bool(wait_until_done),
                 "validated_against_actions_xml": validated,
                 # Most actions return nothing. A None here means "the plugin's
                 # callback returned nothing", NOT "nothing happened" — read the
                 # device's own state to confirm an effect.
-                "plugin_returned": self._plain(returned),
+                "plugin_returned": _shown_reply(self._plain(returned), plugin_id),
                 "note": ("Dispatched. A plugin action reports success by changing "
                          "state, not by returning a value — re-read the device if "
                          "you need proof the effect landed."),
@@ -730,17 +766,21 @@ class PluginControlHandler(BaseToolHandler):
         for p in plugins:
             if p["id"] == wanted:
                 return p, ""
-        low = wanted.lower()
-        for p in plugins:
-            if p["id"].lower() == low or str(p.get("name", "")).lower() == low:
-                return p, ""
+        low = wanted.strip().lower()
+        same = ([p for p in plugins if p["id"].lower() == low]
+                or names.called(plugins, wanted))
+        if len(same) == 1:
+            return same[0], ""
+        if same:
+            return None, (f"{len(same)} plugins are called '{wanted}': "
+                          f"{', '.join(sorted(p['id'] for p in same))}. Give the bundle id.")
         hits = [p for p in plugins if low in str(p.get("name", "")).lower()
                 or low in p["id"].lower()]
         if len(hits) == 1:
             return hits[0], ""
         if hits:
-            names = ", ".join(sorted(f"{p.get('name')} ({p['id']})" for p in hits))
-            return None, f"'{wanted}' matches several plugins: {names}. Give the bundle id."
+            listed = ", ".join(sorted(f"{p.get('name')} ({p['id']})" for p in hits))
+            return None, f"'{wanted}' matches several plugins: {listed}. Give the bundle id."
         return None, f"No installed plugin matches '{wanted}'."
 
     # How long the request thread waits for a plugin action. It is Indigo's
@@ -815,8 +855,8 @@ class PluginControlHandler(BaseToolHandler):
                     else:
                         # Straight to the event log, whatever the plugin's log
                         # level: the overrun reply told the caller to look there.
-                        indigo.server.log(f"execute_device_action {label} finished after "
-                                          f"{elapsed:.0f}s, after its reply had gone back")
+                        server_log(f"execute_device_action {label} finished after "
+                                   f"{elapsed:.0f}s, after its reply had gone back")
                 except Exception:             # noqa: BLE001 — never kill the thread
                     pass
 
@@ -852,25 +892,9 @@ class PluginControlHandler(BaseToolHandler):
         return True, slot.get("value"), None
 
     def _resolve_device(self, device_id: Any):
-        """Accept a numeric id or an exact device name. Returns (device, error)."""
-        # bool subclasses int, so a stray JSON true would otherwise be device 1.
-        if isinstance(device_id, bool):
-            return None, f"Expected a device id or name, got {device_id!r}"
-        if isinstance(device_id, int) or (
-            isinstance(device_id, str) and device_id.strip().isdigit()
-        ):
-            did = int(str(device_id).strip())
-            if did not in indigo.devices:
-                return None, f"No device with id {did}"
-            return indigo.devices[did], ""
-        name = str(device_id).strip()
-        for dev in indigo.devices:
-            if dev.name == name:
-                return dev, ""
-        for dev in indigo.devices:
-            if dev.name.lower() == name.lower():
-                return dev, ""
-        return None, f"No device found matching '{name}'"
+        """A device by numeric id or name. Returns (device, error). The confirm
+        step calls this too, so what it checks is what runs."""
+        return names.resolve(indigo.devices, device_id, "device")
 
     @staticmethod
     def _plain(value):
@@ -956,6 +980,11 @@ class PluginControlHandler(BaseToolHandler):
                     reply["prefs_note"] = ("As last saved to disk. Values named like a "
                                            "credential, or marked secure in PluginConfig.xml, "
                                            "are hidden.")
+                    if not saved["secure_fields_read"]:
+                        reply["prefs_note"] = (
+                            "As last saved to disk. Which settings the plugin marks secure "
+                            "could not be read, so only values named like a credential are "
+                            "hidden: another secret may be showing here.")
             return reply
 
         except AttributeError as e:
