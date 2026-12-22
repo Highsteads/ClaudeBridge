@@ -19,10 +19,11 @@ Original ClaudeBridge implementation.
 
 import logging
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..common.state_filter import StateFilter, not_comparable
 from ..security.egress_guard import display_url
+from .condition_check import missing_everywhere, missing_on
 from .blanking import REDACTED, blank, blank_conditions, fingerprint, is_hidden, marker
 from .event_model import Event
 from .subscription_model import Subscription
@@ -38,6 +39,15 @@ def _differs(old: Any, new: Any) -> bool:
     return old != new
 
 
+class NotSaved(OSError):
+    """A new webhook could not be written to disk, so it was not kept."""
+
+
+# Beside its readings and states, what an any_change webhook reports of a
+# device. A fixed list: what one webhook sends must not depend on another's.
+_ANY_CHANGE_FIELDS = ("errorState", "enabled", "name", "sensorValue", "batteryLevel")
+
+
 class SubscriptionManager:
     """Thread-safe store + transition-detecting evaluator for subscriptions."""
 
@@ -47,6 +57,8 @@ class SubscriptionManager:
         store: Optional[SubscriptionStore] = None,
         dispatch_callback: Optional[Callable[[Subscription, Event], None]] = None,
         entity_reader: Optional[Callable[[str, Any], Optional[Dict[str, Any]]]] = None,
+        entity_gone: Optional[Callable[[str, Any], bool]] = None,
+        every_device: Optional[Callable[[], Iterable[Optional[Dict[str, Any]]]]] = None,
     ):
         self._logger = logger or logging.getLogger(__name__)
         # (entity_type, id) -> the entity as a dict now, or None if it is gone.
@@ -54,6 +66,17 @@ class SubscriptionManager:
         # against the entity as it is then, not as it was when the timer was
         # armed. None (unit tests) sends the armed event unchecked.
         self._entity_reader = entity_reader
+        # (entity_type, id) -> True only when it is known that Indigo no longer
+        # has it. "Could not tell" is False: a wrong answer here would switch a
+        # leak alarm off.
+        self._entity_gone = entity_gone
+        # Every device as a dict, None for one that could not be read. With it
+        # and entity_reader, a stored webhook that nothing in the house can
+        # meet is told from one that has had nothing to say.
+        self._every_device = every_device
+        # Deleted here while the file could not be written: still in the file,
+        # so each would be back after a restart until a save works.
+        self._unsaved_deletes: set = set()
         self._dispatch: Optional[Callable[[Subscription, Event], None]] = None
         self._subs: Dict[str, Subscription] = {}
         self._lock = threading.Lock()
@@ -138,7 +161,12 @@ class SubscriptionManager:
         with self._lock:
             self._subs[sub.subscription_id] = sub
             self._rebuild_watch_locked()
-        self._save()
+        if not self._save():
+            with self._lock:
+                self._subs.pop(sub.subscription_id, None)
+                self._rebuild_watch_locked()
+            sub.switch_off_for_good()
+            raise NotSaved("the webhook could not be saved, so it was not kept")
         self._logger.info(
             f"Webhook subscription added: {sub.subscription_id} "
             f"({sub.entity_type}{':' + str(sub.entity_id) if sub.entity_id is not None else ''}) "
@@ -147,11 +175,21 @@ class SubscriptionManager:
         return sub
 
     def delete(self, subscription_id: str) -> bool:
+        return self.remove(subscription_id)[0]
+
+    def remove(self, subscription_id: str) -> Tuple[bool, bool]:
+        """Delete one. Returns (whether there was one, whether that is saved).
+        One that could not be saved is off and gone from the list, but the file
+        still has it; asking again tries the save again, as does every later
+        save."""
         with self._lock:
             sub = self._subs.pop(subscription_id, None)
-            self._rebuild_watch_locked()
+            again = sub is None and subscription_id in self._unsaved_deletes
+            if sub is not None:
+                self._rebuild_watch_locked()
+                self._unsaved_deletes.add(subscription_id)
         if sub is None:
-            return False
+            return (True, self._save()) if again else (False, True)
         # Disable the popped object as well as dropping it from the store.
         # Deliveries already sitting in the dispatcher's queue hold a reference
         # to THIS object, and _deliver's only guard is `if not sub.enabled`, so
@@ -163,9 +201,9 @@ class SubscriptionManager:
         # whose timers are keyed by the per-event entity id, not sub.entity_id).
         if self._dwell:
             self._dwell.cancel_subscription(subscription_id)
-        self._save()
+        saved = self._save()
         self._logger.info(f"Webhook subscription deleted: {subscription_id}")
-        return True
+        return True, saved
 
     def enable(self, subscription_id: str) -> bool:
         """Re-enable one subscription and clear its failure run. False if there
@@ -182,7 +220,9 @@ class SubscriptionManager:
 
     def reenable_quarantined(self) -> List[str]:
         """Lift every quarantine (and nothing else that is switched off).
-        Returns the ids re-enabled."""
+        One whose device or variable is gone stays off. Returns the ids
+        re-enabled."""
+        self.switch_off_orphans()
         with self._lock:
             lifted = [s for s in self._subs.values() if s.quarantined]
             for s in lifted:
@@ -206,6 +246,25 @@ class SubscriptionManager:
             self._rebuild_watch_locked()
         self._save()
 
+    def switch_off_orphans(self) -> List[str]:
+        """Switch off each webhook whose device or variable was deleted while
+        nobody was listening, as when the plugin was stopped. Returns the ids
+        switched off."""
+        if self._entity_gone is None:
+            return []
+        gone = set()
+        for sub in self.list_all():
+            what = (sub.entity_type, sub.entity_id)
+            if sub.entity_id is None or sub.deleted or what in gone:
+                continue
+            try:
+                if self._entity_gone(*what) is True:
+                    gone.add(what)
+            except Exception as exc:
+                self._logger.debug(f"could not tell whether {what} still exists "
+                                   f"({type(exc).__name__}); its webhook is left as it is")
+        return [sid for what in sorted(gone) for sid in self.entity_deleted(*what)]
+
     def entity_deleted(self, entity_type: str, entity_id: Any) -> List[str]:
         """A device or variable was deleted. Its pending dwell timers are
         cancelled, and every subscription scoped to it is switched off with
@@ -217,7 +276,7 @@ class SubscriptionManager:
             return []
         with self._lock:
             subs = [s for s in self._subs.values() if s.entity_type == entity_type]
-            orphaned = [s for s in subs if s.entity_id == entity_id and s.listening]
+            orphaned = [s for s in subs if s.entity_id == entity_id and not s.deleted]
             for s in orphaned:
                 s.switch_off_for_good(
                     f"entity deleted: {entity_type} {entity_id} no longer exists")
@@ -238,6 +297,35 @@ class SubscriptionManager:
         with self._lock:
             return self._subs.get(subscription_id)
 
+    def problem_with(self, sub: Subscription) -> Optional[str]:
+        """Why a webhook that is on cannot fire, or None: its conditions by
+        themselves, then against the devices as they are now. A device that
+        cannot be read is no reason."""
+        why = sub.conditions_problem()
+        if why or sub.entity_type != "device" or not sub.listening:
+            return why
+        conditions = {} if sub.conditions.get("any_change") else sub.conditions
+        try:
+            if sub.entity_id is not None:
+                entity = self._entity_reader and self._entity_reader("device", sub.entity_id)
+                why = missing_on(entity, conditions, stored=True) if entity else None
+            elif self._every_device is not None:
+                why = missing_everywhere(self._every_device(), conditions, stored=True)
+        except Exception as exc:
+            self._logger.debug(f"webhook {sub.subscription_id}: its device could not be read "
+                               f"({type(exc).__name__}), so its conditions were not checked")
+        return why
+
+    def describe(self, sub: Subscription) -> Dict[str, Any]:
+        """One webhook for a list: no secrets, and what stops it firing."""
+        row = sub.to_dict(include_secrets=False)
+        why = self.problem_with(sub)
+        if why:
+            row["conditions_problem"] = why
+            if row.get("state") == "working":
+                row["state"] = "cannot fire: see conditions_problem"
+        return row
+
     def list_all(self) -> List[Subscription]:
         with self._lock:
             return list(self._subs.values())
@@ -255,9 +343,9 @@ class SubscriptionManager:
                 self._subs[sub.subscription_id] = sub
             self._rebuild_watch_locked()
         if loaded:
-            self._logger.info(f"Loaded {len(loaded)} webhook subscription(s) from disk")
+            self._logger.debug(f"Loaded {len(loaded)} webhook subscription(s) from disk")
         for sub in loaded:
-            problem = sub.conditions_problem()
+            problem = self.problem_with(sub)
             if problem:
                 name = sub.description or sub.subscription_id
                 self._logger.warning(f"Webhook '{name}' ({sub.subscription_id}): {problem}")
@@ -266,16 +354,23 @@ class SubscriptionManager:
     def save(self) -> None:
         self._save()
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Write them all to disk. False, and an error in the log, when that failed."""
         if self._store is None:
-            return
+            self._unsaved_deletes.clear()
+            return True
         with self._save_lock:
             with self._lock:
                 snapshot = list(self._subs.values())
+                deleted = set(self._unsaved_deletes)
             try:
                 self._store.save(snapshot)
             except Exception as e:
                 self._logger.error(f"Failed to persist webhook subscriptions: {e}")
+                return False
+            with self._lock:
+                self._unsaved_deletes -= deleted
+            return True
 
     def shutdown(self) -> None:
         if self._dwell:
@@ -295,9 +390,8 @@ class SubscriptionManager:
                     if s.listening and s.entity_type == "device"]
         # A condition may name any top-level field (errorState, enabled ...),
         # so a change to a field some subscription names counts as a change.
-        watched = self._condition_fields(subs)
-        if not (self._device_changed(orig_dev, new_dev)
-                or any(orig_dev.get(k) != new_dev.get(k) for k in watched)):
+        # This only saves work: each subscription is then judged by itself.
+        if not self._changed_keys(orig_dev, new_dev, self._condition_fields(subs)):
             return []
         return self._evaluate(subs, orig_dev, new_dev, device_id, self._build_device_event)
 
@@ -307,6 +401,8 @@ class SubscriptionManager:
         fields = set()
         for s in subs:
             if isinstance(s.conditions, dict):
+                if s.conditions.get("any_change"):
+                    fields.update(_ANY_CHANGE_FIELDS)
                 fields.update(str(k) for k in s.conditions
                               if k not in ("any_change", "states"))
         return sorted(fields)
@@ -345,14 +441,15 @@ class SubscriptionManager:
             if sub.entity_id is not None and sub.entity_id != entity_id:
                 continue
 
-            if sub.conditions.get("any_change"):
-                # The quick-reject above already proved a real change happened.
-                self._emit(sub, build_event(orig, new, sub), entity_id, matches, orig, build_event)
-                continue
-
             # One webhook's conditions must never stop the others being
             # judged for this change, whatever they hold.
             try:
+                if sub.conditions.get("any_change"):
+                    # What fires it is what its message lists, and nothing else.
+                    event = build_event(orig, new, sub)
+                    if event.state.get("changed"):
+                        self._emit(sub, event, entity_id, matches, orig, build_event)
+                    continue
                 new_match = StateFilter.matches_state(new, sub.conditions)
                 old_match = StateFilter.matches_state(orig, sub.conditions)
             except Exception as exc:
@@ -380,16 +477,6 @@ class SubscriptionManager:
     # ------------------------------------------------------------------
     # Change detection + event building
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _device_changed(orig: Dict[str, Any], new: Dict[str, Any]) -> bool:
-        for key in ("onState", "onOffState", "brightness", "brightnessLevel"):
-            if _differs(orig.get(key), new.get(key)):
-                return True
-        o_states = orig.get("states", {}) or {}
-        n_states = new.get("states", {}) or {}
-        return (set(o_states) != set(n_states)
-                or any(_differs(o_states[k], n_states[k]) for k in o_states))
 
     @staticmethod
     def _changed_keys(orig: Dict[str, Any], new: Dict[str, Any],

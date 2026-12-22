@@ -397,7 +397,7 @@ def _regex_problem(pattern: Any) -> Optional[str]:
     return None
 
 
-def check_conditions(conditions: Any) -> None:
+def check_conditions(conditions: Any, what: str = "state_filter") -> None:
     """Raise ValueError naming the problem when a `regex` condition is
     refused, so a tool can say so instead of matching nothing."""
     if not isinstance(conditions, dict):
@@ -406,7 +406,7 @@ def check_conditions(conditions: Any) -> None:
         if isinstance(cond, dict) and "regex" in cond:
             why = regex_problem(cond["regex"])
             if why:
-                raise ValueError(f"state_filter '{key}': {why}")
+                raise ValueError(f"{what} '{key}': {why}")
 
 
 _ORDERING  = ("gt", "gte", "lt", "lte")
@@ -452,26 +452,26 @@ def held(entity: Dict[str, Any], key: str) -> Tuple[bool, Any]:
     return (True, states[key]) if key in states else (False, None)
 
 
-def filter_problem(conditions: Any) -> Optional[str]:
+def filter_problem(conditions: Any, what: str = "state_filter") -> Optional[str]:
     """Why a state_filter cannot be used, by name, or None. For the tools, which
     refuse it. A stored webhook goes through check_conditions alone: a
     condition that was accepted once must not switch a subscription off."""
     if not isinstance(conditions, dict):
-        return 'state_filter must be an object, such as {"onState": true}'
+        return f'{what} must be an object, such as {{"onState": true}}'
     for key, condition in conditions.items():
         if not isinstance(condition, dict):
             continue
         for operator, expected in condition.items():
             if operator not in _OPERATORS:
-                return (f"state_filter '{key}': '{operator}' is not an operator. Use "
+                return (f"{what} '{key}': '{operator}' is not an operator. Use "
                         f"{', '.join(_OPERATORS)}.")
             if operator in _ORDERING and _in_order(expected, expected) is None \
                     and _moment(expected, relative=True) is None:
-                return (f"state_filter '{key}': {operator} needs a number or a time (an ISO "
+                return (f"{what} '{key}': {operator} needs a number or a time (an ISO "
                         f"date-time, or a while ago such as -10m, -1h or -2d), got "
                         f"{expected!r}.")
     try:
-        check_conditions(conditions)
+        check_conditions(conditions, what)
     except ValueError as exc:
         return str(exc)
     return None
@@ -511,7 +511,7 @@ _LIKELY_SHOWN = 5
 _LIKELY_FOR = 5
 
 
-def _likely_names(key: str, devices: Iterable[Dict[str, Any]]) -> List[str]:
+def likely_names(key: str, devices: Iterable[Dict[str, Any]]) -> List[str]:
     """Up to five state names, of these devices, that may be what `key` meant."""
     counts: Counter = Counter()
     same = set()
@@ -563,7 +563,7 @@ def filter_report(devices: List[Dict[str, Any]], conditions: Dict[str, Any]) -> 
             text += ", and nothing was judged" if not have else "; the others were not judged"
             if empty and not have:
                 text += f": it is there with no value on {empty}"
-            likely = _likely_names(key, without) if looked_up < _LIKELY_FOR else []
+            likely = likely_names(key, without) if looked_up < _LIKELY_FOR else []
             looked_up += 1
             if likely:
                 text += f" (names like it there: {', '.join(likely)})"

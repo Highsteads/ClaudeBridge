@@ -15,14 +15,15 @@ cannot be undone are off until you turn them on.
   Claude to send out: an e-mail (admin keys only), a Pushover notification to
   your own devices, and event webhooks, which are off until you turn them on
   and can only reach the addresses you allow.
-- **No extra doors into your network.** Everything travels through Indigo's
-  own web server on its existing port, protected by Indigo's own access key,
-  and the Reflector gives you secure remote access for free.
+- **Nothing new is opened on your network.** Everything travels through Indigo's
+  own web server on its existing port, protected by Indigo's own access key.
+  If you have an Indigo Reflector, it carries the same address for use away
+  from home.
 - **Permission levels.** Every tool is classed as read, write, or admin. A
   read-only key really is read-only. Deleting things, running code, locking
   and unlocking, sending e-mail, zeroing an energy total and the other things
-  that cannot be taken back need the admin level. Anything not explicitly
-  classified is locked down, not waved through. But a **write** key can run
+  that cannot be taken back need the admin level, and so does any tool that is
+  not classified. But a **write** key can run
   any action group and fire any trigger or schedule, and those run whatever
   they contain. The [confirm step](#the-confirm-step) holds the ones that
   reach a lock, a door or a device you listed, but it does not cover every
@@ -38,7 +39,7 @@ cannot be undone are off until you turn them on.
 Every tool is in exactly one of three sets in the plugin's own source: **read** (pure queries),
 **write** (changes Indigo state) and **admin** (destructive, irreversible, code execution, plugin
 lifecycle, physical security, data leaving the house). A tool that is in none of them is treated as
-admin — locked down, not waved through — and the plugin checks that classification against its
+admin, and the plugin checks that classification against its
 registry every time it starts. One action of a tool can need more than the tool itself:
 `device_control` is a write tool, but its `reset_energy` action, which zeroes a kWh total for good,
 needs admin. So does switching a lock with `device_control`, because turning a lock on or off is
@@ -76,6 +77,11 @@ says the contents are to go too. Putting the Z-Wave controller into exclusion mo
 with `execute_client_menu_item`) is behind the same two conditions: it removes the next device whose button is pressed from the network, and getting it back means pairing it again. So is clicking
 *Edit > Delete* with that tool, which deletes whatever is selected in the client.
 
+The setting covers the delete tools, not every way there is to delete. A key with admin can run Python
+(`execute_indigo_python`) and scripts, and that code can delete an object with the setting off. It can
+also choose a menu item, in the Indigo client or of another plugin, and one of those may delete
+something: only the two named above are held back. The only way to rule it out is to give the key no admin.
+
 Indigo takes more with a delete than it says. Measured on real Indigo:
 
 - Deleting a device or a variable also deletes the triggers that watch it, a schedule with a condition
@@ -95,7 +101,10 @@ step, the control pages that refer to the object, and the grouped devices that s
 to ten of each and gives the count. If Claude Bridge could not look something up, it says so. A delete
 that goes ahead compares the devices, variables, triggers, schedules and action groups that are left
 with those that were there before, and lists the others that went under `also_deleted`, up to 50 of
-them with the count. Control pages are not compared.
+them with the count. Control pages are not compared. The reply's `confirmed` says whether what you
+asked for was itself seen to go. When it is false, Indigo took the request and a second later still
+listed the thing, or Claude Bridge could not read what was left. On a busy Mac that may only be slow,
+so look again before asking a second time.
 
 `delete_folder` with `delete_children=true` refuses a device folder when a device in it is grouped with
 one outside, because Indigo gives no way to keep the one outside. It also refuses when it cannot read
@@ -123,12 +132,11 @@ acts on (`object` and `object_id`), the exact `arguments` that will run, and for
 short `acts_on` list of what its steps reach. Claude then calls `confirm` with the token, and the call
 runs. You are not asked anything.
 
-If you would rather be asked, tick **Ask me each time, not only Claude** under Configure. It marks the
-`confirm` tool so that Claude Code shows you each held action and waits for your click, even where you
-have chosen "always allow" for this server. Without it, "always allow" lets Claude finish the confirm step
-by itself, which is what most people want at home and may not be what you want for a front door. Only a
-client that knows the mark (`anthropic/requiresUserInteraction`) honours it, and a run with nobody there
-to click has its held actions refused.
+If you would rather be asked, tick **Ask me each time, not only Claude**
+([Settings](configuration.md#confirm-step) says what it does and which clients take notice). It marks
+the `confirm` tool with `anthropic/requiresUserInteraction`. Without it, "always allow" lets Claude finish
+the confirm step by itself, which is what most people want at home and may not be what you want for a
+front door.
 
 ### What it checks
 
@@ -189,8 +197,7 @@ command that would go nowhere, because the device is disabled or its plugin is s
 itself fails (the search is not answering, say), the call is refused with that reason and nothing
 runs, so Claude can try again. For a call that had been confirmed the token is spent, so the reply
 says that nothing was done and to make the original call again if it is still wanted. If Claude
-Bridge cannot read an automation's steps, the call is
-held, not waved through.
+Bridge cannot read an automation's steps, the call is held.
 
 - A token works once, only for the key it was issued to, and expires after two minutes, counted on
   a clock that keeps going while the Mac sleeps.
@@ -334,7 +341,7 @@ failure, except where the call was refused before anything was done, and then th
 report nothing about delivery. A success means handed over, not received. Both refuse when that
 plugin is not enabled and running. A notification is handed over without waiting for the Pushover
 plugin's answer, so if that plugin refuses it, only the event log says so. An email is waited for, up to
-3 seconds; after that the reply says that it was handed over and not yet answered, and how it ended is
+3 seconds. After that the reply says that it was handed over and not yet answered, and how it ended is
 written to the event log and the change log. The 3 seconds hold only if Indigo lets the plugin carry
 on while it sends the email, which has not been measured. `send_notification` accepts only priorities -2 to 1, so a key
 cannot send Pushover's emergency priority, which repeats every ten minutes for up to a day.
@@ -478,7 +485,9 @@ cut-off one is lost.
 ## What a read-only key can see
 
 A read key can see everything in the house that Claude Bridge can read, which is more than device
-states:
+states. A write key sees the same. What only an admin key sees is said at each point below, and one
+thing no other key sees at all is the result of a background run, which only the key that started it
+can collect.
 
 - **Scripts.** `read_script` and `list_python_scripts` reach every `.py` file in both of Indigo's
   script folders, `Python Scripts` and `Scripts`, and `read_script` the backups kept in
@@ -515,9 +524,9 @@ The `/health` address shows the configured key names, their scopes, recent tool 
 change log's write failures to an admin key only. Any other key gets the basic status and its own
 rate limits.
 
-**A note on variable values.** The Read tools that return variables (`get_variable_by_id`,
-`search_entities`, `home_status` and the like) return each variable's value, so any token with
-the `read` scope can see them. Only a value that [reads as a credential](#credentials-in-replies)
+**A note on variable values.** Any key with the `read` scope can see the value of every variable,
+through `get_variable_by_id`, `search_entities` and the variable resources, and its past values
+through `variable_history`. `audit` shows the ones no script uses, and `home_status` the key ones. Only a value that [reads as a credential](#credentials-in-replies)
 is hidden, going by the variable's name or the shape of the value: a password in a variable called
 `spare_text` is shown. Any Indigo script or control page can read them all. Keep genuine secrets in `IndigoSecrets.py` rather than in
 a variable, and don't hand a read token to anyone you wouldn't trust with those values. (Claude
@@ -531,7 +540,7 @@ e-mail it gives neither the address nor the subject.)
 A web page on any site can make your browser send a request to a device on your home network.
 The MCP endpoint refuses any request whose `Origin` header names a site other than this Mac or
 the Indigo server itself (its own address and its Reflector), with HTTP 403, so a page you happen
-to open cannot drive your house through a browser that is already signed in. The `/health` and
+to open cannot control your house through a browser that is already signed in. The `/health` and
 `/explorer` pages refuse the same requests. Requests with no
 `Origin`, which is every client that is not a browser, are unaffected.
 
@@ -540,8 +549,8 @@ to open cannot drive your house through a browser that is already signed in. The
 A webhook lets the home post a signed event to a URL you run. That is an outbound channel, so it
 is guarded like one. The feature is off by default. Every destination has to be on an allow-list
 you write (blank means deny all). Anything pointing back inside your own network — the Indigo
-server, the router, the cloud-metadata address — is refused unless you name it with an explicit
-CIDR. Plain HTTP needs its own allow-list and is meant for LAN receivers only. Every destination is
+server, the router, the cloud-metadata address — is refused unless you name its address with `/32`
+on the end, or a range it is in. Plain HTTP needs its own allow-list and is meant for LAN receivers only. Every destination is
 checked twice, when the subscription is created and again at send time, because a name can
 re-resolve between the two. And every message carries an HMAC-SHA256 signature over a per-
 subscription key, so your receiver can be certain it came from your system. The three webhook
@@ -566,9 +575,16 @@ the `dedupe_key` a short mark stands in for such a value: it differs when the va
 be turned back into it, and changes when the plugin restarts. A plugin's own settings are never sent
 and cannot be a condition. A webhook that waits for a state to
 hold (a dwell) checks the device or variable again when the wait ends, and sends nothing if the
-state no longer matches or the device is gone. Those waits live in memory: a plugin restart or
-**Reload** drops any that were running, and they start again at the next change. Deleting a
-device or variable switches off every webhook that watched it, with a warning naming each one.
+state no longer matches or the device is gone. A webhook on any change is sent only when something
+it would show has changed, and one whose condition could never be met (a state the device does not
+have, a word as a limit, a variable's name in place of its value) is refused when it is created. A wait can be up to seven days, and lives in memory: a plugin restart or
+**Reload** drops any that was running. It starts again only when the condition next becomes true. So
+after a restart, a door that was already open sends nothing until it has been shut and opened again.
+The same goes for a webhook that was switched off after a refusal and has been switched back on. Deleting a
+device or variable switches off every webhook that watched it, with a warning naming each one. One
+deleted while the plugin was stopped is found when the plugin starts. If the file that keeps the
+webhooks cannot be written, a new webhook is refused, and a deleted one is switched off at once but
+may come back after a restart, which the reply says.
 
 ### When a message cannot be delivered
 
@@ -591,10 +607,13 @@ exception is a message the receiver goes on failing while it takes others: after
 and one more, about a minute later, the others go on without it.
 
 A message larger than the webhook's size limit, or one that cannot be put into a request, is not
-sent and holds up no other. The Event Log and `webhook_list` say so.
+sent and holds up no other. The Event Log and `webhook_list` say so, and when none of the last few
+could be sent `webhook_list` says that the webhook is on but not sending.
 
 Any other 4xx answer, a redirect, or an address the firewall blocks is a refusal. That message is
-not sent again.
+not sent again. There is one exception: a name that now leads to a private or reserved address,
+which it did not when you made the webhook. A router answers so for every name while the internet
+is down. Nothing is sent to that address, and the message is held as for no connection.
 
 Five failed messages in a row switch the webhook off, and the Event Log says so once:
 
@@ -608,7 +627,8 @@ Five failed messages in a row switch the webhook off, and the Event Log says so 
   what a waiting webhook holds without waiting for the next trial.
 
 `webhook_list` and **Print Event Webhook Subscriptions** say how each webhook is: working, waiting
-to try again and at what time, or switched off and why. Held messages live in memory, so a plugin
+to try again and at what time, or switched off and why. They also say when one cannot fire as
+things are, for example because its device has no state of that name now. Held messages live in memory only, never in a file, so a plugin
 restart or **Reload** loses them, with a line in the Event Log saying how many. Once the receiver
 has answered with a status, that is the answer: a reply that is slow to finish never makes the
 plugin send twice. The webhooks take turns, so a receiver that does not answer holds up the others

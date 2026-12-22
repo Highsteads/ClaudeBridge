@@ -28,7 +28,7 @@ Everything goes through Indigo's own web server, behind the access key Indigo al
 | Install the plugin and connect Claude | [Getting started](getting-started.md) |
 | Know what Claude can see and do in your house | [What it does](what-it-does.md) |
 | See how a real session with Claude goes | [Working with Claude](working-with-claude.md) |
-| Understand what the plugin is doing behind the scenes | [How it works](how-it-works.md) |
+| Know how the plugin works | [How it works](how-it-works.md) |
 | Use the Claude Bridge device or run a trigger from Claude | [The device and the trigger](devices-and-triggers.md) |
 | Know what every setting does | [Settings](configuration.md) |
 | Know what each item in the Plugins menu does | [The plugin menu](plugin-menu.md) |

@@ -165,7 +165,7 @@ def test_the_name_and_source_of_a_fired_event_are_one_short_line(caplog, monkeyp
     module = load_plugin_module()
     plugin = object.__new__(module.Plugin)
     plugin.logger = logging.getLogger("test-fired-event")
-    plugin.event_triggers = {n: SimpleNamespace(id=n, pluginTypeId="claudeEvent")
+    plugin.event_triggers = {n: SimpleNamespace(id=n, name="Alert", pluginTypeId="claudeEvent")
                              for n in range(triggers)}
     sent = []
     monkeypatch.setattr(module.indigo, "trigger", SimpleNamespace(

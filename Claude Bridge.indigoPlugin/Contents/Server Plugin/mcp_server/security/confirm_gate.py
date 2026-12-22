@@ -55,6 +55,7 @@ except ImportError:          # the test suite installs a stub
     indigo = None
 
 from .. import runtime_config
+from ..common.broadcast_reach import reaches
 from ..common.id_text import ids_in as _ids_in
 from ..common.id_text import typed_id
 from ..common import names as object_names
@@ -863,25 +864,11 @@ def _resolve_copy_source(out: Dict[str, Any], arg: str, value: Any) -> Target:
 
 # ── Which calls are held ────────────────────────────────────────────────────
 
-# Device classes each broadcast reaches (Indigo's docs: allLightsOn/Off reach
-# dimmable devices, allOff dimmable and relay devices, native ones only).
-# A class not named in _KNOWN_CLASSES is counted in, so an unfamiliar one
-# fails closed.
-_BROADCAST_CLASSES = {"lights_on": {"DimmerDevice"}, "lights_off": {"DimmerDevice"},
-                      "all_off": {"DimmerDevice", "RelayDevice"}}
-_KNOWN_CLASSES = {"DimmerDevice", "RelayDevice", "SensorDevice", "ThermostatDevice",
-                  "SpeedControlDevice", "SprinklerDevice", "MultiIODevice"}
-
-
 def _broadcast_reach(action: Any, listed: Set[int]) -> List[str]:
     """The gated devices a native broadcast would switch, as 'name (reason)'."""
-    reach = _BROADCAST_CLASSES.get(action, _KNOWN_CLASSES)
     found = []
     for dev in indigo.devices:
-        if getattr(dev, "pluginId", "") or not getattr(dev, "enabled", True):
-            continue
-        cls = type(dev).__name__
-        if cls in _KNOWN_CLASSES and cls not in reach:
+        if not getattr(dev, "enabled", True) or not reaches(dev, action, holding=True):
             continue
         why = device_reason(dev, listed)
         if why:

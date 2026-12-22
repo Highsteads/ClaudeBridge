@@ -33,7 +33,9 @@ def _plugin(existing=(_DEVICE,)):
     allow = Allowlist.from_entries(["8.8.8.8"])
     handler = WebhookHandler(manager, allowlist_provider=lambda: allow,
                              enabled_provider=lambda: True, logger=_LOG,
-                             entity_exists=lambda kind, eid: eid in existing)
+                             entity_reader=lambda kind, eid: (
+                                 {"id": eid, "name": "Porch", "onState": False, "states": {}}
+                                 if eid in existing else None))
     return SimpleNamespace(webhook_handler=handler), manager
 
 
@@ -74,7 +76,7 @@ def test_a_refusal_never_carries_a_known_secret(tmp_path):
     reply = _create(tmp_path, plugin, secrets_py=f'OCTOPUS_API_KEY = "{secret}"\n',
                     conditions={secret: {"wobble": 1}})
     assert reply["success"] is False
-    assert "operator that does not exist" in reply["error"]
+    assert "is not an operator" in reply["error"]
     assert secret not in json.dumps(reply)
 
 
@@ -93,7 +95,7 @@ def test_an_unexpected_fault_still_gets_the_generic_reply(tmp_path):
 # ── 108: conditions that could never match ──────────────────────────────────
 
 @pytest.mark.parametrize("conditions,words", [
-    ({"battery": {"below": 20}}, "operator that does not exist"),
+    ({"battery": {"below": 20}}, "is not an operator"),
     ({"any_change": False}, "any_change only accepts true"),
     ({"any_change": "yes"}, "any_change only accepts true"),
 ])

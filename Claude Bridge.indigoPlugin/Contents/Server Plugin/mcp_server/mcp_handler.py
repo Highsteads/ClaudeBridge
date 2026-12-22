@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from .adapters.indigo_data_provider import IndigoDataProvider
 from .common import exec_lock
-from .common.arg_coercion import coerce_to_schema
+from .common.arg_coercion import allowed_types, coerce_to_schema
 from .common.json_encoder import safe_json_dumps, wire_json
 from .common.names import whole_id
 from .common.outcome import succeeded
@@ -50,7 +50,8 @@ from .tools.plugin_dev_tools import PluginDevToolsHandler
 from .tools.automation_detail import AutomationDetailHandler
 from .tools.automation_detail.device_control_map import DeviceControlMap
 from .adapters.indidb import IndiDbStructureStore
-from .external_tools import ExternalToolManager, manifest_fingerprint
+from .external_tools import WRITE_GATE_MESSAGE, ExternalToolManager, manifest_fingerprint
+from .common.proxy_seen import ProxySeen
 from .security.scope_manager import _shown as shown_scopes
 from .security.scope_manager import (register_dynamic_scope, required_scope_for,
                                      scopes_offering, unregister_dynamic_scopes)
@@ -122,6 +123,8 @@ class MCPHandler:
         cache_ttl_seconds:     int = 60,
         scopes_file:           Optional[str] = None,
         change_log_dir:        Optional[str] = None,
+        scopes_seen_before:    bool = False,
+        note_scopes_seen=None,
     ):
         """
         Initialize the MCP handler.
@@ -138,6 +141,10 @@ class MCPHandler:
             scopes_file: Optional path to scopes.json for per-token authorisation.
             change_log_dir: Folder for the permanent change log (3.4.0). None
                             (tests) records nothing.
+            scopes_seen_before: This house has had a scopes.json, so one that is
+                            missing means read-only, not no limits.
+            note_scopes_seen: Told True when a scopes.json is first read and
+                            False when the owner gives it up.
         """
         self.data_provider = data_provider
         self.logger = logger or logging.getLogger("Plugin")
@@ -169,6 +176,21 @@ class MCPHandler:
         self._telemetry_lock = threading.Lock()
         self._tool_error_count = 0
 
+        self.proxy_seen = ProxySeen(getattr(plugin, "pluginVersion", ""),
+                                    getattr(plugin, "writes_go_between", None))
+        self.entity_index_manager = None
+        try:
+            self._start(data_provider, rate_limit_per_minute, rate_limit_per_day,
+                        cache_ttl_seconds, scopes_file, scopes_seen_before, note_scopes_seen)
+        except Exception:
+            # Nobody is handed a half-made handler, so nobody else could stop
+            # the threads it had already started.
+            self.stop()
+            raise
+
+    def _start(self, data_provider, rate_limit_per_minute, rate_limit_per_day,
+               cache_ttl_seconds, scopes_file, scopes_seen_before, note_scopes_seen) -> None:
+        """The second half of the constructor: everything that runs or listens."""
         # ── Phase 2 hardening ─────────────────────────────────────────────
         self.rate_limiter = RateLimiter(
             per_minute=rate_limit_per_minute,
@@ -191,6 +213,8 @@ class MCPHandler:
         self.scope_manager = ScopeManager(
             scopes_file=scopes_file or "",
             logger=self.logger,
+            seen_before=scopes_seen_before,
+            note_seen=note_scopes_seen,
         )
         # In-memory entity index behind search_entities, rebuilt when it changes.
         self.entity_index_manager = EntityIndexManager(
@@ -237,8 +261,8 @@ class MCPHandler:
         except Exception as _ext_e:
             self.logger.error(f"\t❌ Plugin-provided tool scan failed: {_ext_e}")
 
-        self.logger.info(f"\t🚀 Claude Bridge ready ({len(self._tools)} tools, {len(self._resources)} resources)")
-        self.logger.info("\t🌐 Endpoint: /message/com.clives.indigoplugin.claudebridge/mcp/")
+        self.logger.debug(f"\t🚀 Claude Bridge ready ({len(self._tools)} tools, {len(self._resources)} resources)")
+        self.logger.debug("\t🌐 Endpoint: /message/com.clives.indigoplugin.claudebridge/mcp/")
         
     def _init_handlers(self):
         """Initialize all handler instances."""
@@ -333,6 +357,8 @@ class MCPHandler:
             db_path_supplier=self._get_db_file_path,
             logger=self.logger,
         )
+        self.schedule_control_handler.structure_store = self.indidb_store
+        self.audit_handler.structure_store = self.indidb_store
         self.automation_detail_handler = AutomationDetailHandler(
             data_provider=self.data_provider,
             structure_store=self.indidb_store,
@@ -350,6 +376,8 @@ class MCPHandler:
             column_reader=lambda did: self.plugin_dev_tools_handler.device_history(
                 did, list_columns=True),
             change_log_reader=getattr(getattr(self, "change_log", None), "read", None),
+            variable_history_reader=lambda vid, hours, seconds=None: (
+                self.plugin_dev_tools_handler.variable_rows(vid, hours, seconds)),
             logger=self.logger,
         )
 
@@ -543,11 +571,13 @@ class MCPHandler:
             "uptime_seconds":   round(now - plugin_start_time, 1) if plugin_start_time else None,
             "sessions":         session_count,
             "modern_clients":   modern_clients,
+            "go_betweens":      self.go_betweens(),
             "tools":            len(self._tools),
             "resources":        len(self._resources),
             "tool_calls": {
                 "total_in_window": len(call_log),
                 "errors_lifetime": error_count,
+                "not_valid_json_lifetime": getattr(self, "_bad_json_count", 0),
                 "per_tool":        per_tool,
                 "recent": [
                     {"name": e["name"], "duration_ms": e["duration_ms"], "ok": e["ok"],
@@ -564,6 +594,29 @@ class MCPHandler:
                            if getattr(self, "change_log", None) is not None
                            else {"running": False}),
         }
+
+    def go_betweens(self) -> list:
+        """The copies of the go-between script heard from, and which are old."""
+        seen = getattr(self, "proxy_seen", None)
+        return seen.report() if seen is not None else []
+
+    def _note_go_between(self, headers: Dict[str, str], method: str,
+                         params: Dict[str, Any]) -> None:
+        """Remember which copy of the script sent this, by the client's own
+        name. Never a reason to refuse or fail a request."""
+        seen = getattr(self, "proxy_seen", None)
+        if seen is None:
+            return
+        try:
+            info = (params.get("clientInfo") if method == "initialize"
+                    else (era.request_meta(params) or {}).get(era.META_CLIENT_INFO))
+            if not isinstance(info, dict):
+                with self._sessions_lock:
+                    session = self._sessions.get(headers.get("mcp-session-id")) or {}
+                info = session.get("client_info") or {}
+            seen.note(headers, self._extract_bearer(headers), str(info.get("name") or ""))
+        except Exception as exc:                               # noqa: BLE001
+            self.logger.debug(f"Could not note the go-between's version: {exc}")
 
     def _rate_limit_report(self) -> Dict[str, Any]:
         """The limits as they are actually applied. Configure's two figures are
@@ -667,7 +720,11 @@ class MCPHandler:
         try:
             payload = json.loads(body) if body else None
         except Exception as e:
-            self.logger.error(f"Failed to parse JSON body: {e}")
+            # A client's slip, not a fault here: it is answered, and counted in
+            # Plugin Health, and the event log is left alone.
+            self.logger.debug(f"A request was not valid JSON: {type(e).__name__}")
+            with self._telemetry_lock:
+                self._bad_json_count = getattr(self, "_bad_json_count", 0) + 1
             return self._json_response(
                 self._json_error(None, -32700, "Parse error"),
                 status=200
@@ -866,6 +923,8 @@ class MCPHandler:
             # JSON-RPC) used to reach params.get() and come back as -32603
             # with a traceback in the log.
             return self._json_error(msg_id, -32602, "Invalid params: params must be a JSON object")
+
+        self._note_go_between(headers, method, params)
 
         # Log incoming request at INFO level (concise)
         session_id = headers.get("mcp-session-id", "")
@@ -1544,6 +1603,17 @@ class MCPHandler:
             if why:
                 return self._refuse_arguments(msg_id, bearer, tool_name, tool_args, why)
 
+        # ── A provider's write tool with provider writes switched off ────
+        # Before the delete gate and the confirm step: both would put a person
+        # to a question whose answer could change nothing.
+        external = spec is None and bool(self._tools[tool_name].get("external_provider"))
+        external_write = external and bool(self._tools[tool_name].get("write"))
+        if external_write and not self._external_writes_allowed():
+            self._log_change(bearer, tool_name, tool_args, "refused", error=WRITE_GATE_MESSAGE)
+            return self._tool_result(msg_id, tool_name, safe_json_dumps({
+                "success": False, "provider": self._tools[tool_name]["external_provider"],
+                "error": WRITE_GATE_MESSAGE}), is_error=True)
+
         # ── Null arguments mean "not given" ──────────────────────────────
         # A JSON null reached the tool as Python None and beat the default:
         # set_enabled(enabled=null) disabled a trigger, and
@@ -1555,12 +1625,16 @@ class MCPHandler:
         required = set(schema.get("required") or [])
         props    = schema.get("properties") or {}
         sent_names = list(tool_args)
-        null_required = sorted(k for k, v in tool_args.items() if v is None and k in required)
+        # One whose schema names null as a value it takes is kept: there it is
+        # an answer ("no limit"), not a gap.
+        nulls = {k for k, v in tool_args.items()
+                 if v is None and "null" not in allowed_types(props.get(k))}
+        null_required = sorted(nulls & required)
         if null_required:
             return self._refuse_arguments(
                 msg_id, bearer, tool_name, tool_args,
                 f"Required argument(s) for {tool_name} cannot be null: {', '.join(null_required)}")
-        tool_args = {k: v for k, v in tool_args.items() if v is not None}
+        tool_args = {k: v for k, v in tool_args.items() if k not in nulls}
 
         # ── Irreversible-delete gate ─────────────────────────────────────
         # Sits AFTER the scope check and is independent of it. Admin scope
@@ -1582,7 +1656,8 @@ class MCPHandler:
             # after. Never raises.
             return self._json_error(msg_id, -32099,
                                     str(dd) + delete_effects.refusal_note(tool_name, tool_args))
-        if (spec is not None and spec.gated) or (spec is None and delete_gate.is_gated(tool_name)):
+        gated = delete_gate.is_gated(tool_name, tool_args)
+        if (spec is not None and spec.gated) or gated:
             # Consumed by the gate above. The handlers are called with
             # **tool_args and none of them takes a `confirm` parameter, so it
             # has to come out here or every gated delete TypeErrors.
@@ -1699,7 +1774,10 @@ class MCPHandler:
                 detail = {"reason": f"the plugin that provides it ({provider}) asks for every "
                                     f"call to be confirmed", "action": tool_name}
         if detail:
-            token = self._confirm_store().issue(bearer, tool_name, tool_args)
+            # A confirmed call passes every check again, the delete gate too, so
+            # it needs the confirm=true that gate has already been shown.
+            token = self._confirm_store().issue(
+                bearer, tool_name, {**tool_args, "confirm": True} if gated else tool_args)
             self._log_change(bearer, tool_name, tool_args, "awaiting confirmation")
             return self._tool_result(
                 msg_id, tool_name,
@@ -1824,6 +1902,10 @@ class MCPHandler:
                                      f"Tool '{tool_name}' execution failed: {detail}",
                                      is_error=True)
         finally:
+            # What another plugin's tool changed is not known, nor whether one
+            # that failed changed something first, so no cached read is kept.
+            if external_write:
+                self.tool_cache.clear()
             duration_ms = int((time.time() - start) * 1000)
             # deque(maxlen) self-trims; append is atomic but lock anyway so the
             # health snapshot never reads a torn list.
@@ -2358,8 +2440,10 @@ class MCPHandler:
         removed   = sorted(set(old_names) - set(entries))
         if entries:
             prefixes = ", ".join(sorted({m.prefix for m in self.external_tools.manifests}))
-            self.logger.info(f"\t🔌 Plugin-provided tools: {len(entries)} from "
-                             f"{len(providers)} provider(s) — {prefixes}")
+            # News after a change; at start, one more line nobody needs.
+            say = self.logger.info if old_names else self.logger.debug
+            say(f"\t🔌 Plugin-provided tools: {len(entries)} from "
+                f"{len(providers)} provider(s) — {prefixes}")
         elif old_names:
             self.logger.info("\t🔌 Plugin-provided tools: none — the last provider has gone")
         else:

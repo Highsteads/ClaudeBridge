@@ -13,12 +13,12 @@
 
 import json
 import logging
+import time
 from types import SimpleNamespace
 
 from conftest import dispatch_tool
 from mcp_server.security.egress_guard import Allowlist
 from mcp_server.tools.webhooks.webhook_handler import WebhookHandler
-from mcp_server.webhooks import dwell_timer
 from mcp_server.webhooks.subscription_manager import SubscriptionManager
 from mcp_server.webhooks.subscription_model import MAX_DWELL_SECONDS, Subscription
 from mcp_server.webhooks.subscription_store import SubscriptionStore
@@ -38,20 +38,7 @@ def _store_file(tmp_path, dwell):
     return path
 
 
-def test_a_stored_dwell_over_the_limit_keeps_working(tmp_path, monkeypatch):
-    armed = []
-
-    class _Timer:
-        def __init__(self, seconds, fn):
-            armed.append(seconds)
-            self.daemon = True
-
-        def start(self):
-            pass
-
-        def cancel(self):
-            pass
-    monkeypatch.setattr(dwell_timer.threading, "Timer", _Timer)
+def test_a_stored_dwell_over_the_limit_keeps_working(tmp_path):
     path = _store_file(tmp_path, THIRTY_DAYS)
     store = SubscriptionStore(str(path), logger=_LOG)
     manager = SubscriptionManager(logger=_LOG, store=store, dispatch_callback=lambda s, e: None)
@@ -62,7 +49,10 @@ def test_a_stored_dwell_over_the_limit_keeps_working(tmp_path, monkeypatch):
 
     manager.evaluate_device_change({"id": _DEVICE, "name": "P", "onState": False, "states": {}},
                                    {"id": _DEVICE, "name": "P", "onState": True, "states": {}})
-    assert armed == [THIRTY_DAYS]
+    dwell = manager._dwell
+    assert dwell.pending() == 1
+    assert dwell.run_due(time.monotonic() + THIRTY_DAYS - 60) == 0
+    assert dwell.run_due(time.monotonic() + THIRTY_DAYS + 1) == 1
 
     manager.save()
     saved = json.loads(path.read_text(encoding="utf-8"))["subscriptions"][0]
@@ -77,7 +67,7 @@ def test_its_list_row_says_why(tmp_path):
     allow = Allowlist.from_entries(["8.8.8.8"])
     handler = WebhookHandler(manager, allowlist_provider=lambda: allow,
                              enabled_provider=lambda: True, logger=_LOG,
-                             entity_exists=lambda kind, eid: True)
+                             entity_reader=lambda kind, eid: {"id": eid})
     listed = dispatch_tool(tmp_path, "webhook_list", {},
                            plugin=SimpleNamespace(webhook_handler=handler))
     row = json.dumps(listed)

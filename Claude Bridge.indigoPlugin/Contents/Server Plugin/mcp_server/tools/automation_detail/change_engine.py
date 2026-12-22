@@ -41,18 +41,22 @@ import logging
 import math
 import os
 import re
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from ...adapters.indidb import schema
+from ...adapters.indidb.store import unread_warning
 from ...common import text_filter
+from ...common.broadcast_reach import is_native
 from ...common.id_text import holds_id, ids_in
 from ...common.indigo_plain import to_plain
-from ...common.script_refs import iter_script_files, unread_note
+from ...common.script_effects import ACTS, READS, TELLING_LETTERS, read_script
+from ...common.script_refs import quoted_name_re, unread_note
 from ..log_query.log_query_handler import scan_problem
 from ..plugin_dev_tools.history_masking import is_secret_column, may_hold_a_code
 from . import change_words as words
 from . import detail_renderer
 from .history_reads import HistoryReads
+from .script_map import Run
 
 _log = logging.getLogger("Plugin")
 
@@ -83,7 +87,13 @@ RAMP_SECONDS = 15.0
 REPORT_SECONDS = 60.0
 MAX_PLUGIN_LINES = 50000
 MAX_COMMAND_LINES = 100000
-MAX_WATCHED_SOURCES = 12
+MAX_WATCHED_SOURCES = 40
+# Of the automations that run the script which wrote a line, one whose trigger's
+# condition was met this close before the line is taken for the one that ran it.
+RUNNER_SECONDS = 5.0
+RUNNER_TIE_SECONDS = 1.5
+# Another plugin's line that says it did this counts this near the change.
+CLAIM_SECONDS = 5.0
 MAX_POSSIBLE_CAUSES = 10
 
 # An automation's score: up to 1 for being close in time, plus this for what
@@ -101,9 +111,9 @@ RULED_OUT_SHARE = 0.1
 SOURCE_KINDS = {"Trigger": "trigger", "Schedule": "schedule", "Action Group": "action_group"}
 # Lines Indigo's own interfaces write, for a device no plugin owns.
 _PROTOCOL_SOURCES = {"Z-Wave", "INSTEON", "Insteon", "X10"}
-_INDIGOS = "com.perceptiveautomation."      # its Z-Wave devices belong to a plugin of its own
 
-_ROLES = {"action step": "acts_on", "embedded script": "script_reference",
+_DECODED = ("action step", "house-wide step")
+_ROLES = {**dict.fromkeys(_DECODED, "acts_on"), "embedded script": "script_reference",
           "plugin action setting": "plugin_config_reference", "linked script": "linked_script"}
 _LINK_WORDS = {
     "script_reference": "the device id appears in this automation's embedded script",
@@ -163,6 +173,28 @@ class Step(NamedTuple):
     level: Optional[float] = None
 
 
+class Writer(NamedTuple):
+    """A script that can have written a line: a file, or an automation's own.
+    letters is how many of the line's are the script's own fixed ones."""
+    letters: int
+    source: str
+    file: Optional[str] = None
+    kind: Optional[str] = None
+    id: Optional[int] = None
+
+
+class Runner(NamedTuple):
+    """An automation that runs a script. waits are the seconds its steps wait
+    before the script begins, none when that is not known; pause is the most
+    that the script itself waits before it logs; doubt says why it may run
+    another file."""
+    kind: str
+    id: int
+    waits: Tuple[float, ...] = (0.0,)
+    pause: float = 0.0
+    doubt: str = ""
+
+
 class Fit(NamedTuple):
     verdict: str                  # fits, opposite, later, nothing
     lag: float = 0.0
@@ -170,6 +202,7 @@ class Fit(NamedTuple):
 
 
 _HISTORY = "SQL Logger history"
+_STAMP = re.compile(r"^\s*\[[\d:.\s-]+\]\s*")
 
 
 def _heading(change: Change) -> Optional[str]:
@@ -224,6 +257,10 @@ def _number(value: Any) -> Optional[float]:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _things(count: int, what: str) -> str:
+    return f"{count} {what}{'' if count == 1 else 's'}" if count else ""
 
 
 def _line_naming(message: str, names_it: Callable[[str], bool]) -> str:
@@ -315,11 +352,13 @@ class DeviceInquiry:
         self._short_histories: set = set()
         self._unread_histories: set = set()
         self._used: Dict[Any, List[Tuple[Change, Optional[Step]]]] = {}
-        self._script_texts: Optional[Dict[str, str]] = None
+        self._due_times: Dict[Tuple[str, int], Any] = {}
+        self._written_by: Dict[Tuple[Any, ...], List[Writer]] = {}
         self._explained: List[Change] = []
         self._own_words: List[str] = []
         self._steps_read: Dict[int, List[Step]] = {}
         self._plugin_lines: List[Tuple[Any, ...]] = []
+        self._claims: List[Tuple[Any, ...]] = []        # of another plugin, that it did this
         # What Indigo's own interfaces sent, newest first: the time as logged,
         # the interface, and the line where it names this device.
         self._sent: List[Tuple[str, str, Optional[str]]] = []
@@ -327,7 +366,13 @@ class DeviceInquiry:
         self.freshness = control_map.store.freshness() or {}
         self.checked = bool(self.freshness.get("available"))
         unread_scripts: List[str] = []
-        self.controls = (control_map._controllers(device_id, unread_scripts)
+        self._scripts = None
+        if device_id:
+            try:
+                self._scripts = control_map.script_map()
+            except Exception as exc:
+                _log.debug(f"Script files could not be read: {exc}")
+        self.controls = (control_map._controllers(device_id, unread_scripts, self._scripts)
                          if device_id else [])
         if unread_scripts:
             self.notes.append(unread_note(unread_scripts))
@@ -335,7 +380,9 @@ class DeviceInquiry:
                        if device_id else [])
         # One that is switched off cannot have run.
         off = {(c["entity_type"], c["id"]) for c in self.controls if c.get("enabled") is False}
-        self.hidden = [h for h in self.hidden if (h["entity_type"], h["id"]) not in off]
+        # Nor can one whose steps only look at the device have changed it.
+        able = {(c["entity_type"], c["id"]) for c in self.controls if self._steps(c)}
+        self.hidden = [h for h in self.hidden if (h["entity_type"], h["id"]) in able - off]
         self._hidden_ids = {(h["entity_type"], h["id"]) for h in self.hidden}
         self._reactors = self._automations_watching_it() if device_id else {}
         self._names: Dict[Tuple[str, str], List[int]] = {}
@@ -359,6 +406,7 @@ class DeviceInquiry:
         other devices that contain its name ("Hall Lamp Plug")."""
         self.device, longer, lower = None, set(), self.name.lower()
         self._device_names = set()
+        self._on_off: Set[int] = set()          # the devices with an on/off state
         try:
             devices = list(self.map.devices_provider() or [])
         except Exception as exc:
@@ -368,6 +416,8 @@ class DeviceInquiry:
             try:
                 other = str(getattr(dev, "name", "") or "").lower()
                 self._device_names.add(other)
+                if "onOffState" in (getattr(dev, "states", None) or {}):
+                    self._on_off.add(dev.id)
                 if self.device_id is not None and dev.id == self.device_id:
                     self.device = dev
                 elif lower in other and other != lower:
@@ -425,7 +475,7 @@ class DeviceInquiry:
 
     @staticmethod
     def _is_script(source: str) -> bool:
-        return source.startswith("Script") and "error" not in source.lower()
+        return source == "Script"
 
     def _useful(self, entry: Dict[str, Any]) -> bool:
         source, message = str(entry.get("TypeStr", "")), str(entry.get("Message", ""))
@@ -439,6 +489,10 @@ class DeviceInquiry:
                 (self._is_script(source) or source == self.own_source)
                 and self._names_it(message)):
             return True
+        if self._own_word(source, message):
+            ts = self._time_of(entry)
+            if ts is not None and len(self._claims) < MAX_PLUGIN_LINES:
+                self._claims.append((ts, source, message[:400]))
         if source in self._holders:
             # Kept apart: a chatty plugin must not push the lines that matter
             # out of the read. The log is read newest first, so when there are
@@ -447,6 +501,15 @@ class DeviceInquiry:
             if ts is not None and len(self._plugin_lines) < MAX_PLUGIN_LINES:
                 self._plugin_lines.append((ts, source, message[:200]))
         return False
+
+    def _own_word(self, source: str, message: str) -> bool:
+        """Is this another plugin saying what it did to the device?"""
+        return (self._maker_known and self.name.lower() in message.lower()
+                and source not in _PROTOCOL_SOURCES and source != self.own_source
+                and not self._is_script(source)
+                and not any(w in source.lower() for w in ("error", "warning", "debug"))
+                and self._names_it(message)
+                and words.done_to(_line_naming(message, self._names_it), self.name) is not None)
 
     def _keep_command(self, entry: Dict[str, Any], source: str, message: str) -> None:
         """A command to this device, or to a scene, a group or the whole house,
@@ -461,7 +524,7 @@ class DeviceInquiry:
         """Did the device report this with no command from Indigo before it?"""
         if (change.source not in _PROTOCOL_SOURCES or not words.is_report(change.line)
                 or self.device is None or self.log_unread
-                or not (self.own_plugin or _INDIGOS).startswith(_INDIGOS)):
+                or not is_native(self.own_plugin)):
             return False
         since = change.ts - datetime.timedelta(seconds=REPORT_SECONDS)
         if since < self.start - datetime.timedelta(seconds=self.lookback):
@@ -485,7 +548,7 @@ class DeviceInquiry:
         """Another plugin's line about this device."""
         source = str(entry.get("TypeStr", ""))
         return (source not in SOURCE_KINDS and source not in _PROTOCOL_SOURCES
-                and source != self.own_source and not source.startswith("Script")
+                and source != self.own_source and not self._is_script(source)
                 and self._names_it_quoted(str(entry.get("Message", ""))))
 
     @staticmethod
@@ -517,6 +580,7 @@ class DeviceInquiry:
                         and self._names_it(str(e.get("Message", "")))]
         notices = [(ts, str(e.get("TypeStr", "")), str(e.get("Message", ""))[:200])
                    for ts, e in stamped if self._maker_known and self._is_notice(e)]
+        self._claims.sort(key=lambda claim: claim[0])
         self._plugin_lines = sorted([*self._plugin_lines, *notices])
 
     # ── The changes ──────────────────────────────────────────────────────────
@@ -633,11 +697,15 @@ class DeviceInquiry:
         """A device's stored history back to the start of the time searched.
         All the reads of one inquiry share one time budget. The hours are
         worked out once, so that no read is made twice with one hour more."""
+        self._open_histories()
+        return self._history.read(device_id, self._history_hours, columns)
+
+    def _open_histories(self) -> None:
         if self._history is None:
-            self._history = HistoryReads(self.map.history_reader)
+            self._history = HistoryReads(self.map.history_reader,
+                                         variables=self.map.variable_history_reader)
             back = datetime.datetime.now() - self.start
             self._history_hours = max(1, math.ceil(round(_seconds(back)) / 3600))
-        return self._history.read(device_id, self._history_hours, columns)
 
     @staticmethod
     def _holds_values(reply: Dict[str, Any], columns: Iterable[str]) -> bool:
@@ -740,22 +808,22 @@ class DeviceInquiry:
                  or words.word_direction(str(control.get("name"))))
         chain = [a["id"] for a in control.get("via_action_groups") or []]
         holders = [(control["entity_type"], control["id"])] + [("action_group", a) for a in chain]
-        waits = {0.0}
-        for (kind, ident), (_, group) in zip(holders, holders[1:]):
-            waits = {w + _delay(s) for w in waits for s in self._raw_steps(kind, ident)
-                     if s.get("Class") == schema.ACTION_CLASS_EXEC_GROUP
-                     and s.get("ActionGroupID") == group} or waits
+        waits = self._waits_through(holders) or {0.0}
         found: List[Step] = []
+        read = False
         for step in self._raw_steps(*holders[-1]):
             kind, source = step.get("Class"), None
-            if how == "action step":
-                if step.get("DeviceID") == self.device_id:
+            if how in _DECODED:
+                if (step.get("DeviceID") == self.device_id if how == "action step" else
+                        kind == schema.ACTION_CLASS_DEVICE
+                        and step.get("DeviceAction") in schema.HOUSE_WIDE_ACTIONS):
                     found += [s._replace(offset=s.offset + w) for w in waits
                               for s in _decoded_step(step, _delay(step))]
                 continue
             if how == "embedded script" and kind == schema.ACTION_CLASS_SCRIPT:
                 source = str(step.get("ScriptSource") or "")
-                if not holds_id(source, self.device_id) and self.name not in source:
+                if not holds_id(source, self.device_id) and self.name not in source \
+                        and self.name not in re.sub(r"\\(['\"])", r"\1", source):
                     continue
             elif how == "linked script" and kind == schema.ACTION_CLASS_SCRIPT:
                 wanted = script.rsplit("/", 1)[-1].lower()
@@ -766,10 +834,32 @@ class DeviceInquiry:
                 source = self._script_text(script, path)
             elif not (how == "plugin action setting" and kind == schema.ACTION_CLASS_PLUGIN):
                 continue
-            found += [self._guessed_step(source, named, w + _delay(step)) for w in waits]
-        if not found and how != "action step":
+            read = True
+            found += [s for w in waits
+                      for s in self._script_steps(source, named, w + _delay(step))]
+        if not read and how not in _DECODED:
             found.append(self._guessed_step(None, named, 0.0))
         return found
+
+    def _waits_through(self, holders: List[Tuple[str, int]]) -> Set[float]:
+        """The seconds until the last of these begins, each run by the one
+        before it. Empty when a step on the way was not found."""
+        waits = {0.0}
+        for (kind, ident), (_, group) in zip(holders, holders[1:]):
+            waits = {w + _delay(s) for w in waits for s in self._raw_steps(kind, ident)
+                     if s.get("Class") == schema.ACTION_CLASS_EXEC_GROUP
+                     and s.get("ActionGroupID") == group}
+        return waits
+
+    def _script_steps(self, source: Optional[str], named: Optional[str],
+                      offset: float) -> List[Step]:
+        """What a script does to this device, and not what else is in it. An
+        empty list for one that only looks at the device."""
+        reading = read_script(source) if source else None
+        effect = reading.effect_on(self.device_id, self.name) if reading else None
+        if effect is None or effect.verdict not in (ACTS, READS):
+            return [self._guessed_step(source, named, offset)]
+        return [Step(effect.direction, None, offset)] if effect.verdict == ACTS else []
 
     @staticmethod
     def _guessed_step(source: Optional[str], named: Optional[str], offset: float) -> Step:
@@ -785,22 +875,12 @@ class DeviceInquiry:
         """The source of a script file that names the device, or None when the
         file the automation runs is not in the folders that were searched (one
         of the same name may be)."""
-        if self._script_texts is None:
-            self._script_folders: List[str] = []
-            try:
-                dirs = list(self.map.script_dirs_provider() or [])
-                wanted = {str(c.get("script")) for c in self.controls if c.get("script")}
-                self._script_texts = {name: text for name, text in iter_script_files(dirs)
-                                      if name in wanted}
-                self._script_folders = [os.path.basename(os.path.normpath(d)).lower()
-                                        for d in dirs]
-            except Exception as exc:
-                _log.debug(f"Script files could not be read: {exc}")
-                self._script_texts = {}
+        if self._scripts is None:
+            return None
         folder = os.path.basename(os.path.dirname(os.path.normpath(linked))).lower()
         # No folder: a script that opens "X.py" through a folder kept in a name.
-        found = not folder or folder in self._script_folders
-        return self._script_texts.get(script) if found else None
+        found = not folder or folder in self._scripts.folders
+        return self._scripts.files.get(script) if found else None
 
     def _raw_steps(self, kind: str, ident: int) -> List[Dict[str, Any]]:
         record = self.map._record(kind, ident)
@@ -952,7 +1032,7 @@ class DeviceInquiry:
                 found = self._fit(control, ts, change, delayed)
                 chain = control.get("via_action_groups") or []
                 weight = HEURISTIC_SCORE
-                if control["how"] == "action step":
+                if control["how"] in _DECODED:
                     sure = found.step is None or found.step.sure
                     weight = ((STRUCTURAL_SCORE if sure else PLUGIN_STEP_SCORE)
                               * CHAIN_DECAY ** len(chain))
@@ -963,7 +1043,7 @@ class DeviceInquiry:
             (_, linked, fit), best = max(rated, key=lambda r: r[0][:2])
             score += linked
             self._describe_link(out, best)
-            if best["how"] != "action step":
+            if best["how"] not in _DECODED:
                 out["confidence"] = "heuristic"
             if fit.verdict == "fits" and not fit.step.sure and fit.step.direction is None:
                 evidence.append("what it does to the device cannot be seen from here"
@@ -1137,10 +1217,14 @@ class DeviceInquiry:
                     f"ran the script {wanted}, which names it")
         if tool == "execute_indigo_python":
             source = str(args.get("code") or "")
-            if not holds_id(source, self.device_id) and f'"{self.name}"' not in source:
+            if not holds_id(source, self.device_id) \
+                    and not quoted_name_re(self.name).search(source):
                 return [], ""
-            way = words.code_direction(source)
-            if way in (None, "either"):
+            steps = self._script_steps(source, None, 0.0)
+            if not steps:
+                return [], ""               # it only looked at the device
+            way = steps[0].direction
+            if way is None:
                 return [Step(None, None, 0.0)], "ran code that names it"
             return [Step(way, None, 0.0, sure=True)], "ran code that names the device"
         if str(args.get("device", args.get("device_id"))) != str(self.device_id):
@@ -1236,33 +1320,13 @@ class DeviceInquiry:
         named in a plugin event's settings (a group, for example). A device
         whose state the settings only quote is not watched, and ids_in leaves
         it out."""
-        from .device_control_map import _any_value, state_event_matcher
         out: List[Dict[str, Any]] = []
         for control in self.controls:
-            if control["entity_type"] != "trigger" or not self._is_live_hidden(control):
-                continue
-            record = self.map._record("trigger", control["id"])
-            if not isinstance(record, dict):
-                continue
-            ids: List[int] = []
-            # A plugin event does not say which state it fires on, so the
-            # watched devices' on/off state stands in for it.
-            column, accept = "onoffstate", _any_value
-            if record.get("Class") == 501 and isinstance(record.get("DeviceID"), int):
-                ids.append(record["DeviceID"])
-                column = str(record.get("DeviceStateSelector") or "onOffState").lower()
-                accept = state_event_matcher(record.get("DeviceStateChange"),
-                                             record.get("DeviceStateValue"))
-            elif record.get("Class") == 598:
-                ids.extend(i for i in dict.fromkeys(ids_in(record.get("MetaProps")))
-                           if self.detail._lookup_name("device", i) is not None)
-            for watched in ids:
-                if watched != self.device_id:
-                    out.append({"control": control, "device_id": watched,
-                                "device": self.detail._display_name("device", watched),
-                                "column": column, "accept": accept})
+            if control["entity_type"] == "trigger" and self._is_live_hidden(control):
+                out += [{"control": control, **watch} for watch in self._watches(control["id"])
+                        if (watch["kind"], watch["id"]) != ("device", self.device_id)]
         if len(out) > MAX_WATCHED_SOURCES:
-            self.notes.append(f"Hidden triggers watch {len(out)} devices between them; only the "
+            self.notes.append(f"Hidden triggers watch {len(out)} things between them; only the "
                               f"first {MAX_WATCHED_SOURCES} were compared with the changes, so "
                               f"a change one of the others caused may have no cause shown.")
         return out[:MAX_WATCHED_SOURCES]
@@ -1270,22 +1334,81 @@ class DeviceInquiry:
     def _is_live_hidden(self, control: Dict[str, Any]) -> bool:
         return (control["entity_type"], control["id"]) in self._hidden_ids
 
+    def _watches(self, trigger_id: int) -> List[Dict[str, Any]]:
+        """What one trigger fires on, each with the state it looks at and which
+        values of it count."""
+        from .device_control_map import _any_value, state_event_matcher
+        record = self.map._record("trigger", trigger_id)
+        if not isinstance(record, dict):
+            return []
+        # A plugin event does not say which state it fires on. The on/off
+        # state of the watched device stands in for it, or for one with none
+        # (a timer, a button, a group of sensors) any state at all: "ts".
+        found, column, accept, crossing = [], "onoffstate", _any_value, False
+        code = record.get("DeviceStateChange")
+        if record.get("Class") == 501 and isinstance(record.get("DeviceID"), int):
+            found = [("device", record["DeviceID"])]
+            column = str(record.get("DeviceStateSelector") or "onOffState").lower()
+            accept = state_event_matcher(code, record.get("DeviceStateValue"))
+        elif record.get("Class") == 502 and isinstance(record.get("VarID"), int):
+            code = record.get("VarChange")
+            code = code + 110 if isinstance(code, int) else None
+            found, column = [("variable", record["VarID"])], "value"
+            accept = state_event_matcher(code, record.get("VarValue"))
+        elif record.get("Class") == 598:
+            code = None
+            found = [("device", i) for i in dict.fromkeys(ids_in(record.get("MetaProps")))
+                     if self.detail._lookup_name("device", i) is not None]
+        crossing = isinstance(code, int) and 110 <= code <= 115
+        return [{"kind": kind, "id": ident, "device": self.detail._display_name(kind, ident),
+                 "column": "ts" if record.get("Class") == 598 and self._known_without_on_off(ident)
+                 else column,
+                 "accept": accept, "crossing": crossing} for kind, ident in found]
+
+    def _known_without_on_off(self, device_id: int) -> bool:
+        return bool(self._on_off) and device_id not in self._on_off
+
     def _watched_times(self, watcher: Dict[str, Any]) -> List[datetime.datetime]:
-        """When a watched device changed the way its trigger fires on. Only
+        """When what is watched changed the way its trigger fires on. Only
         rows where that one state was written with a value the trigger
-        accepts: a lux or battery report is not its event."""
+        accepts: a lux or battery report is not its event. One that waits for
+        a state to BECOME something fires as it does, not while it stays so."""
         if "times" not in watcher:
-            reply = self._read_history(watcher["device_id"], [watcher["column"]])
+            column = watcher["column"]
+            reply = self._watched_history(watcher)
             if reply.get("ran_out_of_time"):
                 self._unread_histories.add(watcher["device"])
             elif reply.get("success") and (reply.get("truncated") or reply.get("hours_capped")):
                 self._short_histories.add(watcher["device"])
-            watcher["times"] = [
-                ts for ts, row in words.parse_rows(reply.get("rows") if reply.get("success")
-                                                   else [])
-                if row.get(watcher["column"]) not in (None, "")
-                and watcher["accept"](row[watcher["column"]])]
+            watcher["read"] = bool(reply.get("success"))
+            before = (reply.get("value_before") or {}).get(column)
+            held = before not in (None, "") and watcher["accept"](before)
+            last = before if column != "ts" else None
+            watcher["times"] = []
+            for ts, row in words.parse_rows(reply.get("rows") if reply.get("success") else []):
+                if row.get(column) is None or (row[column] == ""
+                                               and watcher["kind"] == "device"):
+                    continue
+                if column == "ts":
+                    # One of a stream of rows, as a running timer writes,
+                    # says nothing of when its event came.
+                    if last is None or _seconds(ts - last) > RUNNER_SECONDS:
+                        watcher["times"].append(ts)
+                    last = ts
+                    continue
+                fits = watcher["accept"](row[column])
+                if fits and row[column] != last and not (held and watcher["crossing"]):
+                    watcher["times"].append(ts)
+                held, last = fits, row[column]
         return watcher["times"]
+
+    def _watched_history(self, watcher: Dict[str, Any]) -> Dict[str, Any]:
+        if self.map.history_reader is None:
+            return {"success": False}
+        if watcher["kind"] == "device":
+            return self._read_history(watcher["id"], [watcher["column"]])
+        self._open_histories()
+        return self._history.read_variable(watcher["id"], self._history_hours)
 
     def _watch_cause(self, change: Change) -> Optional[Dict[str, Any]]:
         """The hidden trigger whose watched device changed just before (or
@@ -1294,6 +1417,8 @@ class DeviceInquiry:
             return None
         found = []
         for watcher in self.watchers:
+            if watcher["column"] == "ts":
+                continue                # something changed there, and no more is known
             control, times = watcher["control"], self._watched_times(watcher)
             waits = max([s.offset for s in self._steps(control)]
                         or [0.0])
@@ -1328,7 +1453,7 @@ class DeviceInquiry:
             evidence.append("it has conditions, and whether they were met then is not known")
         cause = {"entity_type": "trigger", "id": control["id"], "name": control["name"],
                  "seconds_before_event": round(delta, 1), "evidence": evidence,
-                 "confidence": "heuristic"}
+                 "confidence": "heuristic", "_sure": fit.step.sure}
         ties = sorted({f[3]["control"]["name"] for f in found
                        if f[0] == unsure and abs(f[1] - lag) < 1} - {control["name"]})
         if ties:
@@ -1336,9 +1461,10 @@ class DeviceInquiry:
         return cause
 
     def _set_time_gap(self, control: Dict[str, Any], change: Change
-                      ) -> Optional[Tuple[float, bool]]:
+                      ) -> Optional[Tuple[float, Optional[bool]]]:
         """(seconds from when a fixed-time schedule's step was due to the
-        change, does it run every day), or None for one with no fixed time."""
+        change, does it run on that day), or None for one with no fixed time.
+        The day is None when that is not known."""
         record = self.map._record("schedule", control["id"]) \
             if control["entity_type"] == "schedule" else None
         if not isinstance(record, dict) or record.get("TimeType") != 0:
@@ -1352,16 +1478,18 @@ class DeviceInquiry:
         for step in self._steps(control):
             due = (clock % 86400) + step.offset
             gap = _seconds(change.upper - midnight) - due
-            gaps.append((gap + 43200) % 86400 - 43200)
+            gap = (gap + 43200) % 86400 - 43200
+            # Randomised by up to `spread` either side of its time.
+            gaps.append((gap if abs(gap) > spread else 0.0, gap + step.offset))
         if not gaps:
             return None
-        plain = (not spread and record.get("DateType") == 0
-                 and record.get("RepeatInterval") == 1)
-        # Randomised by up to `spread` either side of its time.
-        return min((g if abs(g) > spread else 0.0 for g in gaps), key=abs), plain
+        gap, since = min(gaps, key=lambda g: abs(g[0]))
+        day = detail_renderer.runs_on(record, (change.upper - datetime.timedelta(seconds=since)).date())
+        return gap, None if spread and day else day
 
     def _clock_cause(self, change: Change) -> Optional[Dict[str, Any]]:
-        """A hidden schedule whose every-day set time is when it changed."""
+        """A hidden schedule whose set time, on a day it runs, is when it
+        changed."""
         for control in self.controls:
             if not self._is_live_hidden(control) or not self._may_fit(control, change) \
                     or all(self._name_against(s, change) for s in self._steps(control)):
@@ -1391,8 +1519,8 @@ class DeviceInquiry:
             if not self._is_live_hidden(control) or not self._may_fit(control, change):
                 continue
             gap = self._set_time_gap(control, change)
-            if gap is not None and not -1 <= gap[0] <= self.lookback:
-                continue        # its set time is another time of day
+            if gap is not None and (gap[1] is False or not -1 <= gap[0] <= self.lookback):
+                continue        # its set time is another time of day, or another day
             found.setdefault((control["entity_type"], control["id"]), {
                 "entity_type": control["entity_type"], "id": control["id"],
                 "name": control["name"]})
@@ -1405,6 +1533,10 @@ class DeviceInquiry:
     def _script_line(self, change: Change):
         """The nearest script line before the change that names the device and
         does not say the opposite or explain an earlier change."""
+        return next(self._script_lines(change), None)
+
+    def _script_lines(self, change: Change):
+        """The same, all of them, the nearest first."""
         last = bisect.bisect_right(self.scripts, change.upper, key=lambda line: line[0])
         for index in range(last - 1, -1, -1):
             ts, entry = self.scripts[index]
@@ -1418,8 +1550,39 @@ class DeviceInquiry:
                 continue
             tells = words.is_change(said, self._own_words) and (
                 direction is not None or change.direction is None)
-            return index, ts, line[:200], tells
-        return None
+            yield index, ts, line[:200], tells
+
+    def _plugin_cause(self, change: Change) -> Optional[Dict[str, Any]]:
+        """The plugin that logged, near enough, that it did this. One that
+        sets several devices logs when it has finished."""
+        near = []
+        first = bisect.bisect_left(
+            self._claims, change.ts - datetime.timedelta(seconds=CLAIM_SECONDS),
+            key=lambda claim: claim[0])
+        for index, (ts, source, message) in enumerate(self._claims[first:], start=first):
+            before = _seconds(change.ts - ts)
+            if _seconds(ts - change.upper) > CLAIM_SECONDS:
+                break
+            line = _line_naming(message, self._names_it)
+            if words.compare_directions(words.done_to(line, self.name),
+                                        change.direction) == "same" \
+                    and not self._spent(("claim", index), change, None):
+                near.append((abs(before), before, index, source, line))
+        if not near:
+            return None
+        _, before, index, source, line = min(near)
+        self._spend(("claim", index), change)
+        cause = {"entity_type": "plugin", "name": source, "plugin_line": line[:200],
+                 "seconds_before_event": round(before, 1),
+                 "evidence": [f"{source} logged this change"], "confidence": "heuristic"}
+        writers = self._writers(line, change)
+        if len(writers) == 1 and writers[0].file and writers[0].letters >= TELLING_LETTERS \
+                and self._acts(writers[0]):
+            # A plugin that runs scripts logs their lines under its own name.
+            cause["script"] = writers[0].file
+            cause["evidence"].append(f"{writers[0].file} is the only script here that acts on "
+                                     f"the device and can write that line")
+        return cause
 
     def _nearby_plugin_line(self, change: Change) -> Optional[Dict[str, Any]]:
         """A line, just before, of a plugin whose settings hold this device."""
@@ -1458,6 +1621,10 @@ class DeviceInquiry:
                 and not self._goes_before(logged, bridge, change):
             cause = {k: v for k, v in bridge.items() if not k.startswith("_")}
         out: Dict[str, Any] = {}
+        claim = self._plugin_cause(change) if cause is None else None
+        if claim is not None and logged is not None and not logged["_sure"] \
+                and logged["seconds_before_event"] > UNREAD_SCRIPT_SECONDS:
+            logged = None               # ran long before, and only may have done it
         if cause is None and logged is not None:
             cause = {k: logged[k] for k in ("entity_type", "id", "name", "score",
                                             "seconds_before_event", "evidence",
@@ -1470,17 +1637,38 @@ class DeviceInquiry:
             if ties:
                 cause["or_possibly"] = ties
             self._spend(logged["_line"], change, logged["_step"])
+            if logged["entity_type"] == "action_group":
+                self._name_what_ran_it(cause, ranked)
+        sure = False
         if cause is None:
             cause = self._watch_cause(change) or self._clock_cause(change)
-            if cause is not None and script is not None:
+            sure = cause is not None and cause.pop("_sure", False)
+            if script is not None and script[3] and not sure \
+                    and self._writers(script[2], change):
+                # Whose script wrote the line says more than whose trigger was
+                # due: another may have been due at the same moment.
+                cause = self._script_cause(change, script, [], out) or cause
+            elif cause is not None and script is not None:
                 cause["evidence"].append(f"a script logged: {script[2]}")
                 self._spend(("script", script[0]), change)
+        if claim is not None and (cause is None or (
+                cause["entity_type"] in ("trigger", "schedule") and "score" not in cause
+                and "script_line" not in cause and not sure)):
+            cause = claim
         possible = [] if cause is not None else self.possible_causes(change)
         if cause is None and script is not None:
             cause = self._script_cause(change, script, possible, out)
         if cause is None:
             possible += [{k: c[k] for k in ("entity_type", "id", "name", "seconds_before_event")}
                          for c in linked if c["_long_ago"]]
+        if cause is not None and "script_line" not in cause \
+                and (cause is claim
+                     or cause["entity_type"] in ("trigger", "schedule", "action_group")) \
+                and (cause.get("confidence") or not logged["_sure"]):
+            hidden = {p["name"] for p in self.possible_causes(change)} - {cause["name"]}
+            also = sorted(hidden | set(cause.get("or_possibly", [])))
+            if also:
+                cause["or_possibly"] = also[:MAX_POSSIBLE_CAUSES]
         out["likely_cause"] = cause
         if cause is None and possible:
             out["possible_causes"] = possible[:MAX_POSSIBLE_CAUSES]
@@ -1507,6 +1695,29 @@ class DeviceInquiry:
                              for c in ranked]
         return out
 
+    def _name_what_ran_it(self, cause: Dict[str, Any], ranked: List[Dict[str, Any]]) -> None:
+        """An action group is how it was done. The automation that runs that
+        group and was logged at the same moment is who did it."""
+        group = cause.get("id")
+        runs_it = {(c["entity_type"], c["id"]) for c in self.controls
+                   if any(a["id"] == group for a in c.get("via_action_groups") or [])}
+        near = sorted((abs(gap), c["name"], c) for c in ranked
+                      if (c["entity_type"], c.get("id")) in runs_it
+                      for gap in [c["seconds_before_event"] - cause["seconds_before_event"]]
+                      if abs(gap) <= RUNNER_TIE_SECONDS)
+        if not near:
+            return
+        who = near[0][2]
+        through = {"id": group, "name": cause["name"]}
+        others = sorted({name for _, name, _ in near} - {who["name"]})
+        cause["evidence"].append(f"the log has {who['entity_type'].replace('_', ' ')} "
+                                 f"{who['name']}, which runs {cause['name']}, at the same moment")
+        cause.update({k: who[k] for k in ("entity_type", "id", "name", "seconds_before_event")},
+                     through_action_group=through)
+        if others:
+            cause["or_possibly"] = sorted({*others, *cause.get("or_possibly", [])}
+                                          - {who["name"]})
+
     @staticmethod
     def _device_itself(change: Change) -> Dict[str, Any]:
         evidence = [f"{change.source} logged the device's own report, and no command to the "
@@ -1519,26 +1730,316 @@ class DeviceInquiry:
                 "means": "its own switch or timer, or another controller it listens to"}
 
     def _script_cause(self, change, script, possible, out) -> Optional[Dict[str, Any]]:
-        """A script line is a cause only where a hidden automation runs a
-        script that names the device: alone, it may only read it."""
+        """What a script's own line says made the change: the script that wrote
+        it, and the automation that ran that script, as far as either can be
+        told. A line alone is no cause: its writer may only read the device."""
         index, ts, line, tells = script
-        fits = {(p["entity_type"], p["id"]) for p in possible}
-        runs = sorted({c["name"] for c in self.controls
-                       if (c["entity_type"], c["id"]) in fits and "script" in str(c["how"])})
+        writers = self._writers(line, change)
+        rivals = self._another_says_so(change, script, writers) if writers else []
+        writers = writers + rivals
         before = round(_seconds(change.ts - ts), 1)
-        if not (runs and tells):
+        evidence = [f"a script logged this about the device "
+                    f"{abs(before)} seconds {'before' if before >= 0 else 'after'} the change"]
+        cause: Dict[str, Any] = {"entity_type": "script"}
+        if writers:
+            runners = [r for writer in writers for r in self._runners_of(writer)]
+            telling = max(w.letters for w in writers) >= TELLING_LETTERS
+            files = sorted({w.file for w in writers if w.file})
+            if len(writers) == 1 and telling and files:
+                cause.update(name=os.path.basename(files[0]), script=files[0])
+                evidence.append(f"{files[0]} is the only script here that "
+                                f"{'acts on the device and ' if self._acts(writers[0]) else ''}"
+                                f"can write that line")
+            elif len(writers) == 1:
+                evidence.append("the line fits a text in "
+                                + (files[0] if files else "this automation's own script"))
+            else:
+                names = files + sorted({self.detail._display_name(w.kind, w.id) + "'s own script"
+                                        for w in writers if not w.file})
+                evidence.append(f"the line fits a text in {len(writers)} scripts: "
+                                f"{', '.join(names[:5])}")
+        else:
+            fits = {(p["entity_type"], p["id"]) for p in possible}
+            runners = [Runner(c["entity_type"], c["id"],
+                              tuple({s.offset for s in self._steps(c)}))
+                       for c in self.controls
+                       if (c["entity_type"], c["id"]) in fits and "script" in str(c["how"])]
+            evidence.append("which script wrote it is not known: the line fits the text of none "
+                            "that was read")
+        if not tells or not (runners or cause.get("name")):
             out["nearby_script_line"] = {
                 "script_line": line, "seconds_before_event": before,
                 "note": ("a script named the device just before; "
-                         + ("its line does not say it changed it" if runs else
+                         + ("its line does not say it changed it" if runners else
                             "nothing hidden from the event log links a script to it"))}
             return None
         self._spend(("script", index), change)
-        return {"entity_type": "script", "script_line": line, "seconds_before_event": before,
-                "evidence": ["a script logged a line naming the device just before the change, "
-                             "and an automation hidden from the event log runs a script that "
-                             "names it"],
-                "confidence": "heuristic", "run_by_one_of": runs}
+        runners = self._one_each(runners)
+        chosen, why = self._who_ran_it(runners, ts)
+        if not chosen and len(writers) == 1 and writers[0].kind:
+            # Nothing else has that script, so it ran, due or not.
+            chosen = [Runner(writers[0].kind, writers[0].id)]
+            why = "its own script wrote the line, but it was not due then: a person, a plugin " \
+                  "or another script may have run it"
+        if not writers:
+            why = ""                    # nothing says that one of these wrote it
+        cause.update(script_line=line, seconds_before_event=before, evidence=evidence,
+                     confidence="heuristic")
+        if len(chosen) == 1 and why:
+            kind, ident = chosen[0].kind, chosen[0].id
+            evidence.append(why)
+            if chosen[0].doubt:
+                evidence.append(chosen[0].doubt)
+            if self._conditions_of(kind, ident):
+                evidence.append("it has conditions, and whether they were met then is not known")
+            return {**cause, "entity_type": kind, "id": ident,
+                    "name": self.detail._display_name(kind, ident)}
+        if chosen:
+            cause["run_by_one_of"] = sorted({self.detail._display_name(c.kind, c.id)
+                                             for c in chosen})
+            for runner in [c for c in chosen if c.doubt][:3]:
+                evidence.append(f"{self.detail._display_name(runner.kind, runner.id)}: "
+                                f"{runner.doubt}")
+        elif runners:
+            evidence.append(
+                ("none of the automations whose script may have done it was due then"
+                 if not writers else "the only automation that runs it was not due then"
+                 if len(runners) == 1 else
+                 f"none of the {len(runners)} automations that run it was due then")
+                + "; a person, a plugin or another script may have run it")
+        else:
+            evidence.append("no automation was found that runs it; a plugin or another script may")
+        gaps = self._runners_not_seen()
+        if gaps:
+            evidence.append(gaps)
+        return cause
+
+    def _another_says_so(self, change: Change, script, writers: List[Writer]) -> List[Writer]:
+        """The writers of a line of another script that says, at the same
+        moment, that it made this change too: nothing tells the two apart."""
+        found: List[Writer] = []
+        for index, ts, line, tells in self._script_lines(change):
+            if _seconds(change.ts - ts) > RUNNER_TIE_SECONDS:
+                break
+            if index != script[0] and tells:
+                others = self._writers(line, change)
+                if others and not set(others) & set(writers):
+                    found += [w for w in others if w not in found]
+        return found
+
+    def _runners_not_seen(self) -> str:
+        """Why the list of what runs a script may not be complete, or ""."""
+        if self._scripts is None:
+            return "the script folders could not be read, so the list may not be complete"
+        self._scripts.runs
+        missing = [_things(len(self._scripts.unread), "script file"),
+                   _things(len(self._scripts.unknown_links), "automation's linked script")]
+        missing = [m for m in missing if m]
+        return (f"{' and '.join(missing)} could not be read, so the list may not be complete"
+                if missing else "")
+
+    def _conditions_of(self, kind: str, ident: int) -> bool:
+        record = self.map._record(kind, ident)
+        condition = record.get("Condition") if isinstance(record, dict) else None
+        return isinstance(condition, dict) and condition.get("Type") not in (None, 0)
+
+    def _writers(self, line: str, change: Change) -> List[Writer]:
+        """The scripts that can have written this line and made this change.
+        One that acts on the device goes before one that only names it."""
+        if self._scripts is None:
+            return []
+        key = (_STAMP.sub("", line), change.direction, _heading(change), change.topic)
+        if key not in self._written_by:
+            self._written_by[key] = self._read_writers(line, change)
+        return self._written_by[key]
+
+    def _read_writers(self, line: str, change: Change) -> List[Writer]:
+        named = {str(c.get("script")) for c in self.controls if c.get("script")}
+        found = [w for w in (self._writer(line, change, self._scripts.files[f], file=f)
+                             for f in sorted(named) if f in self._scripts.files) if w]
+        found += [w for w in (self._writer(line, change, source, kind=kind, id=ident)
+                              for kind, ident, source in self._scripts.embedded) if w]
+        if not found:
+            # One that finds the device some other way, by a variable say.
+            found = [w for w in (self._writer(line, change, text, file=f)
+                                 for f, text in self._scripts.files.items() if f not in named)
+                     if w and w.letters >= TELLING_LETTERS]
+        return found
+
+    def _writer(self, line: str, change: Change, source: str, **which) -> Optional[Writer]:
+        reading = read_script(source)
+        letters = reading.can_log(line) if reading else 0
+        if not letters:
+            return None
+        effect = reading.effect_on(self.device_id, self.name)
+        names_it = holds_id(source, self.device_id) or self.name in source
+        if names_it and (effect.verdict == READS or not self._agrees(
+                Step(effect.direction, None, 0.0), change, 0.0)):
+            return None
+        return Writer(letters, source, **which)
+
+    def _acts(self, writer: Writer) -> bool:
+        reading = read_script(writer.source)
+        return reading.effect_on(self.device_id, self.name).verdict == ACTS
+
+    def _runners_of(self, writer: Writer) -> List[Runner]:
+        """What runs this script. One whose link names a folder that was not
+        searched runs a file of that name, and gives way to one that is sure
+        to run this one."""
+        if writer.file:
+            runs = self._scripts.runs.get(writer.file, [])
+            reading = self._scripts.reading(writer.file)
+        else:
+            runs = [Run(writer.kind, writer.id, "", False, False, False)]
+            reading = read_script(writer.source)
+        found = []
+        for run in runs:
+            for kind, ident, route in self._scripts.starts(run.kind, run.id):
+                if self._enabled(kind, ident):
+                    holders = [(kind, ident)] + [("action_group", g) for g in route]
+                    waits = {w + _delay(step) for w in self._waits_through(holders)
+                             for step in self._raw_steps(*holders[-1])
+                             if self._runs_it(step, writer, run)}
+                    found.append((run.elsewhere, Runner(
+                        kind, ident, tuple(waits),
+                        math.inf if reading is None else reading.pause, run.doubt)))
+        sure = [runner for elsewhere, runner in found if not elsewhere]
+        return sure or [runner for _, runner in found]
+
+    @staticmethod
+    def _runs_it(step: Dict[str, Any], writer: Writer, run: Run) -> bool:
+        if step.get("Class") != schema.ACTION_CLASS_SCRIPT:
+            return False
+        if writer.file is None:
+            return not step.get("ScriptUseLink") and step.get("ScriptSource") == writer.source
+        return any(os.path.normpath(p).lower() == run.path
+                   for p in detail_renderer.files_run_by(step))
+
+    @staticmethod
+    def _one_each(runners: List[Runner]) -> List[Runner]:
+        """Each automation once, with every way it runs one of the scripts."""
+        found: Dict[Tuple[str, int], Runner] = {}
+        for r in runners:
+            had = found.get((r.kind, r.id))
+            # One way whose wait is not known leaves the whole not known.
+            found[(r.kind, r.id)] = r if had is None else had._replace(
+                waits=tuple({*had.waits, *r.waits}) if had.waits and r.waits else (),
+                pause=max(had.pause, r.pause), doubt=had.doubt and r.doubt)
+        return list(found.values())
+
+    def _enabled(self, kind: str, ident: int) -> bool:
+        live = self.detail._live_enrichment(kind, ident)
+        record = self.map._record(kind, ident) or {}
+        return live.get("enabled", record.get("Enabled")) is not False
+
+    def _who_ran_it(self, runners: List[Runner], at: datetime.datetime
+                    ) -> Tuple[List[Runner], str]:
+        """(the automations that can have run a script at this time, why the
+        only one is taken for it). One whose condition was met just before
+        goes before the rest, and one known not to have been due goes out: an
+        empty list when none of them was."""
+        due = {r: self._was_due(r, at) for r in runners}
+        met = {r: d for r, d in due.items() if isinstance(d, tuple)}
+        if met:
+            soonest = min(lag for lag, _ in met.values())
+            if soonest <= RUNNER_SECONDS:
+                near = [r for r, (lag, _) in met.items()
+                        if lag <= soonest + RUNNER_TIE_SECONDS]
+                return near, met[near[0]][1]
+        left = [r for r, d in due.items() if d is not False]
+        if len(left) != 1:
+            return left, ""
+        if left[0] in met:
+            return left, met[left[0]][1]
+        if len(runners) > 1:
+            return left, "nothing else that runs it was due just then"
+        return left, (f"it is the only automation that runs {'a file of that name' if left[0].doubt else 'it'}")
+
+    def _was_due(self, runner: Runner, at: datetime.datetime) -> Any:
+        """Was this automation due just before `at`, less the time its steps
+        wait? (seconds before, how that is known), False when it was not, or
+        None when that cannot be told."""
+        found = [self._due_before(runner.kind, runner.id, at, wait)
+                 for wait in runner.waits or (0.0,)]
+        met = [d for d in found if isinstance(d, tuple)]
+        if met:
+            return min(met)
+        # Not seen to be due says little of a script that waits long before it
+        # logs, or of a step whose wait is not known.
+        long = runner.pause and runner.pause + RUNNER_SECONDS > self.lookback
+        return None if None in found or long or not runner.waits else False
+
+    def _due_before(self, kind: str, ident: int, at: datetime.datetime, wait: float) -> Any:
+        record = self.map._record(kind, ident)
+        if not isinstance(record, dict):
+            return None
+        began = at - datetime.timedelta(seconds=wait)
+        waited = f", and its step waits {wait:g} seconds" if wait else ""
+        if not record.get("Stealth"):
+            return self._logged_before(kind, record, at, began, waited)
+        if kind == "schedule":
+            return self._clock_before(record, began, waited)
+        if kind != "trigger":
+            return None
+        if (kind, ident) not in self._due_times:
+            self._due_times[(kind, ident)] = self._watches(ident)
+        watches = self._due_times[(kind, ident)]
+        best, sure = None, bool(watches)
+        for watch in watches:
+            times = self._watched_times(watch)
+            sure = (sure and watch["read"] and watch["device"] not in self._short_histories
+                    and began - datetime.timedelta(seconds=self.lookback) >= self.start)
+            # Stored history has whole seconds, so the row may be of a moment
+            # just after the line's.
+            place = bisect.bisect_right(times, began + datetime.timedelta(seconds=1)) - 1
+            if place >= 0:
+                lag = max(0.0, _seconds(began - times[place]))
+                if lag <= self.lookback and (best is None or lag < best[0]):
+                    best = (lag, f"it runs that script and fires on {watch['device']}, which "
+                                 f"changed {lag + wait:.1f} seconds before the line (SQL Logger "
+                                 f"history){waited}")
+        # A plugin event may have come with nothing stored of it.
+        return best or (False if sure and record.get("Class") in (501, 502) else None)
+
+    def _logged_before(self, kind: str, record: Dict[str, Any], at: datetime.datetime,
+                       began: datetime.datetime, waited: str) -> Any:
+        """The same for one whose runs are in the event log. A step that waits
+        has a line of its own there when it acts."""
+        if self.log_unread or self.log_meta.get("truncated"):
+            return None
+        name, second = str(record.get("Name")), datetime.timedelta(seconds=1)
+        for when, due in ((at, True), (began, False)) if waited else ((at, False),):
+            lo = bisect.bisect_left(self._automation_times,
+                                    when - datetime.timedelta(seconds=self.lookback))
+            hi = bisect.bisect_right(self._automation_times, when + second if waited else when)
+            for ts, entry in reversed(self.automation[lo:hi]):
+                of_kind, named, delayed = automation_of(entry)
+                if delayed is due and ((of_kind, named) == (kind, name) or (
+                        SOURCE_KINDS[entry["TypeStr"]] == kind
+                        and str(entry.get("Message", "")).strip() == name)):
+                    lag = max(0.0, _seconds(when - ts))
+                    ago = max(0.0, _seconds(at - ts))
+                    return lag, (f"it runs that script, and ran {ago:.1f} seconds before the "
+                                 f"line{'' if due else waited}")
+        read_from = self.start - datetime.timedelta(seconds=self.lookback)
+        return False if began - datetime.timedelta(seconds=self.lookback) >= read_from \
+            or not waited else None
+
+    def _clock_before(self, record: Dict[str, Any], at: datetime.datetime, waited: str) -> Any:
+        """The same for a schedule that runs at a set time of day."""
+        clock = _number(record.get("Time"))
+        if record.get("TimeType") != 0 or clock is None:
+            return None
+        midnight = at.replace(hour=0, minute=0, second=0, microsecond=0)
+        spread = _number(record.get("RandomizeAmount")) or 0.0
+        lag = (_seconds(at - midnight) - clock % 86400 + 43200) % 86400 - 43200
+        if not -1 - spread <= lag <= self.lookback + spread:
+            return False
+        day = detail_renderer.runs_on(record, (at - datetime.timedelta(seconds=lag)).date())
+        if not day:
+            return day                  # not on that day, or that is not known
+        return (max(0.0, lag) if lag > spread else 0.0,
+                f"it runs that script, and that was its set time{waited}")
 
     # ── What was looked at ───────────────────────────────────────────────────
 
@@ -1566,8 +2067,8 @@ class DeviceInquiry:
             notes.append("Indigo's database file could not be read, so no automation could be "
                          "linked to a change: a change with no cause named here may still have "
                          "been made by one.")
-        elif self.freshness.get("stale"):
-            notes.append(str(self.freshness.get("note")))
+        elif unread_warning(self.freshness):
+            notes.append(str(unread_warning(self.freshness)))
         if self._short_histories:
             names = _join(sorted(self._short_histories))
             notes.append(f"The SQL Logger history of {names} could not be read all the way "

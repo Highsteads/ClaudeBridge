@@ -42,7 +42,7 @@ ask for them, so an ordinary run never touches a house:
 Every test also runs with `HOME` pointed at an empty scratch folder, so none
 can read or change your own `~/.mcp.json` or `~/.claude/settings.json`.
 
-Lint (errors only — undefined names, unused imports; no style policing):
+Lint (errors only, such as undefined names and unused imports, and nothing about style):
 
 ```bash
 pip install ruff
@@ -69,17 +69,21 @@ Claude Bridge.indigoPlugin/Contents/Server Plugin/
 ├── indigo_mcp_proxy.py     # stdio→HTTP bridge that Claude Code launches
 └── mcp_server/
     ├── mcp_handler.py      # MCP protocol dispatch (rate limit, scopes, gate, cache)
+    ├── protocol_era.py     # the rules of MCP 2026-07-28 beside 2025-06-18
     ├── registry.py         # the @tool decorator and everything derived from it
     ├── toolsets/           # every built-in tool, one module per domain
     ├── tools/<category>/   # the handler classes the tools call
     ├── client_setup.py     # Claude Code auto-setup, run at plugin start
     ├── orphan_prefs.py     # deletes settings of removed Configure fields
-    ├── security/           # scope manager, rate limiter, egress firewall
+    ├── adapters/           # Indigo data provider, .indiDb reader
+    ├── security/           # scopes, rate limiter, confirm step, delete gate, redaction, egress guard
+    ├── external_tools/     # tools that other plugins provide
     ├── webhooks/           # outbound event webhook engine
+    ├── handlers/           # list and resource helpers
     └── common/             # tool cache, entity (search) index, helpers
-tests/                      # pytest suite — runs standalone, about 10 s
+tests/                      # pytest suite, which needs no Indigo
 scripts/generate_tool_doc.py # writes docs/tools.md and every tool count from the registry
-docs/                        # the documentation site; docs/changelog.md is the version history
+docs/                        # the documentation site, with the version history in docs/changelog.md
 ```
 
 `indigo_mcp_proxy.py` and `IndigoSecrets_example.py` exist only inside the
@@ -116,32 +120,35 @@ def list_widgets(ctx, limit=50):
    unknown-argument check exists to stop.
 3. **Behaviour** — `ctx` is the `MCPHandler`: call the handler objects it holds
    (`ctx.device_control_handler`, `ctx.extended_tools_handler`, …) or `indigo`
-   directly. Return a dict; `{"success": False, "error": ...}` for a refusal.
+   directly. Return a dict, and `{"success": False, "error": ...}` for a refusal.
    An exception becomes a failure payload for you.
-4. **Metadata** — `cacheable=True` with `reads={...}` for a read worth
-   caching; `invalidates={...}` on anything that changes what a cached read
-   shows (`{"*"}` clears the lot); `destructive=True` for a delete with no way
-   back, which adds the `confirm` argument and puts the call behind the
-   delete preference; for a tool that takes several actions,
-   `destructive_actions={"enter_exclusion"}` gates only those actions and
-   `action_scopes={"reset_energy": "admin"}` makes one action need a higher
-   scope than the tool's own; `sensitive=True` to scrub a failure whole;
-   `redact=True` to keep a failure but blank secret values;
-   `redact_output=True` for a read that can show file or log text (a script,
-   an automation's embedded script, the event log), so a key without admin
-   gets every known secret value blanked from the reply;
-   `refresh_search=True` when it adds, removes or renames devices, variables
-   or action groups, so search sees the change at once. (A change made any
-   other way — in the Indigo client, or by `execute_indigo_python` — reaches
-   the index through the plugin's Indigo change callbacks, which mark it for a
-   rebuild on the next search.) The buckets are listed in `registry.py`.
-   `actuates="device"` or `actuates="automation"` for a tool that switches,
-   locks or sets a device, or runs an action group, trigger or schedule: it
-   puts the tool through the confirm step, which also needs an entry in
-   `confirm_gate._TARGETS` saying which argument names the target. A write or
-   admin tool that does neither must be listed, with its reason, in
-   `confirm_gate.NOT_COVERED` (and in docs/security.md) or in the `HARMLESS`
-   list in `tests/test_confirm_gate.py`, or the suite fails.
+4. **Metadata**
+   - `cacheable=True` with `reads={...}` is for a read worth caching, and
+     `invalidates={...}` for anything that changes what a cached read shows
+     (`{"*"}` clears the lot). The buckets are listed in `registry.py`.
+   - `destructive=True` is for a delete with no way back. It adds the
+     `confirm` argument and puts the call behind the delete preference.
+   - For a tool that takes several actions,
+     `destructive_actions={"enter_exclusion"}` gates only those actions, and
+     `action_scopes={"reset_energy": "admin"}` makes one action need a higher
+     scope than the tool's own.
+   - `sensitive=True` scrubs a failure whole. `redact=True` keeps a failure but
+     blanks secret values. `redact_output=True` is for a read that can show
+     file or log text (a script, an automation's embedded script, the event
+     log), so a key without admin gets every known secret value blanked from
+     the reply.
+   - `refresh_search=True` is for a tool that adds, removes or renames devices,
+     variables or action groups, so search sees the change at once. (A change
+     made any other way, in the Indigo client or by `execute_indigo_python`,
+     reaches the index through the plugin's Indigo change callbacks, which mark
+     it for a rebuild on the next search.)
+   - `actuates="device"` or `actuates="automation"` is for a tool that
+     switches, locks or sets a device, or runs an action group, trigger or
+     schedule. It puts the tool through the confirm step, which also needs an
+     entry in `confirm_gate._TARGETS` saying which argument names the target. A
+     write or admin tool that does neither must be listed, with its reason, in
+     `confirm_gate.NOT_COVERED` (and in docs/security.md) or in the `HARMLESS`
+     list in `tests/test_confirm_gate.py`, or the suite fails.
 5. **Docs** — `python3 scripts/generate_tool_doc.py --write` rewrites the
    table in `docs/tools.md` **and every tool count written in prose** across
    `README.md`, `docs/*.md` and the site description in `docs/_config.yml`.
@@ -159,8 +166,9 @@ def list_widgets(ctx, limit=50):
 - Python 3.13 (Indigo 2025.2's embedded interpreter), 4-space indent,
   snake_case, f-strings, UK English in user-facing text.
 - Never hardcode credentials, private hostnames/IPs, or an Indigo version
-  number in a path — see the secrets policy in the README
-  (`IndigoSecrets.py` first, PluginConfig fallback).
+  number in a path. A private value is read from `IndigoSecrets.py` first and
+  then from the plugin's settings, as
+  [the credentials file](docs/configuration.md#the-credentials-file) explains.
 - Maximum error checking: guard `int()`/`float()` coercions of config values,
   never assume an Indigo API call succeeds.
 - New `.py` files carry the standard header (Filename, Description, Author,
@@ -175,7 +183,7 @@ bumping for them would leave the installed bundle looking out of date.
 A bump touches, together:
 
 1. `Contents/Info.plist` — `PluginVersion` only (leave `CFBundleVersion` at
-   `1.0.0`; it describes the bundle layout, not the release)
+   `1.0.0`, because it describes the bundle layout, not the release)
 2. the `# Version:` line of the `plugin.py` header
 3. the README's `**Version:**` line
 4. a `### X.Y.Z (YYYY-MM-DD)` entry at the top of `docs/changelog.md`, in

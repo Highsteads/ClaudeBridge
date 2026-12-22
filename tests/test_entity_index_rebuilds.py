@@ -215,3 +215,86 @@ def test_a_whole_read_that_fails_keeps_the_old_index_and_tries_again():
     m.mark_dirty()
     assert m.refresh_if_dirty() is False and m.is_dirty
     assert m.entity_index.loaded == ["snapshot 1"]
+
+
+def test_a_change_that_lands_during_the_covering_rebuild_is_still_read():
+    provider = _Provider()
+    m = _manager(provider)
+    read = provider.get_all_entities_for_index
+
+    def changed_while_reading():
+        entities = read()
+        if provider.calls == 2:
+            m.mark_dirty()          # something changed after the second read began
+        return entities
+    provider.get_all_entities_for_index = changed_while_reading
+    first = threading.Thread(target=m.update_now)
+    first.start()
+    assert provider.first_entered.wait(5)
+    queued = [threading.Thread(target=m.update_now) for _ in range(2)]
+    for t in queued:
+        t.start()
+    time.sleep(0.2)
+    provider.release.set()
+    for t in [first, *queued]:
+        t.join(5)
+    assert provider.calls == 3 and not m.is_dirty
+
+
+# ── The manager as the plugin runs it ────────────────────────────────────────
+
+class _FailsFirst:
+    """Fails this many whole reads, then answers."""
+
+    def __init__(self, failures):
+        self.left, self.done = failures, threading.Event()
+        self.folders = None
+
+    def get_all_entities_for_index(self):
+        if self.left:
+            self.left -= 1
+            raise RuntimeError("IOM walk failed")
+        self.done.set()
+        return {"devices": [], "variables": [], "actions": [], "folders": self.folders}
+
+    def device_folder_names(self):
+        return self.folders
+
+
+def test_a_first_read_that_fails_is_tried_again_until_one_succeeds():
+    provider = _FailsFirst(2)         # the warm-up, then the first timed try
+    m = EntityIndexManager(data_provider=provider, logger=_LOG, update_interval=0.01)
+    m.start_async()
+    try:
+        assert provider.done.wait(2)
+    finally:
+        m.stop()
+
+
+def test_a_manager_started_again_after_a_stop_fills_its_index():
+    provider = _FailsFirst(0)
+    m = EntityIndexManager(data_provider=provider, logger=_LOG, update_interval=0)
+    m.start_async()
+    assert provider.done.wait(2)
+    m.stop()
+    provider.done.clear()
+    m.start_async()
+    try:
+        assert provider.done.wait(1)
+    finally:
+        m.stop()
+
+
+def test_a_folder_renamed_after_a_change_was_read_in_is_still_seen():
+    provider = _FailsFirst(0)
+    provider.folders = {1: "Hall"}
+    m = EntityIndexManager(data_provider=provider, logger=_LOG, update_interval=0)
+    m.start_async()
+    m._warmup_thread.join(2)
+    try:
+        m.mark_dirty()
+        assert m.refresh_if_dirty() is True
+        provider.folders = {1: "Porch"}
+        assert m.refresh_if_dirty() is True
+    finally:
+        m.stop()

@@ -25,6 +25,8 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler
+from ...adapters.indidb.store import unread_warning
+from ...common.indigo_plain import to_plain
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
@@ -32,12 +34,14 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
 from ...adapters.indidb import IndiDbStructureStore
 from ...common.arg_coercion import window_length
 from ...common.delete_effects import server_dependencies
+from ...common.device_props import shown_state_value, shown_variable_value
 from ...common.id_text import holds_id
 from ...common import names, text_filter
 from ...common.refusals import no_such
 from ...common.script_refs import find_script_references, scripts_dirs, unread_note
 from ...common.text_safety import short_label
 from . import change_engine, change_words as words, detail_renderer
+from .script_map import NOT_RUN_BY, ScriptMap
 
 AUTOMATION_TYPES = ("trigger", "schedule", "action_group")
 REFERENCE_TYPES = ("device", "variable", "action_group")
@@ -256,6 +260,7 @@ class AutomationDetailHandler(BaseToolHandler):
                 details = detail_renderer.render_action_group_details(
                     record, self._lookup_name, include_scripts)
 
+            self._add_present_values(details.get("condition"))
             details.update(self._live_enrichment(entity_type, resolved_id))
             details["success"] = True
             details["structure_source"] = self.structure_store.freshness()
@@ -264,6 +269,28 @@ class AutomationDetailHandler(BaseToolHandler):
             return details
         except Exception as exc:
             return self.handle_exception(exc, f"get_{entity_type}_details")
+
+    def _add_present_values(self, condition: Any) -> None:
+        """Beside each simple device or variable condition, what the state or
+        the variable holds now (`value_now`). Whether the condition holds is
+        Indigo's to say, so no verdict is given."""
+        if not isinstance(condition, dict):
+            return
+        for nested in condition.get("conditions") or []:
+            self._add_present_values(nested)
+        try:
+            if isinstance(condition.get("variable"), dict):
+                for key, said in (("variable", "value_now"),
+                                  ("compare_to_variable", "compare_to_value_now")):
+                    if isinstance(condition.get(key), dict):
+                        var = indigo.variables[condition[key]["id"]]
+                        condition[said] = shown_variable_value(var.name, str(var.value))
+            elif isinstance(condition.get("device"), dict) and condition.get("state"):
+                state = condition["state"]
+                condition["value_now"] = shown_state_value(
+                    state, to_plain(indigo.devices[condition["device"]["id"]].states[state]))
+        except Exception:                                      # noqa: BLE001
+            condition["value_now_note"] = "what it holds now could not be read"
 
     # ── find_automation_references ───────────────────────────────────────────
 
@@ -292,6 +319,9 @@ class AutomationDetailHandler(BaseToolHandler):
                                  "search_entities to find the ID first"}
 
             references = self.structure_store.find_references(entity_type, entity_id)
+            control_map = self._control_map()
+            if entity_type == "device":
+                references += control_map.house_wide_references(entity_id)
             for ref in references:
                 ref["name"] = self._display_name(ref["entity_type"], ref["id"])
                 ref["source"] = "database_file"
@@ -303,6 +333,8 @@ class AutomationDetailHandler(BaseToolHandler):
                     ]
 
             notes: List[str] = []
+            exists = self._exists(entity_type, entity_id)
+            noun = entity_type.replace("_", " ")
             if include_server_check:
                 self._merge_server_dependencies(entity_type, entity_id,
                                                 references, notes)
@@ -315,13 +347,27 @@ class AutomationDetailHandler(BaseToolHandler):
             self._append_variable_references(entity_type, entity_id, references, notes)
 
             if include_scripts:
-                self._append_script_references(entity_id, target_name,
+                self._append_script_references(control_map, entity_id, target_name,
                                                references, notes)
 
-            notes.append(
-                "Other devices' settings are not searched here: a virtual device or a plugin's "
-                "device that uses this one keeps its id there."
-                + (" who_controls searches them." if entity_type == "device" else ""))
+            self._append_setting_references(control_map, entity_type, entity_id,
+                                            references, notes)
+            if entity_type in ("device", "variable") and control_map.page_reader is not None:
+                quoted = control_map.pages_quoting(entity_type, entity_id,
+                                                   control_map.read_pages(notes))
+                references.extend(dict(ref, source="control_page_text") for ref in quoted)
+
+            if exists is None:
+                notes.insert(0, f"Whether this {noun} exists could not be checked.")
+            elif not exists:
+                notes.insert(0,
+                    f"No {noun} with id {entity_id} exists in Indigo now. Check the id. "
+                    + ("What is listed still refers to it." if references else
+                       "Finding no references says nothing about the one you meant."))
+            structure = self.structure_store.freshness()
+            for said in (control_map.undecoded_note(), unread_warning(structure)):
+                if said:
+                    notes.insert(0, said)
 
             if any(ref.get("confidence") == "heuristic" for ref in references):
                 notes.append(
@@ -342,14 +388,47 @@ class AutomationDetailHandler(BaseToolHandler):
             return {
                 "success": True,
                 "target": {"entity_type": entity_type, "id": entity_id,
-                           "name": target_name},
+                           "name": target_name, "exists": exists},
                 "count": len(references),
                 "references": references,
                 "notes": notes,
-                "structure_source": self.structure_store.freshness(),
+                "structure_source": structure,
             }
         except Exception as exc:
             return self.handle_exception(exc, "find_automation_references")
+
+    @staticmethod
+    def _exists(kind: str, entity_id: int) -> Optional[bool]:
+        """Does Indigo have the object now? None when it could not be asked."""
+        collection = {"device": "devices", "variable": "variables"}.get(kind) \
+            or _LIVE_COLLECTIONS.get(kind)
+        try:
+            return bool(entity_id in getattr(indigo, collection))
+        except Exception:                                      # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _append_setting_references(
+        control_map: Any, entity_type: str, entity_id: int,
+        references: List[Dict[str, Any]], notes: List[str],
+    ) -> None:
+        """Other devices and plugins whose settings hold the id: a virtual
+        device keeps what it switches there. The same search as who_controls."""
+        listed = {(ref["entity_type"], ref.get("id")) for ref in references}
+        for held in control_map._devices_holding_id(entity_id, notes, entity_type):
+            if ("device", held["device_id"]) not in listed:
+                references.append({
+                    "entity_type": "device", "id": held["device_id"], "name": held["device"],
+                    "role": "setting_reference", "confidence": "heuristic",
+                    "detail": f"id found in its {held['plugin']} settings: "
+                              f"{', '.join(held['settings'])}",
+                    "source": "device_settings"})
+        for held in control_map._prefs_holding_id(entity_id, notes):
+            references.append({
+                "entity_type": "plugin", "name": held["plugin"],
+                "role": "setting_reference", "confidence": "heuristic",
+                "detail": f"id found in the plugin's settings: {', '.join(held['settings'])}",
+                "source": "plugin_settings"})
 
     def _append_variable_references(
         self, entity_type: str, entity_id: int,
@@ -368,6 +447,7 @@ class AutomationDetailHandler(BaseToolHandler):
 
     def _append_script_references(
         self,
+        control_map: Any,
         entity_id: int,
         target_name: str,
         references: List[Dict[str, Any]],
@@ -391,8 +471,10 @@ class AutomationDetailHandler(BaseToolHandler):
             return
 
         try:
-            unreadable: List[str] = []
-            hits = find_script_references(entity_id, target_name, script_dirs, unreadable)
+            script_map = ScriptMap(self.structure_store, script_dirs)
+            unreadable = script_map.unread
+            hits = find_script_references(entity_id, target_name,
+                                          files=script_map.files.items())
         except Exception as exc:
             notes.append(f"Script folder scan failed: {exc}")
             return
@@ -405,6 +487,7 @@ class AutomationDetailHandler(BaseToolHandler):
             if len(lines) > 5:
                 shown += f", +{len(lines) - 5} more"
             plural = "line" if len(lines) == 1 else "lines"
+            runners = control_map.script_runners(script_map, hit["script"])
             references.append({
                 "entity_type": "script",
                 "name":        hit["script"],
@@ -413,6 +496,7 @@ class AutomationDetailHandler(BaseToolHandler):
                                f"(matched by {' and '.join(hit['matched_by'])})",
                 "lines":       lines,
                 "matched_by":  hit["matched_by"],
+                "run_by":      runners or NOT_RUN_BY,
                 "source":      "script_folder",
             })
 

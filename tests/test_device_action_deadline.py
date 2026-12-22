@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from mcp_server.common import stuck_actions
 from mcp_server.tools.plugin_control import plugin_control_handler as pch
 from mcp_server.tools.plugin_control.plugin_control_handler import PluginControlHandler
 
@@ -117,7 +118,7 @@ def test_a_plugin_with_a_stuck_action_gets_nothing_more_until_it_finishes(rig):
     finally:
         release.set()
     deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and rig.handler._stuck_action("com.acme.valves"):
+    while time.monotonic() < deadline and stuck_actions.current("com.acme.valves", logging.getLogger()):
         time.sleep(0.02)
     rig.install(lambda: "quick")
     after = rig.handler.execute_device_action("open_valve", plugin_id="com.acme.valves")

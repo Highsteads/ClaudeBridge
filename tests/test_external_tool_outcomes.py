@@ -130,7 +130,7 @@ def test_prefix_ownership_follows_plugin_id_order_not_list_order(tmp_path):
 
 # ── 103: a call past its own deadline may still finish ──────────────────────
 
-def test_a_call_past_its_own_deadline_says_it_may_still_finish():
+def test_a_call_past_its_own_deadline_says_it_may_still_finish(caplog):
     plugin = _GatedPlugin(reply=json.dumps({"status": "ok"}))
     try:
         out = invoke_provider_tool(PID, "a", "slow", "Widgets", {}, 0.2, logger=_LOG,
@@ -140,6 +140,7 @@ def test_a_call_past_its_own_deadline_says_it_may_still_finish():
     assert out["success"] is False and out["timeout"] is True          # unchanged fields
     assert out["status"] == "running" and out["call_id"].startswith("ext-")
     assert "may still finish" in out["error"] and "before trying again" in out["error"]
+    assert any("timed out" in m and out["call_id"] in m for m in caplog.messages)
 
 
 # ── 112: the change log sees "running", then the real outcome ───────────────
@@ -196,5 +197,5 @@ def test_change_outcome_reads_a_timed_out_provider_call_as_running():
 
 def test_the_real_handler_wires_the_late_outcome_listener():
     import inspect
-    src = inspect.getsource(MCPHandler.__init__)
+    src = inspect.getsource(MCPHandler._start)
     assert "late_outcome_listener=self._on_external_call_finished" in src

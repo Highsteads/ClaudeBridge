@@ -18,6 +18,7 @@ import pytest
 
 from mcp_server.adapters.indidb.store import IndiDbStructureStore
 from mcp_server.tools.automation_detail import automation_detail_handler as adh
+from mcp_server.tools.automation_detail import detail_renderer
 from mcp_server.tools.automation_detail import device_control_map as dcm
 from mcp_server.tools.log_query import log_query_handler as lq
 
@@ -526,7 +527,7 @@ def test_holds_id(value, hit):
       "repeat_every_days": 0}, "at 07:00, once only"),
 ])
 def test_schedule_when(timing, phrase):
-    assert dcm.schedule_when(timing) == phrase
+    assert detail_renderer.schedule_when(timing) == phrase
 
 
 def test_change_text_keeps_the_words_either_side():
@@ -700,9 +701,9 @@ def test_word_direction(text, direction):
 
 
 def test_ids_in_finds_ids_in_plugin_settings():
-    props = {"com.x": {"groupDevice": "1389343786", "fireOn": "activated", "n": 5,
+    props = {"com.x": {"groupDevice": "1000000701", "fireOn": "activated", "n": 5,
                        "list": [444555666, "1,2"]}}
-    assert sorted(dcm.ids_in(props)) == [444555666, 1389343786]
+    assert sorted(dcm.ids_in(props)) == [444555666, 1000000701]
 
 
 def test_a_history_row_with_no_value_is_not_a_change(rig):

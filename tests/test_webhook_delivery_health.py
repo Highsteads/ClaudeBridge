@@ -117,7 +117,7 @@ def test_an_oversized_body_is_logged_too(receiver, log):
     d = WebhookDispatcher(allowlist_provider=_allow, logger=log)
     sub = _sub(receiver["port"], max_body_bytes=10)
     deliver_now(d, sub, _event())
-    assert any("exceeds cap" in m for m in log.rec.at("WARNING"))
+    assert any("limit is" in m for m in log.rec.at("WARNING"))
 
 
 # ── 107: dropped events are counted, not logged one by one ──────────────────
@@ -248,10 +248,8 @@ def _dwell_manager(current):
 
 def _run_dwell(m, sub, orig, new):
     m.evaluate_device_change(orig, new)
-    key = f"{sub.subscription_id}:{_DEVICE}"
-    timer = m._dwell._timers[key]
-    timer.cancel()
-    timer.function()                       # run it now rather than wait a second
+    # Run it now rather than wait a second.
+    assert m._dwell.run_due(time.monotonic() + sub.duration_seconds + 1) == 1
 
 
 def test_a_dwell_that_reverted_unseen_sends_nothing():

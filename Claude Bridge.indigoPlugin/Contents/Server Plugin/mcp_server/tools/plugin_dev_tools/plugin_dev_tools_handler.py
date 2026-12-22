@@ -1623,8 +1623,15 @@ class PluginDevToolsHandler(BaseToolHandler):
         return _fit(_hm.mask_variable_history(
             self._read_variable(variable_id, hours, limit, summary, name, after, before), name))
 
-    def _read_variable(self, variable_id, hours, limit, summary, name, after, before
-                       ) -> Dict[str, Any]:
+    def variable_rows(self, variable_id, hours: float, seconds: Optional[float] = None
+                      ) -> Dict[str, Any]:
+        """A variable's rows for the plugin's own use, as history_rows gives a
+        device's: never cut to a length, and within `seconds`."""
+        return self._read_variable(variable_id, hours, _hw.MAX_LIMIT, False, None, None, None,
+                                   seconds)
+
+    def _read_variable(self, variable_id, hours, limit, summary, name, after, before,
+                       seconds: Optional[float] = None) -> Dict[str, Any]:
         self.log_incoming_request("variable_history",
                                   {"variable_id": variable_id, "hours": hours, "limit": limit})
         try:
@@ -1647,7 +1654,8 @@ class PluginDevToolsHandler(BaseToolHandler):
                 if not reader.open_window(table, window.start,
                                           None if window.to_now else window.end):
                     return _window_start_unknown(table)
-                deadline = time.monotonic() + _SUMMARY_TIME_BUDGET
+                deadline = time.monotonic() + min(
+                    _SUMMARY_TIME_BUDGET, _SUMMARY_TIME_BUDGET if seconds is None else seconds)
                 held = reader.last_row(table, ["ts", "value"])
                 result: Dict[str, Any] = {
                     "success": True, "table": table, "variable_id": vid,

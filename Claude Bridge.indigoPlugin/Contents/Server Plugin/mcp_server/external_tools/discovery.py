@@ -84,7 +84,11 @@ def discover_manifests(logger: Optional[logging.Logger] = None,
                 raise ManifestError(f"larger than {MAX_MANIFEST_BYTES // 1024} KB")
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
-            found.append(parse_manifest(text, expected_plugin_id=pid, path=path))
+            manifest = parse_manifest(text, expected_plugin_id=pid, path=path)
+            found.append(manifest)
+            for what in manifest.left_out:
+                logger.warning(f"⚠️ Leaving a tool of {manifest.display_name} out ({path}). "
+                               f"{what}")
         except (ManifestError, OSError, UnicodeDecodeError) as exc:
             logger.warning(f"⚠️ Ignoring MCP tool manifest {path}: {exc}")
         except Exception as exc:        # noqa: BLE001 — one file must not stop the scan

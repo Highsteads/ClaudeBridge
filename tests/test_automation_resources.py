@@ -7,9 +7,14 @@
 # Date:        29-08-2026
 # Version:     1.0
 
+import json
+import logging
+from types import SimpleNamespace
+
 import pytest
 
 from mcp_server.mcp_handler import MCPHandler
+from mcp_server.security import ScopeManager
 
 EXPECTED = [
     "indigo://triggers",
@@ -83,3 +88,28 @@ def test_automation_resources_reuse_the_tool_handlers():
     h.automation_detail_handler.get_details.assert_called_with("trigger", 7, include_scripts=True)
     assert json.loads(fn["indigo://schedules/{schedule_id}"]("9")) == {"via": "automation_detail"}
     h.automation_detail_handler.get_details.assert_called_with("schedule", 9, include_scripts=True)
+
+
+# ── A read-only key and what a schedule or trigger holds ─────────────────────
+
+@pytest.mark.parametrize("uri", ["indigo://schedules/501000001",
+                                 "indigo://triggers/401000001"])
+def test_a_read_only_key_does_not_see_a_secret_in_an_automation(tmp_path, uri):
+    keys = tmp_path / "scopes.json"
+    keys.write_text(json.dumps({"tokens": {
+        "phone-key": {"name": "phone", "scopes": ["read"]},
+        "desk-key":  {"name": "desk", "scopes": ["read", "admin"]}}}), encoding="utf-8")
+    keys.chmod(0o600)
+    secret = "zq7-made-up-value-19"
+    h = object.__new__(MCPHandler)
+    h.logger = logging.getLogger("t")
+    h.scope_manager = ScopeManager(scopes_file=str(keys), logger=h.logger)
+    h._secret_redactor = SimpleNamespace(load=lambda: {secret: "WIDGET_API_KEY"})
+    content = json.dumps({"name": "Fetch", "script": f"get('/x?key={secret}')"})
+
+    def read(key):
+        return json.dumps(h._resource_reply(1, uri, content,
+                                            {"authorization": f"Bearer {key}"}))
+
+    assert "Fetch" in read("phone-key") and secret not in read("phone-key")
+    assert secret in read("desk-key")

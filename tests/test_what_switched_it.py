@@ -281,7 +281,7 @@ def test_the_reads_of_one_answer_share_the_time(tmp_path, monkeypatch):
     assert all(0 < a[3] <= history_reads.SECONDS / 2 for a in asked)
     asked.clear()
     monkeypatch.setattr(change_engine, "HistoryReads",
-                        lambda reader: history_reads.HistoryReads(reader, 0))
+                        lambda reader, variables: history_reads.HistoryReads(reader, 0))
     out = mh.ask(house, "explain_device_changes", tmp_path, monkeypatch, setup)
     assert asked == [] and any("in the time allowed" in n for n in out["notes"])
 
@@ -736,7 +736,7 @@ def test_a_plugins_own_step_is_said_to_be_one_that_cannot_be_seen_into(tmp_path,
 
 
 def test_a_name_puts_one_before_another_and_no_more(tmp_path, monkeypatch):
-    files = {n: f"print({mh.LAMP})\n" for n in ("Lamp_One.py", "Lamp_Two.py")}
+    files = {n: f"lamps.look_after({mh.LAMP})\n" for n in ("Lamp_One.py", "Lamp_Two.py")}
     house = mh.House("two scripts", "Lamp On", [
         (-3, "Trigger", "Lamp On"), (-0.2, "Trigger", "Lamp Off"), mh.lamp("on")],
         [mh.auto("trigger", "Lamp On", ("file", {"name": "Lamp_One.py"})),
@@ -757,9 +757,9 @@ def test_two_that_ran_together_are_told_apart_by_their_names(tmp_path, monkeypat
 
 
 def test_a_linked_script_may_have_done_it_and_no_more_is_claimed(tmp_path, monkeypatch):
-    house = mh.House("only reads it", None, [(-3, "Schedule", "Lamp Report"), mh.lamp("on")],
+    house = mh.House("hands it on", None, [(-3, "Schedule", "Lamp Report"), mh.lamp("on")],
                      [mh.auto("schedule", "Lamp Report", ("file", {"name": "Lamp_Report.py"}))],
-                     scripts={"Lamp_Report.py": f"print(indigo.devices[{mh.LAMP}].onState)\n"})
+                     scripts={"Lamp_Report.py": f"lamps.look_after({mh.LAMP})\n"})
     cause = _cause(house, tmp_path, monkeypatch)
     assert cause["confidence"] == "heuristic"
     assert any("so it may have changed it" in e for e in cause["evidence"])
@@ -875,7 +875,7 @@ def test_only_so_many_watched_devices_are_compared_and_that_is_said(tmp_path, mo
         h.device_control_map.history_reader = lambda *a: asked.append(a) or read(*a)
         watched = change_engine.DeviceInquiry._watched_sources
         monkeypatch.setattr(change_engine.DeviceInquiry, "_watched_sources", lambda self: [
-            {**w, "device_id": n} for n, w in enumerate(watched(self), start=1)])
+            {**w, "id": n} for n, w in enumerate(watched(self), start=1)])
     for count, said in ((len(autos), True), (len(autos) - 1, False)):
         asked.clear()
         out = mh.ask(mh.House("many", None, [mh.lamp("on")], autos[:count]),
@@ -987,7 +987,8 @@ def test_claude_bridges_command_beats_a_script_that_may_only_read_it(tmp_path, m
 @pytest.mark.parametrize("tool, args, said", [
     ("execute_device_action", {"device_id": mh.LAMP, "action_type_id": "setLedColour"},
      "ran the plugin action setLedColour on it"),
-    ("execute_indigo_python", {"code": f"print({mh.LAMP})"}, "ran code that names it"),
+    ("execute_indigo_python", {"code": f"import helper\nhelper.go({mh.LAMP})"},
+     "ran code that names it"),
     ("run_script", {"name": "Lamp_Follow.py"}, "ran the script lamp_follow.py, which names it")])
 def test_what_claude_bridge_ran_is_not_claimed_to_have_done_it(tool, args, said, tmp_path,
                                                                monkeypatch):
@@ -1247,13 +1248,36 @@ def test_a_longer_id_in_an_automations_code_is_another_device(tmp_path, monkeypa
     assert _cause(house, tmp_path, monkeypatch)["name"] == "Porch Code"
 
 
-@pytest.mark.parametrize("ident, named", [(OTHER_ID, False), (mh.LAMP, True)])
+@pytest.mark.parametrize("ident, named", [(OTHER_ID, False), (mh.LAMP, True), ("'Reading Lamp'", True),
+                                          ('"Reading Lamp"', True), ("'Reading Lamp 2'", False)])
 def test_a_longer_id_in_code_claude_bridge_ran_is_another_device(ident, named, tmp_path,
                                                                  monkeypatch):
     cause = _cause(_bridge([(0, "execute_indigo_python",
                              {"code": f"indigo.device.turnOn({ident})"})]),
                    tmp_path, monkeypatch)
     assert (cause is not None) is named
+
+
+LOOKS = [f"import json\nprint(json.dumps(indigo.devices[{mh.LAMP}].onState))",
+         f"indigo.devices[{mh.LAMP}].states", f"print({mh.LAMP})",
+         f"indigo.device.turnOn({OTHER_ID})\nprint(indigo.devices[{mh.LAMP}].name)"]
+
+
+@pytest.mark.parametrize("code", LOOKS)
+def test_code_claude_bridge_ran_only_to_look_at_it_is_not_the_cause(code, tmp_path, monkeypatch):
+    assert _cause(_bridge([(-1, "execute_indigo_python", {"code": code})]),
+                  tmp_path, monkeypatch) is None
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+@pytest.mark.parametrize("code", LOOKS[:2])
+def test_a_look_at_it_does_not_hide_the_trigger_that_switched_it(tool, code, tmp_path,
+                                                                 monkeypatch):
+    house = _house("a hidden trigger, seen through its sensor")
+    house.claude = [(-4, "execute_indigo_python", {"code": code})]
+    out = mh.ask(house, tool, tmp_path, monkeypatch)
+    found = out if tool == mh.ONE else out["events"][0]
+    assert found["likely_cause"]["name"] == house.truth
 
 
 # ── A time counted back from now ─────────────────────────────────────────────

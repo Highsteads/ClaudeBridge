@@ -15,12 +15,14 @@ is a data-leaving-the-house operation, strictly more sensitive than a WRITE.
 Original ClaudeBridge implementation.
 """
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from ..base_handler import BaseToolHandler
 from ...common.names import whole_id
-from ...security.egress_guard import EgressDenied, display_url, vet_url
-from ...webhooks.blanking import SETTINGS_BLOCKS
+from ...security.egress_guard import CONFIGURE, EgressDenied, display_url, vet_url
+from ...webhooks.condition_check import (bare_names, missing_everywhere, missing_on,
+                                         never_met)
+from ...webhooks.subscription_manager import NotSaved
 from ...webhooks.subscription_model import (
     DEFAULT_MAX_BODY_BYTES,
     MAX_DWELL_SECONDS,
@@ -29,29 +31,10 @@ from ...webhooks.subscription_model import (
 )
 
 _ALLOWED_ENTITY_TYPES = ("device", "variable")
-# The operators StateFilter implements. Any other one never matches, so a
-# webhook using it would be accepted and never fire.
-_OPERATORS = ("eq", "ne", "gt", "gte", "lt", "lte", "contains", "regex")
 
 
 def _refused(message: str) -> Dict[str, Any]:
     return {"success": False, "argument_refused": True, "error": message}
-
-
-def conditions_refusal(conditions: Dict[str, Any]) -> Optional[str]:
-    """Why these conditions could never fire, or None."""
-    if "any_change" in conditions and conditions["any_change"] is not True:
-        return "any_change only accepts true; leave it out to match on other conditions"
-    for key, cond in conditions.items():
-        if key in SETTINGS_BLOCKS:
-            return (f"{key} cannot be a condition: it holds a plugin's settings, passwords "
-                    f"included. Name a state instead")
-        if isinstance(cond, dict):
-            unknown = [op for op in cond if op not in _OPERATORS]
-            if unknown:
-                return (f"condition '{key}' uses an operator that does not exist "
-                        f"({', '.join(map(str, unknown))}); use one of {', '.join(_OPERATORS)}")
-    return None
 
 
 def auth_token_refusal(token: str) -> Optional[str]:
@@ -74,7 +57,8 @@ class WebhookHandler(BaseToolHandler):
         allowlist_provider: Callable[[], Any],
         enabled_provider: Optional[Callable[[], bool]] = None,
         logger=None,
-        entity_exists: Optional[Callable[[str, int], bool]] = None,
+        entity_reader: Optional[Callable[[str, int], Optional[Dict[str, Any]]]] = None,
+        every_device: Optional[Callable[[], Iterable[Optional[Dict[str, Any]]]]] = None,
     ):
         super().__init__("webhooks", logger)
         self._manager = manager
@@ -83,8 +67,11 @@ class WebhookHandler(BaseToolHandler):
         # Default the gate CLOSED: a missing enabled_provider must refuse create,
         # never silently re-open the outbound-egress channel.
         self._enabled = enabled_provider or (lambda: False)
-        # (entity_type, id) -> does it exist? None skips the check (unit tests).
-        self._entity_exists = entity_exists
+        # (entity_type, id) -> the device or variable as a dict, or None when
+        # there is none. every_device: all of them, with None for one that could
+        # not be read. Left out (unit tests), the checks that need them are not made.
+        self._entity_reader = entity_reader
+        self._every_device = every_device
 
     # ------------------------------------------------------------------
     # create
@@ -121,10 +108,14 @@ class WebhookHandler(BaseToolHandler):
             # any_change fires on every change and short-circuits the transition
             # check, so combining it with a state condition would silently ignore
             # that condition. Refuse the ambiguous combination at create time.
+            try:
+                conditions = bare_names(conditions)
+            except ValueError as exc:
+                return _refused(str(exc))
             if conditions.get("any_change") and len(conditions) > 1:
                 return {"success": False, "argument_refused": True,
                         "error": "any_change cannot be combined with other conditions"}
-            why = conditions_refusal(conditions)
+            why = never_met(entity_type, conditions)
             if why:
                 return _refused(why)
 
@@ -159,25 +150,22 @@ class WebhookHandler(BaseToolHandler):
             if why:
                 return _refused(why)
 
-            if eid is not None and self._entity_exists is not None:
-                try:
-                    exists = self._entity_exists(entity_type, eid)
-                except Exception as exc:
-                    return _refused(f"could not check that {entity_type} {eid} exists "
-                                    f"({type(exc).__name__})")
-                if not exists:
-                    return _refused(f"there is no {entity_type} with id {eid}")
+            why = self._entity_refusal(entity_type, eid, conditions)
+            if why:
+                return _refused(why)
 
             # ── egress firewall (create-time) ──
             allowlist = self._allowlist()
+            # An entry that could not be used may be the very one meant here.
+            unused = "".join(f". Not used: {why}" for why in allowlist.rejected[:5])
             if allowlist.is_empty():
-                return {"success": False, "argument_refused": True, "error": "the webhook allow-list is empty (default-deny). "
-                        "Add an approved host to IndigoSecrets.py WEBHOOK_ALLOWLIST, "
-                        "webhook_allowlist.json, or the plugin config before registering a target."}
+                return _refused(f"the webhook allow-list is empty{' of usable entries' if unused else ''}"
+                                f", and nothing may be sent to a place that is not on it. The owner "
+                                f"can add one to Egress allow-list in {CONFIGURE}{unused}")
             try:
                 vetted = vet_url(webhook_url, allowlist, resolve=True)
             except EgressDenied as e:
-                return {"success": False, "argument_refused": True, "error": f"refused: {e}"}
+                return _refused(f"refused: {e}{unused}")
 
             # Strict tri-state: ONLY an explicit boolean False disables TLS
             # verification. Any other value — the string "false", "", 0, None —
@@ -196,7 +184,11 @@ class WebhookHandler(BaseToolHandler):
                 max_body_bytes=body_cap,
                 description=description or "",
             )
-            self._manager.add(sub)
+            try:
+                self._manager.add(sub)
+            except NotSaved as exc:
+                return _refused(f"{exc}. The Claude Bridge log says why; put that right and "
+                                f"create it again")
             self.info_log(f"created {sub.subscription_id} -> {display_url(webhook_url)}")
             if not verify:
                 self.warning_log(
@@ -233,12 +225,12 @@ class WebhookHandler(BaseToolHandler):
                 sub = self._manager.get(subscription_id)
                 if sub is None:
                     return {"success": False, "argument_refused": True, "error": f"no subscription {subscription_id!r}"}
-                return {"success": True, "subscription": sub.to_dict(include_secrets=False)}
+                return {"success": True, "subscription": self._manager.describe(sub)}
             subs = self._manager.list_all()
             return {
                 "success": True,
                 "count": len(subs),
-                "subscriptions": [s.to_dict(include_secrets=False) for s in subs],
+                "subscriptions": [self._manager.describe(s) for s in subs],
             }
         except Exception as e:
             return self.handle_exception(e, "list_subscriptions")
@@ -247,9 +239,16 @@ class WebhookHandler(BaseToolHandler):
         try:
             if not subscription_id:
                 return {"success": False, "argument_refused": True, "error": "subscription_id is required"}
-            if self._manager.delete(subscription_id):
+            found, saved = self._manager.remove(subscription_id)
+            if found:
                 self.info_log(f"deleted {subscription_id}")
-                return {"success": True, "deleted": subscription_id}
+                reply = {"success": True, "deleted": subscription_id, "persisted": saved}
+                if not saved:
+                    reply["warning"] = ("The webhook is off now and sends nothing, but the change "
+                                        "could not be saved, so it may come back after a "
+                                        "restart. The Claude Bridge log says why. Call "
+                                        "webhook_delete with this id again to try the save again.")
+                return reply
             return {"success": False, "argument_refused": True, "error": f"no subscription {subscription_id!r}"}
         except Exception as e:
             return self.handle_exception(e, "delete_subscription")
@@ -257,6 +256,27 @@ class WebhookHandler(BaseToolHandler):
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
+
+    def _entity_refusal(self, entity_type: str, eid: Optional[int],
+                        conditions: Dict[str, Any]) -> Optional[str]:
+        """Why nothing in this house could ever fire it, or None."""
+        what = f"{entity_type} {eid}" if eid is not None else "the devices"
+        try:
+            if eid is None:
+                if entity_type != "device" or self._every_device is None:
+                    return None
+                return missing_everywhere(self._every_device(), conditions)
+            if self._entity_reader is None:
+                return None
+            entity = self._entity_reader(entity_type, eid)
+            if entity is None:
+                return f"there is no {entity_type} with id {eid}"
+            if entity_type != "device":
+                return None
+            return missing_on(entity, conditions)
+        except Exception as exc:
+            return (f"could not check {what} just now ({type(exc).__name__}), so nothing was "
+                    f"created. Try again in a moment")
 
     @staticmethod
     def _opt_int(value: Any, name: str):

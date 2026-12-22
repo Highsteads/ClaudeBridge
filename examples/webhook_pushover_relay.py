@@ -13,6 +13,9 @@
 # Usage:
 #   python3 webhook_pushover_relay.py --port 9001 --signing-key <KEY>
 #
+# In Plugins > Claude Bridge > Configure, a relay on the Indigo Mac itself needs
+# 127.0.0.1/32 in Egress allow-list and 127.0.0.1 in Plain-HTTP allow-list.
+#
 # Credentials are read from IndigoSecrets.py (the estate convention), once, when
 # the relay starts:
 #   PUSHOVER_USER_TOKEN  — your Pushover user key (already present)

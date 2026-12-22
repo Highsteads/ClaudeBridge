@@ -13,6 +13,7 @@
 
 import glob
 import os
+import socket
 import sys
 import types
 import urllib.parse
@@ -131,6 +132,9 @@ _install_indigo_stub()
 # CLAUDEBRIDGE_LIVE_TESTS=1, a test that touched one fails, so no ordinary run
 # can read the house's database, logs, secrets or installed plugins (audit E8).
 # A scratch folder never lies under it, so nothing legitimate is caught.
+# The same goes for the network: a test may speak to a server it started itself,
+# on a port the system picked, and to nothing else. A connection to Indigo's own
+# ports or to another machine is stopped before it is made, and the test fails.
 
 HOUSE_ROOT = "/Library/Application Support/Perceptive Automation"
 _HOUSE_PREFIX = HOUSE_ROOT.lower() + "/"
@@ -138,9 +142,26 @@ _HOUSE_EVENTS = {"open", "os.listdir", "os.scandir", "glob.glob", "sqlite3.conne
                  "os.chdir", "shutil.copyfile", "shutil.copytree"}
 _HOUSE_TOUCHES = []
 _HOUSE_WATCH = {"on": False}
+_OWN_MACHINE = {"127.0.0.1", "::1", "localhost"}
+_PICKED_PORTS = 32768                    # and above: what macOS and Linux give for port 0
+
+
+def _refuse_a_connection_out(sock, address):
+    """`address` is what a socket is about to be connected to. A path is a
+    socket file on this machine, and connecting a UDP socket sends nothing."""
+    if sock.type != socket.SOCK_STREAM or not isinstance(address, tuple) or len(address) < 2:
+        return
+    host, port = address[:2]
+    if host in _OWN_MACHINE and isinstance(port, int) and port >= _PICKED_PORTS:
+        return
+    _HOUSE_TOUCHES.append(f"connect {host} {port}")
+    raise ConnectionRefusedError(f"a test tried to connect to {host} port {port}")
 
 
 def _house_hook(event, args):
+    if event == "socket.connect" and _HOUSE_WATCH["on"]:
+        _refuse_a_connection_out(*args)
+        return
     if not _HOUSE_WATCH["on"] or event not in _HOUSE_EVENTS or not args:
         return
     path = args[0]
@@ -179,7 +200,7 @@ def _house_untouched():
         _HOUSE_WATCH["on"] = False
     touched = _HOUSE_TOUCHES[start:]
     if touched:
-        pytest.fail("this test read the house's own files without "
+        pytest.fail("this test read the house's own files, or connected to something that is not its own, without "
                     f"CLAUDEBRIDGE_LIVE_TESTS=1: {touched[:3]}", pytrace=False)
 
 
@@ -189,6 +210,15 @@ def _scratch_home(tmp_path_factory, monkeypatch):
     can read or write the real ~/.mcp.json, ~/.claude/settings.json or any
     other dotfile, whatever it calls."""
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
+def _no_actions_left_stuck():
+    """Which plugins are still busy with a call is kept for every caller alike."""
+    from mcp_server.common import stuck_actions
+    stuck_actions.clear()
+    yield
+    stuck_actions.clear()
 
 
 @pytest.fixture(autouse=True)

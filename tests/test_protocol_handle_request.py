@@ -156,6 +156,16 @@ def test_known_session_passes_and_updates_last_seen(tmp_path):
     assert h._sessions[sid]["last_seen"] >= before
 
 
+def test_a_session_in_use_is_not_dropped_as_idle(tmp_path):
+    h = _make_handler(tmp_path)
+    sid = _initialize(h)
+    h._sessions[sid]["last_seen"] -= h._session_idle_ttl * 2     # opened long ago
+    ping = {"jsonrpc": "2.0", "id": 4, "method": "ping"}
+    assert _post(h, ping, {"mcp-session-id": sid})["status"] == 200
+    _initialize(h)                      # a new session clears out the idle ones
+    assert _post(h, ping, {"mcp-session-id": sid})["status"] == 200
+
+
 # ── Protocol-version header ───────────────────────────────────────────────────
 
 def test_mismatched_protocol_version_header_is_rejected(tmp_path):

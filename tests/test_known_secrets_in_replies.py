@@ -10,12 +10,14 @@
 
 import json
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from conftest import DISPATCH_KEY, dispatch_tool
 from mcp_server.security import ScopeManager
+from mcp_server.security.secret_redactor import SecretRedactor
 from mcp_server.tools.home_status import home_status_handler as hs
 from test_plugin_restarts import (PID, STARTED, STARTING, STOPPED,  # noqa: F401 (house)
                                   STOPPING, house)
@@ -75,3 +77,27 @@ def test_a_line_of_a_page_that_will_not_parse(reader):
                          plugin_dev_tools_handler=checks)
     assert "is not closed" in phone and KEY not in phone
     assert KEY in desk
+
+
+def test_a_password_kept_only_in_the_plugins_own_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules["indigo"], "server", SimpleNamespace(
+        getInstallFolderPath=lambda: str(tmp_path / "Indigo 2025.2")))
+    keys = tmp_path / "read-only-scopes.json"
+    keys.write_text(json.dumps({"tokens": {DISPATCH_KEY: {"name": "phone",
+                                                          "scopes": ["read"]}}}),
+                    encoding="utf-8")
+    keys.chmod(0o600)
+    line = {"success": True, "html": {"problems": [f"sent {KEY} and was refused"]}}
+    said = json.dumps(dispatch_tool(
+        tmp_path, "plugin_check", {"plugin_name": "Widget", "checks": ["html"]},
+        plugin_dev_tools_handler=SimpleNamespace(plugin_node_check_html=lambda name: line),
+        plugin=SimpleNamespace(pluginPrefs={"widget_password": KEY}), _secret_redactor=None,
+        scope_manager=ScopeManager(scopes_file=str(keys), logger=logging.getLogger("t"))))
+    assert "and was refused" in said and KEY not in said
+
+
+def test_a_password_held_inside_a_setting_of_the_plugins_own():
+    held = {"widget_password": {"front": [KEY]}}
+    redactor = SecretRedactor(secrets_py_path=None, iws_secrets_path=None,
+                              extra_values=lambda: held)
+    assert redactor.load() == {KEY: "widget_password"}

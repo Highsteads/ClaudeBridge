@@ -85,8 +85,8 @@ def test_a_line_that_neither_sends_nor_reports_says_nothing_of_it(tmp_path, monk
 
 
 def test_only_the_three_interfaces_log_all_they_send(tmp_path, monkeypatch):
-    # Another plugin of Indigo's own, which may switch it and say nothing.
-    monkeypatch.setattr(engine, "_INDIGOS", "com.example.")
+    # Even for a device that counts as Indigo's own, when another source reported it.
+    monkeypatch.setattr(engine, "is_native", lambda plugin_id: True)
     line = (0, "Example Lamps", 'received "Reading Lamp" is off')
     assert mh.OWN_PLUGIN.startswith("com.example.")
     assert _asked(tmp_path, monkeypatch, plugin=mh.OWN_PLUGIN, last=line).get("name") != ITSELF

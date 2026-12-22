@@ -386,20 +386,18 @@ def coerce_value(value: Any, types: Set[str]) -> Any:
     convert cleanly is returned unchanged for the handler to judge."""
     if not isinstance(value, str):
         return value
-    # Every branch below needs the schema to accept a non-string type (or to
-    # declare none), so a string-only property falls through all of them and
-    # gets back exactly what was sent. An id-or-name property (number|string)
-    # still turns plain digits into an id, as the proxy always did.
-    undeclared = not types
+    # Every branch below needs the schema to name a non-string type, so a
+    # string-only property, and one that names no type at all, falls through
+    # them all and gets back exactly what was sent. An id-or-name property
+    # (number|string) still turns plain digits into an id.
     text = value.strip()
 
-    if (undeclared or types & {"array", "object"}) and text[:1] in ("[", "{"):
+    if types & {"array", "object"} and text[:1] in ("[", "{"):
         try:
             parsed = json.loads(text)
         except (ValueError, TypeError):
             parsed = None
-        if (undeclared and parsed is not None) \
-                or ("array" in types and isinstance(parsed, list)) \
+        if ("array" in types and isinstance(parsed, list)) \
                 or ("object" in types and isinstance(parsed, dict)):
             # JSON inside a string is parsed here for the first time, so the
             # check made on the request itself has not seen what it holds.
@@ -409,11 +407,11 @@ def coerce_value(value: Any, types: Set[str]) -> Any:
                                       f"(at {half}); nothing was run")
             return parsed
 
-    if undeclared or types & {"integer", "number"}:
+    if types & {"integer", "number"}:
         as_int = _as_int(text)
         if as_int is not None:
             return as_int
-    if undeclared or "number" in types:
+    if "number" in types:
         as_float = _as_float(text)
         if as_float is not None:
             return as_float

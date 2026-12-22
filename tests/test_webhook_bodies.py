@@ -10,6 +10,7 @@
 # Version:     1.0
 
 import json
+import time
 
 import pytest
 
@@ -114,9 +115,7 @@ def test_a_dwell_message_hides_it_too(rig):
     new = _device({"pincode": NEW_PIN}, onState=True)
     rig.manager.set_entity_reader(lambda kind, eid: new)
     rig.manager.evaluate_device_change(old, new)
-    timer = next(iter(rig.manager._dwell._timers.values()))
-    timer.cancel()
-    timer.function()
+    assert rig.manager._dwell.run_due(time.monotonic() + 61) == 1
     rig.run(0)
     body = rig.sent[0][-1].decode()
     assert NEW_PIN not in body and json.loads(body)["state"]["dwell_seconds"] == 60

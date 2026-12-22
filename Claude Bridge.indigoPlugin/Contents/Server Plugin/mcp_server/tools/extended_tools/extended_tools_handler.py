@@ -224,8 +224,7 @@ class ExtendedToolsHandler(BaseToolHandler):
         gone, and what else went or was left behind."""
         reply = {"success": True, **reply}
         delete_effects.note_effects(reply, effects, before)
-        self.log_tool_outcome(tool, reply["success"],
-                              reply.get("message") or reply.get("error", ""))
+        self.log_delete(tool, reply)
         return reply
 
     def delete_device(self, device_id) -> Dict[str, Any]:
@@ -821,7 +820,7 @@ class ExtendedToolsHandler(BaseToolHandler):
                             f"the whole network, or check this is a Z-Wave device."
                         ),
                     }
-                if not node.isdigit():
+                if not (node.isascii() and node.isdigit()):
                     return {
                         "success": False,
                         "error": (

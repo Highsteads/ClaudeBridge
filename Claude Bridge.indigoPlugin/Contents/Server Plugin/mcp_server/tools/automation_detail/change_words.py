@@ -58,8 +58,8 @@ _LEVEL = re.compile(r"\b(?:brightness|level|dimmed|dim|brighten(?:ed)?|position|
 _COMMAND = re.compile(r"\s*sent\b(?!.*\b(?:status|energy|battery) request\b)", re.IGNORECASE)
 _REPORT = re.compile(r"\s*received\b", re.IGNORECASE)
 _HOW = re.compile(r"\(((?:[^()]|\([^()]*\))+)\)\s*$")
-# "set to 50%", but not "is at 84% charge".
-_PERCENT = re.compile(r"\b(?:set|sent|is|to|now|at)\b[^\d,;]{0,20}(\d+(?:\.\d+)?)\s?%"
+# "set to 50%" and "-> 50%", but not "is at 84% charge".
+_PERCENT = re.compile(r"(?:\b(?:set|sent|is|to|now|at)\b|->|=>|\u2192)[^\d,;]{0,20}(\d+(?:\.\d+)?)\s?%"
                       r"(?!\s*(?:charg|batter|humid|rh\b|full\b|signal))", re.IGNORECASE)
 _NAMED_SPEED = re.compile(r"\bspeed\b[^\d,;]{0,20}\b(?:off|low|med(?:ium)?|high|max(?:imum)?"
                           r"|min(?:imum)?|auto)\b", re.IGNORECASE)
@@ -158,6 +158,67 @@ def change_topic(what: str) -> Optional[str]:
     if _MODE.search(what or ""):
         return "mode"
     return None
+
+
+# What a plugin says when it did something, and when it only tells how things are.
+_DID = r"\b(?:turn|switch|toggl|dimm|brighten|clos|open|lock|unlock)(?:ed|ing|s|es)\b"
+_DOING = re.compile(_DID + r"|\b(?:applied|commanded)\b|->|=>|\u2192", re.IGNORECASE)
+# "Set" and "sent" say so only of what they are aimed at: "set Hall Light to
+# off", "sent off to Hall Light", "Hall Light set to off".
+_AIMED_AT_IT = re.compile(r"\b(?:sent|sending|set|setting)\s+(?:(?:an?|the|on|off|open|closed?"
+                          r"|lock|unlock|command|to)\s+)*[\"']?$", re.IGNORECASE)
+_SET_TO_IT = re.compile(r"[\"']?\s+set\s+to\b", re.IGNORECASE)
+# A line about a message passes the news on, and its writer changed nothing.
+_A_MESSAGE = re.compile(r"\b(?:notif(?:y|ied|ications?)|messages?|e-?mail(?:s|ed)?"
+                        r"|announce(?:d|ments?)?|webhooks?)\b", re.IGNORECASE)
+_PASSED_ON = re.compile(r"\b(?:sent|sending|told|tell(?:s|ing)?|said|say(?:s|ing)?|spoke|speaking"
+                        r"|post(?:ed|ing)?|log(?:s|ged|ging)?|push(?:ed|over)?|alert(?:s|ed)?"
+                        r"|text(?:s|ed)?|sms|get|put|https?|reports?|reported)\b", re.IGNORECASE)
+_TELLING = re.compile(r"\b(?:is|are|was|were|has been|already|still|unchanged|skipped|ignored"
+                      r"|reports?|reported|reads?|if|when|will|would|should|because|after|since"
+                      r"|until|unless|waiting|saw|seen)\b", re.IGNORECASE)
+
+
+def done_to(line: str, name: str) -> Optional[str]:
+    """The way a line says its writer switched this device, or None when it
+    does not. "Day state: Hall Light -> off, Porch Light -> on" says a thing
+    of each; "Turned off Hall Light and Porch Light" says one of both.
+    "Notification sent: Hall Light turned off" only passes the news on."""
+    line = _STAMP.sub("", line)
+    found = re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", line, re.IGNORECASE)
+    if not found:
+        return None
+    before, after = line[:found.start()], line[found.end():]
+    head = re.split(r"[;:]", before)[:-1]
+    if _A_MESSAGE.search(f"{before} {after}") or _PASSED_ON.search(" ".join(head)) \
+            or _in_a_quote(before, after):
+        return None
+    aimed = _AIMED_AT_IT.search(before)
+    if aimed and re.match(r"\W*" + _DID, after, re.IGNORECASE):
+        return None             # "sent Hall Light turned off to the phone"
+    aimed = aimed or _SET_TO_IT.match(after)
+    after = re.split(r"[,;:.(]|\band\b", after, maxsplit=1)[0]
+    lead = re.split(r"[;:.]", before)[-1]
+    own = re.split(r",|\band\b", lead)[-1]
+    for text in (f"{own} {after}", lead):
+        if _TELLING.search(text) or _NOT_A_CHANGE.search(text):
+            return None
+        way = change_direction(text) if aimed or _DOING.search(text) else None
+        if way:
+            return way
+        if after.strip(" \"'"):
+            return None
+    return None
+
+
+def _in_a_quote(before: str, after: str) -> bool:
+    """Is the name one word of a longer text in quotes: a message quoted?"""
+    for first, last in ('""', "''", "\u201c\u201d", "\u2018\u2019"):
+        opened = (before.count(first) % 2 if first == last else
+                  before.count(first) > before.count(last))
+        if opened and last in after and not (before.endswith(first) and after.startswith(last)):
+            return True
+    return False
 
 
 def compare_directions(one: Optional[str], other: Optional[str]) -> str:

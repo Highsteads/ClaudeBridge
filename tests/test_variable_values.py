@@ -244,3 +244,10 @@ def test_the_home_status_and_the_audit_hide_it(monkeypatch):
 
 def test_the_tools_description_says_who_can_read_one():
     assert "admin" in registry.spec_for("get_variable_by_id").description
+
+
+def test_a_read_only_variable_is_not_written(house):
+    house.variables[PLAIN_ID].readOnly = True
+    got = _call(house, "variable_update", {"variable_id": PLAIN_ID, "value": "home"}, "desk")
+    assert "read-only" in got["error"] and got.get("success") is not True
+    assert house.variables[PLAIN_ID]["value"] == "away"

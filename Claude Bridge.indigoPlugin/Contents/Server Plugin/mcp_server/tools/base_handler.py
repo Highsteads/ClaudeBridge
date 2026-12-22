@@ -122,6 +122,14 @@ class BaseToolHandler:
         # Concise logging - parameters will be shown in outcome if needed
         pass
     
+    def log_delete(self, tool: str, reply: dict) -> None:
+        """A delete's one line in the log: a warning, but not a failure, when
+        what was deleted was not seen to go."""
+        if reply["confirmed"]:
+            self.log_tool_outcome(tool, True, reply["message"])
+        else:
+            self.logger.warning(self._line(f"{tool}: {reply['message']}"))
+
     def log_tool_outcome(self, operation: str, success: bool, details: str = "", count: int = None,
                          query_info: dict = None, level: Optional[int] = None) -> None:
         """

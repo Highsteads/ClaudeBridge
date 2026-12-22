@@ -22,7 +22,8 @@ from types import SimpleNamespace
 from xml.sax.saxutils import escape
 
 LAMP, SENSOR, DOOR, STAT, GATE = 111222333, 444555666, 222333444, 333444555, 555666777
-PLUG = 666777888
+PLUG, TIMER = 666777888, 888999111
+VARIABLE = 999111222
 OWN_PLUGIN = "com.example.lamps"
 DOOR_PLUGIN = "com.example.doors"
 PLUGIN_NAMES = {OWN_PLUGIN: "Example Lamps", DOOR_PLUGIN: "Barn Doors",
@@ -30,7 +31,7 @@ PLUGIN_NAMES = {OWN_PLUGIN: "Example Lamps", DOOR_PLUGIN: "Barn Doors",
                 "com.perceptiveautomation.indigoplugin.zwave": "Z-Wave"}
 ZWAVE = "com.perceptiveautomation.indigoplugin.zwave"
 NAMES = {LAMP: "Reading Lamp", SENSOR: "Porch Sensor", DOOR: "Barn Door", STAT: "Study Stat",
-         GATE: "Side Gate Lock", PLUG: "Reading Lamp Plug"}
+         GATE: "Side Gate Lock", PLUG: "Reading Lamp Plug", TIMER: "Porch Timer"}
 GROUP = 777888999
 _LOG = logging.getLogger("made-up-houses")
 
@@ -82,11 +83,15 @@ def _step(step, device):
 
 
 def auto(kind, name, *steps, hidden=False, enabled=True, watches=None, change=110, at=None,
-         only_if_dark=False, device=LAMP, value=None, spread=0):
-    """One automation: kind 'trigger', 'schedule' or 'action_group'."""
+         only_if_dark=False, device=LAMP, value=None, spread=0, variable=False, event=False, days=None):
+    """One automation: kind 'trigger', 'schedule' or 'action_group'. A trigger
+    watches a device's on/off state, the VARIABLE, or (event) a plugin's
+    event about the device it watches. A schedule runs every day unless days
+    gives other fields for its day pattern."""
     return SimpleNamespace(kind=kind, name=name, steps=steps, hidden=hidden, enabled=enabled,
                            watches=watches, change=change, at=at, dark=only_if_dark,
-                           device=device, value=value, spread=spread)
+                           device=device, value=value, spread=spread, variable=variable,
+                           event=event, days=days or {})
 
 
 def _database(house):
@@ -103,7 +108,17 @@ def _database(house):
                      if a.dark else _tag("Type", 0))
         head += (_tag("Enabled", a.enabled) + f'<Condition type="dict">{condition}</Condition>'
                  + f'<ActionGroup type="dict">{steps}</ActionGroup>')
-        if a.kind == "trigger":
+        if a.kind == "trigger" and a.variable:
+            head += (_tag("Class", 502) + _tag("VarID", VARIABLE) + _tag("VarChange", a.change)
+                     + _tag("VarValue", a.value if a.value is not None else ""))
+            parts[a.kind] += f'<Trigger type="dict">{head}</Trigger>'
+        elif a.kind == "trigger" and a.event:
+            head += (_tag("Class", 598) + _tag("PluginID", OWN_PLUGIN)
+                     + f'<MetaProps type="dict"><{OWN_PLUGIN} type="dict">'
+                     + _tag("watched", str(a.watches or SENSOR))
+                     + f'</{OWN_PLUGIN}></MetaProps>')
+            parts[a.kind] += f'<Trigger type="dict">{head}</Trigger>'
+        elif a.kind == "trigger":
             head += (_tag("Class", 501) + _tag("DeviceID", a.watches or SENSOR)
                      + _tag("DeviceStateSelector", "onOffState")
                      + _tag("DeviceStateChange", a.change)
@@ -111,15 +126,17 @@ def _database(house):
             parts[a.kind] += f'<Trigger type="dict">{head}</Trigger>'
         else:
             seconds = house.clock_seconds + (a.at or 0) if a.at is not None else 3600
-            head += (_tag("Class", 100) + _tag("TimeType", 0) + _tag("DateType", 0)
-                     + _tag("Time", seconds % 86400) + _tag("RepeatInterval", 1)
-                     + _tag("RandomizeAmount", a.spread))
+            head += (_tag("Class", 100) + _tag("TimeType", 0) + _tag("Time", seconds % 86400)
+                     + _tag("RandomizeAmount", a.spread) + "".join(
+                         _tag(k, v) for k, v in {"DateType": 0, "RepeatInterval": 1,
+                                                 **a.days}.items()))
             parts[a.kind] += f'<TDTrigger type="dict">{head}</TDTrigger>'
     devices = "".join(f'<Device type="dict">{_tag("ID", i)}{_tag("Name", n)}</Device>'
                       for i, n in NAMES.items())
     return (f'<?xml version="1.0" encoding="UTF-8"?><Database type="dict">'
             f'<DeviceList type="vector">{devices}</DeviceList>'
-            f'<VariableList type="vector"></VariableList>'
+            f'<VariableList type="vector"><Variable type="dict">'
+            f'{_tag("ID", VARIABLE)}{_tag("Name", "Evening")}</Variable></VariableList>'
             f'<TriggerList type="vector">{parts["trigger"]}</TriggerList>'
             f'<TDTriggerList type="vector">{parts["schedule"]}</TDTriggerList>'
             f'<ActionGroupList type="vector">{parts["action_group"]}</ActionGroupList>'
@@ -162,6 +179,24 @@ EITHER_WAY = (f"import indigo\nif indigo.devices[{SENSOR}].onState:\n"
 ONLY_OFF = f"import indigo\nindigo.device.turnOff({LAMP})\n"
 ON_FILE = {"Reading_Lamp_On.py": f"import indigo\nindigo.device.turnOn({LAMP})\n"}
 OFF_FILE = {"Reading_Lamp_Off.py": f"import indigo\nindigo.device.turnOff({LAMP})\n"}
+
+
+# Three scripts that name the lamp: one turns it off and says so, one turns it
+# on, and one only looks at it. Two hidden triggers and a schedule run the first.
+SAID_OFF = (-0.1, "Script", "[12:00:00.000] Reading Lamp turned off: the hall is quiet")
+HALL_FILES = {
+    "Hall_Off.py": f"LAMP = {LAMP}\n\ndef log(message):\n    indigo.server.log(f'[{{now()}}] "
+                   f"{{message}}')\n\ndef main():\n    lamp = indigo.devices[LAMP]\n"
+                   f"    indigo.device.turnOff(lamp.id)\n"
+                   f"    log(f'{{lamp.name}} turned off: the hall is quiet')\n\nmain()\n",
+    "Hall_On.py": f"indigo.device.turnOn({LAMP})\nindigo.server.log('Reading Lamp turned on')\n",
+    "Hall_Look.py": f"lamp = indigo.devices[{LAMP}]\n"
+                    f"indigo.server.log(f'{{lamp.name}} turned off: the hall is quiet')\n"}
+HALL_AUTOS = [
+    auto("trigger", "Hall Quiet", ("file", {"name": "Hall_Off.py"}), hidden=True, change=111),
+    auto("trigger", "Hall Busy", ("file", {"name": "Hall_On.py"}), hidden=True),
+    auto("trigger", "Hall Report", ("file", {"name": "Hall_Look.py"}), hidden=True, change=111),
+    auto("schedule", "Hall Night", ("file", {"name": "Hall_Off.py"}), hidden=True)]
 
 
 def houses():
@@ -418,6 +453,48 @@ def houses():
               [(-0.4, "Trigger", "Porch Lamp On"), lamp("on", "INSTEON"),
                (300, "House Watcher", 'told everybody "Reading Lamp" is on')],
               [auto("trigger", "Porch Lamp On", ("on",))], plugin="", changes=1),
+        # A script's own line, and who ran the script.
+        House("one file can have written the line, and one trigger was due", "Hall Quiet",
+              [SAID_OFF, lamp("off")], HALL_AUTOS, scripts=HALL_FILES,
+              history={SENSOR: [(-900, {"onoffstate": 1}), (-2, {"onoffstate": 0})]}),
+        House("one file can have written the line, and nothing says who ran it", "Hall_Off.py",
+              [SAID_OFF, lamp("off")], HALL_AUTOS + [
+                  auto("trigger", "Hall Empty", ("file", {"name": "Hall_Off.py"}), hidden=True)],
+              scripts=HALL_FILES),
+        House("the only one left that can have run it", "Hall Quiet",
+              [SAID_OFF, lamp("off")], HALL_AUTOS, scripts=HALL_FILES),
+        House("a trigger on a variable was due", "Evening Ends",
+              [SAID_OFF, lamp("off")], HALL_AUTOS + [
+                  auto("trigger", "Evening Ends", ("file", {"name": "Hall_Off.py"}), hidden=True,
+                       variable=True, change=2, value="done")], scripts=HALL_FILES,
+              history={VARIABLE: [(-900, {"value": "dusk"}), (-1, {"value": "done"})],
+                       SENSOR: [(-900, {"onoffstate": 1})]}),
+        House("a plugin's event about a timer was due", "Timer Out",
+              [SAID_OFF, lamp("off")], HALL_AUTOS + [
+                  auto("trigger", "Timer Out", ("file", {"name": "Hall_Off.py"}), hidden=True,
+                       watches=TIMER, event=True)], scripts=HALL_FILES,
+              history={TIMER: [(-900, {"status": "set"}), (-1, {"status": "out"})],
+                       SENSOR: [(-900, {"onoffstate": 1})]}),
+        House("a plugin's event alone is no cause", None, [lamp("off")],
+              [auto("trigger", "Timer Out", ("off",), hidden=True, watches=TIMER, event=True)],
+              history={TIMER: [(-900, {"status": "set"}), (-20, {"status": "out"})]},
+              could_be="Timer Out"),
+        # Another plugin that says it did it.
+        House("another plugin says what it set each device to", "House Watcher",
+              [lamp("off"), (3, "House Watcher",
+                             "Day state applied: Hall Light -> on, Reading Lamp -> off")]),
+        House("another plugin says why it switched it", "House Watcher",
+              [(-0.2, "House Watcher", "Reading Lamp turned off: the room had been empty for 60 "
+                                       "seconds"), lamp("off")]),
+        House("another plugin only tells how it is", None,
+              [(-0.2, "House Watcher", "Reading Lamp is off"), lamp("off")]),
+        House("another plugin says the opposite", None,
+              [(-0.2, "House Watcher", "Day state applied: Hall Light -> off, Reading Lamp -> on"),
+               lamp("off")]),
+        House("a decoded step goes before another plugin's word", "Porch Lamp Off",
+              [(-0.4, "Trigger", "Porch Lamp Off"), lamp("off"),
+               (1, "House Watcher", "Reading Lamp turned off")],
+              [auto("trigger", "Porch Lamp Off", ("off",))]),
     ]
 
 
@@ -475,7 +552,8 @@ def open_house(house, tmp_path, monkeypatch):
         SimpleNamespace(id=i, name=n, pluginId=house.plugin if i == house.device else OWN_PLUGIN,
                         displayStateId={DOOR: "doorState", STAT: "temperatureInput1"}.get(
                             i, "onOffState"),
-                        states={"doorState": "closed"} if i == DOOR else {}, globalProps={})
+                        states={DOOR: {"doorState": "closed"}, SENSOR: {"onOffState": False},
+                                TIMER: {"status": ""}}.get(i, {}), globalProps={})
         for i, n in NAMES.items()]
     cmap.script_dirs_provider = lambda: [str(scripts), str(other)]
     h.automation_detail_handler.script_dirs_provider = lambda: [str(scripts), str(other)]
@@ -491,11 +569,12 @@ def _write_history(house, path):
         columns = sorted({c for _, values in rows for c in values})
         kinds = {c: "TEXT" if any(isinstance(v.get(c), str) for _, v in rows) else
                  "BOOL" if c in ("onoffstate", "doorstate_open") else "REAL" for c in columns}
-        conn.execute(f"CREATE TABLE device_history_{did} (id INTEGER PRIMARY KEY, ts TIMESTAMP, "
+        table = f"{'variable' if did == VARIABLE else 'device'}_history_{did}"
+        conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, ts TIMESTAMP, "
                      + ", ".join(f'"{c}" {kinds[c]}' for c in columns) + ")")
         for offset, values in sorted(rows, key=lambda r: r[0]):
             ts = house.at(offset).astimezone(datetime.timezone.utc).replace(tzinfo=None)
-            conn.execute(f"INSERT INTO device_history_{did} (ts, {', '.join(columns)}) VALUES "
+            conn.execute(f"INSERT INTO {table} (ts, {', '.join(columns)}) VALUES "
                          f"(?{', ?' * len(columns)})",
                          [ts.isoformat(sep=" ")] + [values.get(c) for c in columns])
     conn.commit()

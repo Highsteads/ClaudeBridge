@@ -91,7 +91,8 @@ def energy_history(ctx, days=14, compare=False, compare_offset_days=None):
           "own database (db_file) and the SQL Logger's history database (history_db), the local web "
           "server URL, the Reflector's URL and connection status (url is null when no "
           "Reflector is active), the configured latitude/longitude, and sunrise and sunset "
-          "for date_iso (YYYY-MM-DD, default today)."),
+          "for date_iso (YYYY-MM-DD, default today). go_between_warnings names any client "
+          "whose copy of indigo_mcp_proxy.py is out of date, and the cure."),
       properties={"date_iso": string("Optional YYYY-MM-DD for sunrise/sunset (default today)")})
 def server_info(ctx, date_iso=None):
     st, ext = ctx.system_tools_handler, ctx.extended_tools_handler
@@ -125,6 +126,10 @@ def server_info(ctx, date_iso=None):
     reply["sun"] = {"date": rise.get("date", date_iso) if isinstance(rise, dict) else date_iso,
                     "sunrise": _part("sunrise", rise, "sunrise"),
                     "sunset": _part("sunset", ext.calculate_sunset(date_iso), "sunset")}
+    seen = getattr(ctx, "proxy_seen", None)
+    old = seen.warnings() if seen is not None else []
+    if old:
+        reply["go_between_warnings"] = old
     if errors:
         reply["errors"] = errors
     return reply

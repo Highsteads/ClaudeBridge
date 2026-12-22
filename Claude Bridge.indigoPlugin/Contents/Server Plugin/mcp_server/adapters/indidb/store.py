@@ -13,7 +13,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .parser import ParsedDb, parse_indidb
 from .reverse_index import build_reverse_index
@@ -38,6 +38,23 @@ FRESHNESS_NOTE = (
     "the server rewrites within minutes of changes — very recent edits may "
     "not be reflected yet."
 )
+
+
+def unread_warning(freshness: Dict[str, Any]) -> Optional[str]:
+    """What a reply resting on the database file has to say about it, or None
+    when the file was read whole and is the current one. `freshness` is
+    IndiDbStructureStore.freshness()'s answer."""
+    if not freshness.get("available"):
+        return ("Indigo's database file could not be read, so no trigger, schedule or "
+                "action group was checked. Finding none here does not mean there is none.")
+    if freshness.get("stale"):
+        return str(freshness.get("note"))
+    skipped = freshness.get("skipped_records")
+    if skipped:
+        return (f"{skipped} automation record{' was' if skipped == 1 else 's were'} not "
+                f"readable, so a use in {'it' if skipped == 1 else 'one of them'} would be "
+                f"missed.")
+    return None
 
 
 class IndiDbStructureStore:
@@ -99,11 +116,20 @@ class IndiDbStructureStore:
         return getattr(snapshot, attr)
 
     def find_references(self, entity_kind: str, entity_id: int) -> List[Dict[str, Any]]:
-        """Role-tagged containers referencing (entity_kind, entity_id)."""
+        """Role-tagged containers referencing (entity_kind, entity_id). The kind
+        "house_wide" with an action code gives those with that all-devices step."""
         snapshot = self._refresh_if_stale()
         if snapshot is None or snapshot.reverse_index is None:
             return []
         return snapshot.reverse_index.references_to(entity_kind, entity_id)
+
+    def undecoded_steps(self) -> List[Tuple[str, int, Any]]:
+        """(kind, id, class) of every step of a class Claude Bridge has no table
+        for, so a reply can say how many it could not read."""
+        snapshot = self._refresh_if_stale()
+        if snapshot is None or snapshot.reverse_index is None:
+            return []
+        return list(snapshot.reverse_index.undecoded)
 
     def lookup_name(self, entity_kind: str, entity_id: int) -> Optional[str]:
         """Name resolution from the file (devices/variables/automations)."""
@@ -139,7 +165,7 @@ class IndiDbStructureStore:
             result["note"] = (
                 f"{FRESHNESS_NOTE} WARNING: {snapshot.skipped_records} "
                 "automation record(s) were skipped during parsing "
-                "(missing/unparseable ID) — results may be incomplete.")
+                "(missing/unparseable ID, or not readable) — results may be incomplete.")
         with self._lock:
             failed_key, missing = self._failed_key, self._file_missing
         if failed_key is not None:
@@ -196,6 +222,10 @@ class IndiDbStructureStore:
                     and path == self._snapshot.path
                     and stat.st_mtime == self._snapshot.mtime
                     and stat.st_size == self._snapshot.size):
+                # The file held is the file on disk: a newer one that would
+                # not parse has gone, so nothing is out of date any more.
+                self._failed_key, self._failed_count = None, 0
+                self._failed_retry_at = 0.0
                 return self._snapshot
 
             key = (path, stat.st_mtime, stat.st_size)
@@ -209,6 +239,7 @@ class IndiDbStructureStore:
                 parsed.mtime = stat.st_mtime
                 parsed.size = stat.st_size
                 parsed.reverse_index = build_reverse_index(parsed)
+                parsed.skipped_records += parsed.reverse_index.failed
                 self._snapshot = parsed
                 self._failed_key, self._failed_count = None, 0
                 elapsed_ms = (time.monotonic() - started) * 1000
@@ -218,7 +249,7 @@ class IndiDbStructureStore:
                     self.logger.warning(
                         f"[indidb] {parsed.skipped_records} automation "
                         f"record(s) skipped during parse (missing/unparseable "
-                        f"ID) — automation tools may under-report")
+                        f"ID, or not readable) — automation tools may under-report")
             except Exception as exc:
                 # A mid-rewrite read can hand us a torn file. Keep the last
                 # good snapshot; retry after a back-off that grows while the

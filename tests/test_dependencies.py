@@ -87,3 +87,10 @@ def test_an_id_that_is_nothings_is_refused_and_indigo_is_not_asked(asked, kind, 
     noun = kind.replace("_", " ")
     assert reply["success"] is False and noun in reply["error"]
     assert asked == []
+
+
+def test_what_indigo_says_depends_on_it_comes_back(asked, monkeypatch):
+    found = {"triggers": [{"ID": 401000001, "Name": "Hall Motion"}], "schedules": []}
+    monkeypatch.setattr(sys.modules["indigo"].device, "getDependencies", lambda oid: found)
+    reply = _dependencies("device", LAMP)
+    assert reply["dependencies"] == found

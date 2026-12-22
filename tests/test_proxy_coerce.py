@@ -74,7 +74,7 @@ def test_json_object_not_forced_into_an_array_property():
 
 
 def test_id_or_name_property_turns_digits_into_an_id():
-    assert coerce_value("1455635812", allowed_types(ID)) == 1455635812
+    assert coerce_value("1000000702", allowed_types(ID)) == 1000000702
     assert coerce_value("Kitchen Lamp", allowed_types(ID)) == "Kitchen Lamp"
 
 
@@ -83,13 +83,9 @@ def test_boolean_property_accepts_true_false_text(val, expected):
     assert coerce_value(val, allowed_types(BOOL)) is expected
 
 
-# ── Undeclared properties keep the old conservative rules ────────────────────
+# ── A property that names no type gets exactly what was sent ─────────────────
 
-def test_undeclared_plain_integer_coerced():
-    assert coerce_value("12345678", allowed_types(ANY)) == 12345678
-
-
-@pytest.mark.parametrize("val", ["true", "false", "null", "0123", "+5", "--5",
+@pytest.mark.parametrize("val", ["12345678", "21.50", '{"a": 1}', "true", "false", "null", "0123", "+5", "--5",
                                  "192.168.1.71", "Kitchen Lamp"])
 def test_undeclared_words_and_codes_left_as_strings(val):
     assert coerce_value(val, allowed_types(ANY)) == val
@@ -119,10 +115,9 @@ def test_proxy_sends_tool_arguments_unchanged(monkeypatch):
 
     def _fake_attempt(body, headers, method, is_notification, *rest):
         sent["body"] = json.loads(body)
-        return [], []
+        return []
 
     monkeypatch.setattr(proxy, "_attempt", _fake_attempt)
-    monkeypatch.setattr(proxy, "_emit", lambda *a, **k: None)
     args = {"variable_id": "123", "value": "21.50", "code": "42"}
     proxy.post_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                         "params": {"name": "variable_update", "arguments": dict(args)}})

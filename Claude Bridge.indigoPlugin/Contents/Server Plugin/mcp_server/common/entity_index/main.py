@@ -113,7 +113,7 @@ class EntityIndex:
         # kind -> [(entity, its words)]. Replaced whole on a reload, so a search
         # running meanwhile sees one load or the other, never half of each.
         self._rows: Dict[str, List[Tuple[Dict[str, Any], _Entity]]] = {}
-        self.logger.info("Entity index initialised")
+        self.logger.debug("Entity index initialised")
 
     # ------------------------------------------------------------------
     # Population

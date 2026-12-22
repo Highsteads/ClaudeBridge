@@ -972,8 +972,8 @@ class SystemToolsHandler(BaseToolHandler):
             reply = {"success": True, "message": msg, "deleted_children": count}
             if members:
                 delete_effects.note_effects(reply, effects, before)
-            self.log_tool_outcome("delete_device_folder", reply["success"],
-                                  reply.get("message") or reply.get("error", ""))
+            delete_effects.note_folder(reply, indigo.devices, f)
+            self.log_delete("delete_device_folder", reply)
             return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_device_folder")
@@ -1006,8 +1006,8 @@ class SystemToolsHandler(BaseToolHandler):
             reply = {"success": True, "message": msg, "deleted_children": len(members)}
             if members:
                 delete_effects.note_effects(reply, effects, before)
-            self.log_tool_outcome("delete_variable_folder", reply["success"],
-                                  reply.get("message") or reply.get("error", ""))
+            delete_effects.note_folder(reply, indigo.variables, f)
+            self.log_delete("delete_variable_folder", reply)
             return reply
         except Exception as exc:
             return self.handle_exception(exc, "delete_variable_folder")

@@ -39,12 +39,12 @@ Examples of how a session might go:
 Claude Code:
 1. Calls `search_entities` to find your porch light and front door sensor
 2. Calls `get_device_by_name` to confirm IDs and states
-3. Writes the script with the correct IDs baked in and a `log()` helper
+3. Writes the script with the correct IDs in it and a `log()` helper
 4. Saves it with `write_script` (`create=true`)
 5. Tells you the script name and tells you to schedule it for sunset
 
-You read the result, hit Enter to commit, done. No Googling
-`indigo.device.turnOn()`. No copy-pasting device IDs.
+You read the result and say whether it is right. You look nothing up and
+copy no device ids.
 
 ### Example 2 — write an Indigo plugin from a description
 
@@ -95,21 +95,46 @@ it in a couple of round-trips.
 
 Claude Code:
 1. `who_controls` for the porch light → every schedule, trigger and action
-   group that can switch it, each with when it fires, its conditions,
-   whether it is enabled and what it does ("turn on", "set brightness to
+   group that can switch it, each with when it fires (a schedule by its
+   weekdays or dates), its conditions, whether it is enabled and what it does ("turn on", "set brightness to
    40% after 120 seconds"), plus control page buttons, script files, and
    other plugins' settings that hold the light's id
-2. `explain_device_changes` with `between="19:30-20:30"` → every 8pm
+2. `explain_device_changes` with `days=14` and `between="19:30-20:30"` → every 8pm
    switch-on in the last fortnight, each with its likely cause and the day
    it happened, summed up by cause
 3. Points at the schedule whose condition checks an "away" variable, and
    shows the days it fired match the days you were away
 
-Neither tool can see a plugin that keeps the id in its own code, HomeKit,
-Alexa or the wall switch. A change nothing can be shown to have caused
-still shows up, with no cause named. If an automation that could have made
-it is set to stay out of the event log, that automation is named as
-possible. If Claude Bridge itself did it, it says so and when.
+### Asking what switched something
+
+Ask in your own words, with the time if you know it: "What turned the
+landing light on at about half past two this morning?" Claude looks through
+the event log, and the SQL Logger's history if you use it, for the last week
+or for up to 14 days. For each change it names the most likely cause and
+gives the evidence. The cause can be:
+
+- a trigger, schedule or action group that ran just before and does that to
+  the device
+- a script whose own line in the log names the device, with the automation
+  that ran the script when that can be shown
+- another plugin whose line in the log says that it switched the device, with
+  the script it was running when that can be shown
+- Claude Bridge, with the time
+- the device itself: its own switch or timer, or another controller it
+  listens to. Claude can say this only of Indigo's own Z-Wave, INSTEON and
+  X10 devices, because Indigo logs every command it sends those.
+
+**"Cannot tell" means that nothing Claude could look at fits the change.** It
+does not mean that no automation did it. Indigo keeps no record of a wall
+switch on most other devices, of an app or a voice assistant, of a device's
+own timer, or of a plugin acting by itself. An automation set to stay out of
+the event log leaves no line either, so one that could have made the change is
+named as possible. If something could not be read, such as the history, the
+reply says so.
+
+To get a better answer next time, let the automation write to the event log
+(a tick box in its own window in Indigo) and have the SQL Logger record the
+device. Even then the cause named is the likely one, not a certain one.
 
 ### What you get out of it
 
@@ -132,17 +157,16 @@ possible. If Claude Bridge itself did it, it says so and when.
   that to its own window. For a new plugin you get a scaffolded
   `.indigoPlugin` bundle and instructions, then you install and
   enable it yourself.
-- **Claude reads your automations, it doesn't rewrite them blind.**
-  Trigger conditions and Action Group steps used to be invisible.
-  They aren't any more — `get_automation` and `find_automation_references`
-  read them straight out of Indigo's own database, embedded scripts
-  included. Editing them still goes through `update_automation`, which
+- **Claude reads your automations, but it can change little in them.**
+  `get_automation` and `find_automation_references` read a trigger's
+  conditions and an action group's steps straight out of Indigo's own
+  database, embedded scripts included. Editing goes through `update_automation`, which
   covers names, descriptions and what a trigger watches rather than every step.
   A trigger can only be pointed at a state its device has. Indigo itself takes
   any text there, and a trigger given the wrong one never fires.
 - **Vibe coding speeds you up, it doesn't think for you.** Read what
   has been written. Test the changes. The point of Claude Bridge is
-  that checking is one tool call away — so use it.
+  that checking is one question away, so use it.
 
 ---
 
@@ -157,7 +181,7 @@ plugins, the IOM, and troubleshooting recipes — the companion is Simon's
 
 Loaded with `/indigo:dev`, it provides ~40 KB of curated SDK references for
 Claude Code to draw on while writing new plugins or debugging existing ones,
-without ballooning the context window.
+without filling its working memory with all of it at once.
 
 How the two fit together:
 

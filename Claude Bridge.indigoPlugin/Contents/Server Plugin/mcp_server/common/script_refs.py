@@ -118,7 +118,7 @@ def scan_scripts_for_ids(script_dirs) -> Dict[int, List[str]]:
     return id_map
 
 
-def _quoted_name_re(entity_name: str) -> re.Pattern:
+def quoted_name_re(entity_name: str) -> re.Pattern:
     """Match the name only inside a quoted string.
 
     An unquoted match would fire on any prose mentioning the device in a
@@ -126,7 +126,9 @@ def _quoted_name_re(entity_name: str) -> re.Pattern:
     "TV" can still appear in unrelated text — which is why every name match is
     reported with matched_by='name' for the caller to judge.
     """
-    escaped = re.escape(entity_name)
+    # A quote or a backslash in the name may have a backslash before it.
+    escaped = "".join((r"\\?" if ch in "\"'\\" else "") + re.escape(ch)
+                      for ch in entity_name)
     return re.compile(rf"""["']{escaped}["']""")
 
 
@@ -135,6 +137,7 @@ def find_script_references(
     entity_name: Optional[str] = None,
     script_dirs: Optional[Sequence[str]] = None,
     unreadable: Optional[List[str]] = None,
+    files: Optional[Iterable[Tuple[str, str]]] = None,
 ) -> List[Dict[str, object]]:
     """
     Find every script referencing one entity, by numeric ID and by quoted name.
@@ -147,15 +150,17 @@ def find_script_references(
     Line numbers are 1-indexed. A script matching both ways reports both in
     matched_by with the line numbers merged. A script that could not be read is
     added to `unreadable`: unread_note says what that means for the answer.
+    `files` are (name, content) pairs already read, in place of the folders.
     """
-    if script_dirs is None:
-        script_dirs = scripts_dirs()
+    if files is None:
+        files = iter_script_files(scripts_dirs() if script_dirs is None else script_dirs,
+                                  unreadable)
 
     id_pattern = re.compile(rf"\b{entity_id}\b")
-    name_pattern = _quoted_name_re(entity_name) if entity_name else None
+    name_pattern = quoted_name_re(entity_name) if entity_name else None
 
     found: List[Dict[str, object]] = []
-    for name, content in iter_script_files(script_dirs, unreadable):
+    for name, content in files:
         lines: Dict[int, None] = {}
         matched_by: List[str] = []
         for lineno, line in enumerate(content.splitlines(), start=1):

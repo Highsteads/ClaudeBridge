@@ -257,6 +257,77 @@ def test_a_working_device_is_sent_the_command(house, tool, kind, args):
     assert len(house.sent) == 1
 
 
+# Each request and the one Indigo command it must send, arguments and all.
+_NOW = {"delay": 0, "duration": 0}
+SENT = [
+    ("device_control", "relay", {"action": "on"}, "device.turnOn", _NOW),
+    ("device_control", "relay", {"action": "off"}, "device.turnOff", _NOW),
+    ("device_control", "relay", {"action": "on", "delay": 5, "duration": 9},
+     "device.turnOn", {"delay": 5, "duration": 9}),
+    ("device_control", "relay", {"action": "off", "delay": 5, "duration": 9},
+     "device.turnOff", {"delay": 5, "duration": 9}),
+    ("device_control", "relay", {"action": "toggle"}, "relay.toggle", {}),
+    ("device_control", "dimmer", {"action": "brightness", "value": 60},
+     "dimmer.setBrightness", {"value": 60}),
+    ("device_control", "dimmer", {"action": "brightness", "value": 1},       # one per cent,
+     "dimmer.setBrightness", {"value": 1}),                                  # not all of it
+    ("device_control", "dimmer", {"action": "brightness", "value": 0.5},     # a fraction
+     "dimmer.setBrightness", {"value": 50}),
+    ("device_control", "dimmer", {"action": "brighten", "value": 10},
+     "dimmer.brighten", {"by": 10}),
+    ("device_control", "dimmer", {"action": "dim", "value": 10}, "dimmer.dim", {"by": 10}),
+    ("device_control", "dimmer", {"action": "color", "red": 51, "green": 102, "blue": 255},
+     "dimmer.setColorLevels", {"redLevel": 20.0, "greenLevel": 40.0, "blueLevel": 100.0}),
+    ("device_control", "dimmer", {"action": "color", "white_temperature": 3000},
+     "dimmer.setColorLevels", {"whiteTemperature": 3000}),
+    ("thermostat_control", "thermostat", {"heat_setpoint": 21},
+     "thermostat.setHeatSetpoint", {"value": 21.0}),
+    ("thermostat_control", "thermostat", {"cool_setpoint": 24},
+     "thermostat.setCoolSetpoint", {"value": 24.0}),
+    ("thermostat_control", "thermostat", {"heat_delta": 1},
+     "thermostat.increaseHeatSetpoint", {"delta": 1.0}),
+    ("thermostat_control", "thermostat", {"heat_delta": -1},
+     "thermostat.decreaseHeatSetpoint", {"delta": 1.0}),
+    ("thermostat_control", "thermostat", {"cool_delta": 1},
+     "thermostat.increaseCoolSetpoint", {"delta": 1.0}),
+    ("thermostat_control", "thermostat", {"cool_delta": -1},
+     "thermostat.decreaseCoolSetpoint", {"delta": 1.0}),
+    ("thermostat_control", "thermostat", {"hvac_mode": "heat"},
+     "thermostat.setHvacMode", {"value": 1}),
+    ("thermostat_control", "thermostat", {"fan_mode": "auto"},
+     "thermostat.setFanMode", {"value": 0}),
+    ("thermostat_control", "thermostat", {"fan_mode": "alwaysOn"},
+     "thermostat.setFanMode", {"value": 1}),
+    ("speed_control", "speed", {"level": 50}, "speedcontrol.setSpeedLevel", {"value": 50}),
+    ("speed_control", "speed", {"index": 2}, "speedcontrol.setSpeedIndex", {"value": 2}),
+    ("speed_control", "speed", {"step": 1}, "speedcontrol.increaseSpeedIndex", {}),
+    ("speed_control", "speed", {"step": -1}, "speedcontrol.decreaseSpeedIndex", {}),
+    ("lock_control", "lock", {"action": "lock"}, "device.lock", {}),
+    ("lock_control", "lock", {"action": "unlock"}, "device.unlock", {}),
+]
+
+
+@pytest.mark.parametrize("tool, kind, args, command, values", SENT)
+def test_each_request_sends_the_command_it_names(house, tool, kind, args, command, values):
+    dev = house.holds(_make(kind))
+    dev.supportsWhiteTemperature = True
+    mine = handlers()
+    mine["data_provider"].CONFIRM_TIMEOUT_S = mine["data_provider"].ONOFF_CONFIRM_TIMEOUT_S = 0
+    call_tool(SimpleNamespace(logger=LOG, plugin=None, **mine), tool, device=DEV_ID, **args)
+    assert house.sent == [(command, (DEV_ID,), values)]
+
+
+@pytest.mark.parametrize("has, asked", [("supportsCoolSetpoint", {"heat_setpoint": 21}),
+                                        ("supportsHeatSetpoint", {"cool_setpoint": 24})])
+def test_a_thermostat_is_asked_only_for_the_setpoint_it_has(house, has, asked):
+    dev = house.holds(_make("thermostat"))
+    dev.supportsHeatSetpoint = dev.supportsCoolSetpoint = False
+    setattr(dev, has, True)
+    ctx = SimpleNamespace(logger=LOG, plugin=None, **handlers())
+    reply = call_tool(ctx, "thermostat_control", device=DEV_ID, **asked)
+    assert reply["success"] is False and house.sent == []
+
+
 @pytest.mark.parametrize("answer", ["raises", "no plugin", "none"])
 def test_a_lookup_that_fails_lets_the_command_go(house, answer):
     dev = house.holds(_make("relay"))

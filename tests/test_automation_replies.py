@@ -914,3 +914,31 @@ def test_another_plugins_tool_that_asks_to_be_held_says_so_too(tmp_path):
     said = {t["name"]: f". {registry.HELD_NOTE}" in t["description"] for t in listed
             if t["name"].startswith("widgets_")}
     assert said == {"widgets_get_status": False, "widgets_set_mode": True}
+
+
+# ── Exactly what was asked is what is sent ───────────────────────────────────
+
+@pytest.mark.parametrize("asked, sent", [(None, False), (False, False), (True, True)])
+def test_a_schedule_run_by_hand_keeps_its_conditions_unless_told(server, monkeypatch, asked,
+                                                                 sent):
+    given = []
+    monkeypatch.setattr(server.ind.schedule, "execute",
+                        lambda oid, ignoreConditions: given.append((oid, ignoreConditions)))
+    args = {} if asked is None else {"ignore_conditions": asked}
+    assert call_tool(ctx(), "execute_schedule_now", schedule_id=SCHED, **args)["success"]
+    assert given == [(SCHED, sent)]
+
+
+@pytest.mark.parametrize("args, sent", [
+    ({"kind": "device", "id": RELAY}, [("device.remove", RELAY)]),
+    ({"kind": "all"}, [("server.remove all",)]),
+])
+def test_only_the_waiting_actions_named_are_cancelled(server, monkeypatch, args, sent):
+    monkeypatch.setattr(server.ind, "device", SimpleNamespace(
+        removeDelayedActions=lambda oid: server.sent.append(("device.remove", oid))),
+        raising=False)
+    monkeypatch.setattr(server.ind, "server", SimpleNamespace(
+        removeAllDelayedActions=lambda: server.sent.append(("server.remove all",))),
+        raising=False)
+    assert call_tool(ctx(), "remove_delayed_actions", **args)["success"] is True
+    assert server.sent == sent

@@ -30,7 +30,7 @@ D via AG A → AG B" comes back with the chain attached.
 """
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Set, Tuple
 
 from . import schema
@@ -52,8 +52,14 @@ TEXT_ROLE = "text_reference"
 _NEVER_SEARCHED = ("ScriptSource", "ScriptLink2", "ObjVers", "Class", "Type")
 
 # Fields that hold one id by definition, and the kind each names.
-_ID_FIELDS = (("DeviceID", "device"), ("VarID", "variable"),
+_ID_FIELDS = (("DeviceID", "device"), ("DevID", "device"), ("VarID", "variable"),
               ("ActionGroupID", "action_group"))
+
+# Target kind for a step that goes to every device: ("house_wide", action code).
+HOUSE_WIDE = "house_wide"
+
+# How many different things one container does to one target are listed.
+_DETAILS_KEPT = 4
 
 # id-shaped numbers inside embedded script source (6-10 digit standalone ints).
 _SCRIPT_ID_RE = re.compile(r"(?<![\dA-Za-z_.])(\d{6,10})(?![\dA-Za-z_.])")
@@ -62,7 +68,8 @@ _SCRIPT_ID_RE = re.compile(r"(?<![\dA-Za-z_.])(\d{6,10})(?![\dA-Za-z_.])")
 # inside quotes so a device mentioned in a comment does not count, and every
 # literal is pulled out in ONE pass — compiling a pattern per entity name would
 # be O(names x source) on every parse.
-_QUOTED_RE = re.compile(r'"([^"\n]*)"|\'([^\'\n]*)\'')
+_QUOTED_RE = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'')
+_ESCAPED_RE = re.compile(r"""\\(["'\\])""")
 
 TargetKey = Tuple[str, int]  # ("device"|"variable"|"action_group", id)
 
@@ -76,6 +83,7 @@ class Reference:
     role: str
     detail: str = ""
     confidence: str = "exact"  # "exact" | "heuristic"
+    details: Tuple[str, ...] = ()  # each thing told in `detail`, when several
 
     def as_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -98,11 +106,16 @@ class ReverseIndex:
     # action_group_id -> [(container_kind, container_id), ...] with an
     # execute-action-group step targeting it
     exec_parents: Dict[int, List[Tuple[str, int]]] = field(default_factory=dict)
+    # (container_kind, container_id, class) of each step of a class with no table
+    undecoded: List[Tuple[str, int, Any]] = field(default_factory=list)
+    # Containers that could not be indexed at all
+    failed: int = 0
 
     def add(self, target: TargetKey, ref: Reference) -> None:
         refs = self.direct.setdefault(target, [])
         # Collapse duplicates (same container + role) — a trigger with three
-        # "turn on X" steps is one acts_on reference, not three.
+        # "turn on X" steps is one acts_on reference, not three. One that turns
+        # X on and later off is one reference that says both.
         for position, existing in enumerate(refs):
             if (existing.container_kind == ref.container_kind
                     and existing.container_id == ref.container_id
@@ -113,6 +126,8 @@ class ReverseIndex:
                 # beats text-matched, whatever the order.
                 if existing.confidence != "exact" and ref.confidence == "exact":
                     refs[position] = ref
+                elif existing.confidence == ref.confidence == "exact":
+                    refs[position] = _with_detail(existing, ref.detail)
                 return
         refs.append(ref)
 
@@ -161,24 +176,34 @@ class ReverseIndex:
         return found
 
 
+def _with_detail(ref: Reference, detail: str) -> Reference:
+    """`ref` with a second thing it does added to its detail."""
+    told = ref.details or ((ref.detail,) if ref.detail else ())
+    if not detail or detail in told or len(told) > _DETAILS_KEPT:
+        return ref
+    told += (detail,)
+    text = ", ".join(told[:_DETAILS_KEPT]) + (" and more" if len(told) > _DETAILS_KEPT else "")
+    return replace(ref, detail=text, details=told)
+
+
 def build_reverse_index(parsed) -> ReverseIndex:
-    """Build the full index in one pass over a ParsedDb."""
+    """Build the full index in one pass over a ParsedDb. A record that cannot
+    be indexed is counted and left out; it does not cost the rest."""
     index = ReverseIndex()
     known_ids = _known_entity_ids(parsed)
     known_names = _known_entity_names(parsed)
 
-    for trigger_id, trigger in parsed.triggers.items():
-        _index_trigger_event(index, trigger_id, trigger, known_ids)
-        _index_container(index, "trigger", trigger_id, trigger,
-                         known_ids, known_names)
-    for schedule_id, sched in parsed.schedules.items():
-        _index_container(index, "schedule", schedule_id, sched,
-                         known_ids, known_names)
-    for ag_id, ag in parsed.action_groups.items():
-        _index_conditions(index, "action_group", ag_id, ag.get("Condition"),
-                          known_ids, known_names)
-        _index_action_steps(index, "action_group", ag_id,
-                            ag.get("ActionSteps") or [], known_ids, known_names)
+    for kind, records in (("trigger", parsed.triggers), ("schedule", parsed.schedules),
+                          ("action_group", parsed.action_groups)):
+        for record_id, record in records.items():
+            try:
+                if kind == "action_group":
+                    record = {"Condition": record.get("Condition"), "ActionGroup": record}
+                elif kind == "trigger":
+                    _index_trigger_event(index, record_id, record, known_ids)
+                _index_container(index, kind, record_id, record, known_ids, known_names)
+            except Exception:
+                index.failed += 1
     return index
 
 
@@ -355,7 +380,15 @@ def _index_action_steps(
         _index_loose_values(index, container_kind, container_id, step,
                             ("DeviceID", "VarID", "ActionGroupID")
                             + (("MetaProps",) if step_class == schema.ACTION_CLASS_PLUGIN
+                               else ())
+                            + (("DevID",) if step_class not in schema.ACTION_CLASSES
                                else ()), known_ids, "a step")
+        if step_class == schema.ACTION_CLASS_DEVICE \
+                and step.get("DeviceAction") in schema.HOUSE_WIDE_ACTIONS:
+            code = step["DeviceAction"]
+            index.add((HOUSE_WIDE, code),
+                      Reference(container_kind, container_id, "acts_on",
+                                detail=f"house-wide step: {schema.DEVICE_ACTION_CODES[code]}"))
 
         if step_class == schema.ACTION_CLASS_DEVICE and isinstance(step.get("DeviceID"), int):
             detail = schema.label(schema.DEVICE_ACTION_CODES, step.get("DeviceAction"))
@@ -406,8 +439,11 @@ def _index_action_steps(
                           known_ids, "plugin_config_reference", "a plugin step's settings")
 
         elif step_class not in schema.ACTION_CLASSES:
+            index.undecoded.append((container_kind, container_id, step_class))
+            named = schema.UNDECODED_ACTION_CLASSES.get(step_class)
             _index_undecoded(index, container_kind, container_id, step, known_ids, "acts_on",
-                             f"a kind of step Claude Bridge does not decode "
+                             (f"{named}, " if named else "")
+                             + f"a kind of step Claude Bridge does not decode "
                              f"(class {step_class})")
 
 
@@ -451,6 +487,8 @@ def _index_script_source(
         literal = match.group(1) if match.group(1) is not None else match.group(2)
         if not literal:
             continue
+        if "\\" in literal:
+            literal = _ESCAPED_RE.sub(r"\1", literal)
         for target in known_names.get(literal, ()):
             remember(target, f"name '{literal}' found in {origin}")
 

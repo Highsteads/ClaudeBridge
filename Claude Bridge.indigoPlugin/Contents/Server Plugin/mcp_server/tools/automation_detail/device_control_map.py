@@ -47,15 +47,19 @@ except ImportError:
     indigo = None
 
 from ..base_handler import BaseToolHandler
-from ...adapters.indidb import schema
 from ...common import plugin_prefs, text_filter
+from ...adapters.indidb import schema
+from ...adapters.indidb.store import unread_warning
 from ...common.arg_coercion import window_length
-from ...common.id_text import holds_id
+from ...common.broadcast_reach import reaches
+from ...common.control_page import POPUP_CONTROLS
+from ...common.id_text import hits_in, holds_id
 from ...common.refusals import no_such
 from ...common.script_refs import find_script_references, scripts_dirs, unread_note
 from . import change_engine, detail_renderer
 from .automation_detail_handler import live_variables, variables_holding
 from .change_words import in_window, matches_wanted, parse_between
+from .script_map import NOT_RUN_BY, ScriptMap, steps_of as _steps_of
 # Read from here by callers and tests that knew them here.
 from ...common.id_text import ids_in  # noqa: F401
 from .change_words import (change_direction, change_text, history_changes,  # noqa: F401
@@ -83,45 +87,18 @@ _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
 
 # ── Small pure helpers (tested directly) ─────────────────────────────────────
 
-def schedule_when(timing: Dict[str, Any]) -> str:
-    """A schedule's rendered timing as a phrase a person would say."""
-    time_type = str(timing.get("time_type", ""))
-    if "absolute" in time_type and timing.get("at"):
-        when = f"at {timing['at']}"
-    elif "sun" in time_type:
-        offset = timing.get("sun_offset")
-        base = "sunrise" if "sunrise" in time_type else "sunset"
-        when = f"at {base}" + (f" {offset}" if offset and offset not in ("+0m", "-0m") else "")
-    elif "interval" in time_type and timing.get("every_seconds"):
-        when = f"every {timing['every_seconds']} seconds"
-    else:
-        when = f"timing {time_type or 'unknown'}"
-    repeat = timing.get("repeat_every_days")
-    if repeat == 1:
-        when += ", every day"
-    elif isinstance(repeat, int) and repeat > 1:
-        when += f", every {repeat} days"
-    elif repeat == 0:
-        when += ", once only"
-    if timing.get("randomize_window"):
-        when += f", randomised by up to {timing['randomize_window']}"
-    return when
-
-
 def trigger_when(event: Dict[str, Any]) -> str:
     """A trigger's rendered event as a phrase."""
-    if "device" in event:
-        dev = event["device"].get("name") or event["device"].get("id")
-        state = event.get("state")
-        change = str(event.get("change", "changes")).split(" (")[0]
-        value = event.get("value")
-        text = f"when {dev}" + (f" {state}" if state else "") + f" {change}"
-        return text + (f" {value}" if value else "")
-    if "variable" in event:
-        var = event["variable"].get("name") or event["variable"].get("id")
-        change = str(event.get("change", "changes")).split(" (")[0]
-        value = event.get("value")
-        return f"when variable {var} {change}" + (f" {value}" if value else "")
+    for kind, word in (("device", ""), ("variable", "variable ")):
+        if kind in event:
+            thing = event[kind].get("name") or event[kind].get("id")
+            state = f" {event['state']}" if event.get("state") else ""
+            code = str(event.get("change", "changes"))
+            change = code if code.startswith("unknown") else code.split(" (")[0]
+            if "value" in event:        # "becomes equal to value" -> "becomes equal to 5"
+                value = event["value"]
+                change = f"{change.removesuffix(' value')} {value if value != '' else 'nothing'}"
+            return f"when {word}{thing}{state} {change}"
     if event.get("event_label") or event.get("plugin_id"):
         return f"on plugin event {event.get('event_label') or event.get('plugin_event_id')}" \
                f" ({event.get('plugin_id')})"
@@ -131,18 +108,6 @@ def trigger_when(event: Dict[str, Any]) -> str:
 def condition_is_always(rendered: Dict[str, Any]) -> bool:
     return not rendered or rendered.get("type") == "always" \
         or str(rendered.get("type", "")).startswith("always")
-
-
-def _steps_of(record: Dict[str, Any]) -> List[Any]:
-    """The action steps a trigger, schedule or action group record holds."""
-    if not isinstance(record, dict):
-        return []
-    if isinstance(record.get("ActionSteps"), list):
-        return record["ActionSteps"]
-    inline = record.get("ActionGroup")
-    if isinstance(inline, dict) and isinstance(inline.get("ActionSteps"), list):
-        return inline["ActionSteps"]
-    return []
 
 
 def _plain_dict(value: Any) -> Optional[Dict[str, Any]]:
@@ -167,7 +132,8 @@ def _plain_value(value: Any) -> Any:
     return value
 
 
-def _matching_keys(props: Any, entity_id: int, prefix: str = "") -> List[str]:
+def _matching_keys(props: Any, entity_id: int, prefix: str = "",
+                   kind: str = "device") -> List[str]:
     """Every key path in a nested settings dict whose value holds the id, or
     whose key is the id (a plugin's settings for each of its devices)."""
     found: List[str] = []
@@ -175,14 +141,14 @@ def _matching_keys(props: Any, entity_id: int, prefix: str = "") -> List[str]:
     if isinstance(props, dict):
         for key, value in props.items():
             path = f"{prefix}{key}"
-            if holds_id(key, entity_id):
+            if holds_id(key, entity_id, kind):
                 found.append(path)
             elif isinstance(value, (dict, list)):
-                found.extend(_matching_keys(value, entity_id, path + "."))
-            elif holds_id(value, entity_id):
+                found.extend(_matching_keys(value, entity_id, path + ".", kind))
+            elif holds_id(value, entity_id, kind):
                 found.append(path)
     elif isinstance(props, list):
-        if holds_id(props, entity_id):
+        if holds_id(props, entity_id, kind):
             found.append(prefix.rstrip(".") or "(list)")
     return found
 
@@ -214,7 +180,8 @@ def _any_value(value: Any) -> bool:
 def state_event_matcher(code: Any, wanted: Any) -> Callable[[Any], bool]:
     """Which logged values of the watched state a device-state trigger fires
     on: on/true, off/false, equal to its value, and so on (Indigo's
-    DeviceStateChange codes). An unrecognised code accepts any value."""
+    DeviceStateChange codes; a variable's are the same less 110). An
+    unrecognised code accepts any value."""
     text = lambda v: str(v).strip().lower()          # noqa: E731
 
     def number(v):
@@ -249,12 +216,12 @@ def state_event_matcher(code: Any, wanted: Any) -> Callable[[Any], bool]:
     return _any_value
 
 
-def _join(items: List[str]) -> str:
+def _join(items: List[str], word: str = "and") -> str:
     if not items:
         return ""
     if len(items) == 1:
         return items[0]
-    return ", ".join(items[:-1]) + " and " + items[-1]
+    return ", ".join(items[:-1]) + f" {word} " + items[-1]
 
 
 def _count(n: int, one: str, many: str) -> str:
@@ -281,6 +248,7 @@ class DeviceControlMap(BaseToolHandler):
         plugin_name_provider: Optional[Callable[[str], Optional[str]]] = None,
         logger: Optional[logging.Logger] = None,
         variables_provider: Optional[Callable[[], Iterable[Any]]] = None,
+        variable_history_reader: Optional[Callable[..., Dict[str, Any]]] = None,
     ):
         super().__init__(tool_name="device_control_map", logger=logger)
         self.detail = detail_handler
@@ -298,6 +266,8 @@ class DeviceControlMap(BaseToolHandler):
         # plugin never logs it by name (measured: a Zigbee lamp here whose
         # only log lines are a script's own), so the log has no change lines.
         self.history_reader = history_reader
+        # (variable_id, hours, seconds) -> the same for a variable a trigger watches.
+        self.variable_history_reader = variable_history_reader
         # (device_id) -> the columns of its history table, for a device with
         # no on/off state.
         self.column_reader = column_reader
@@ -330,6 +300,7 @@ class DeviceControlMap(BaseToolHandler):
         include_plugins: bool = True,
         include_control_pages: bool = True,
         unreadable: Optional[List[str]] = None,
+        script_map: Optional[ScriptMap] = None,
     ) -> Dict[str, Any]:
         self.log_incoming_request("who_controls", {"device_id": device_id})
         try:
@@ -338,6 +309,7 @@ class DeviceControlMap(BaseToolHandler):
                 return {"success": False, "error": no_such("device", device_id)}
 
             refs = self.store.find_references("device", device_id)
+            refs += self.house_wide_references(device_id)
             controls: List[Dict[str, Any]] = []
             seen = set()
             for ref in refs:
@@ -355,11 +327,14 @@ class DeviceControlMap(BaseToolHandler):
             scripts: List[Dict[str, Any]] = []
             if include_scripts:
                 scripts = self._script_routes(device_id, name, controls, seen, notes,
-                                              [] if unreadable is None else unreadable)
+                                              [] if unreadable is None else unreadable,
+                                              script_map)
 
             pages: List[Dict[str, Any]] = []
             if include_control_pages:
-                pages = self._control_page_buttons(device_id, notes)
+                read = self.read_pages(notes)
+                pages = self._control_page_buttons(device_id, notes, read, controls,
+                                                   {s["script"] for s in scripts})
 
             plugin_held: List[Dict[str, Any]] = []
             plugin_prefs_hits: List[Dict[str, Any]] = []
@@ -373,6 +348,13 @@ class DeviceControlMap(BaseToolHandler):
             quotes = [self._reader_entry(r) for r in refs
                       if r.get("role") == "text_reference"]
             quotes.extend(self._variables_holding_id(device_id, notes))
+            if include_control_pages:
+                quotes.extend(self.pages_quoting("device", device_id, read))
+            if include_control_pages or include_plugins:
+                quotes.extend(
+                    entry for entry in self._server_only(
+                        device_id, controls, pages, reacts + checks + quotes, notes)
+                    if include_control_pages or entry["entity_type"] != "control_page")
 
             controls.sort(key=lambda c: (not c.get("enabled", True),
                                          c["entity_type"], str(c.get("name", "")).lower()))
@@ -399,14 +381,21 @@ class DeviceControlMap(BaseToolHandler):
 
             structure = self.store.freshness()
             checked = bool(structure.get("available"))
-            summary = self._summary(name, controls, scripts, pages,
-                                    plugin_held, plugin_prefs_hits, checked,
-                                    readers=len({(r["entity_type"], r["id"])
-                                                 for r in reacts + checks + quotes}))
-            if not checked:
-                notes.insert(0, "Indigo's database file could not be read, so no trigger, "
-                                "schedule or action group was checked. An empty list of "
-                                "controls here does not mean nothing controls the device.")
+            places = ["Indigo's automations"] if checked else []
+            places += (["control page buttons"] if include_control_pages else [])
+            places += (["scripts"] if include_scripts else [])
+            places += (["plugin settings"] if include_plugins else [])
+            summary = self._summary(name, controls, scripts, pages, plugin_held,
+                                    plugin_prefs_hits, checked, places,
+                                    reacts, checks, quotes)
+            if structure.get("stale"):
+                summary += " It rests on an older copy of Indigo's database: see notes."
+            undecoded = self.undecoded_note()
+            if undecoded:
+                notes.append(undecoded)
+            warning = unread_warning(structure)
+            if warning:
+                notes.insert(0, warning)
             result = {
                 "success": True,
                 "device": {"id": device_id, "name": name},
@@ -431,6 +420,39 @@ class DeviceControlMap(BaseToolHandler):
             return self.handle_exception(exc, "who_controls")
 
     # Route description ------------------------------------------------------
+
+    def house_wide_references(self, device_id: int) -> List[Dict[str, Any]]:
+        """References for the 'all off' and 'all lights' steps that reach the
+        device though they do not name it."""
+        try:
+            dev = indigo.devices[device_id]
+        except Exception:
+            return []
+        return [ref for code, action in schema.HOUSE_WIDE_ACTIONS.items()
+                if reaches(dev, action)
+                for ref in self.store.find_references("house_wide", code)]
+
+    def undecoded_note(self) -> Optional[str]:
+        """How many steps Claude Bridge cannot read, or None for none."""
+        try:
+            steps = self.store.undecoded_steps()
+            count, holders = len(steps), len({step[:2] for step in steps})
+        except Exception:
+            return None
+        if not count:
+            return None
+        return (f"{_count(count, 'step', 'steps')} in "
+                f"{_count(holders, 'automation is', 'automations are')} of a kind Claude Bridge "
+                f"does not decode. An id in one is listed as heuristic.")
+
+    def script_runners(self, script_map: ScriptMap, listed: str) -> List[Dict[str, Any]]:
+        """The triggers, schedules and action groups that run a script file."""
+        found = {}
+        for run in script_map.runs.get(listed, []):
+            for kind, ident, _route in script_map.starts(run.kind, run.id):
+                found[(kind, ident)] = {"entity_type": kind, "id": ident,
+                                        "name": self.detail._display_name(kind, ident)}
+        return sorted(found.values(), key=lambda r: str(r["name"]).lower())
 
     def _record(self, kind: str, entity_id: int) -> Optional[Dict[str, Any]]:
         try:
@@ -464,7 +486,10 @@ class DeviceControlMap(BaseToolHandler):
             holder_kind, holder_id = (("action_group", chain_ids[-1]) if chain_ids
                                       else (kind, cid))
             actions = self._actions_on(holder_kind, holder_id, device_id)
-            if actions:
+            if str(ref.get("detail", "")).startswith("house-wide"):
+                entry["how"] = "house-wide step"
+                entry["action"] = ref["detail"].split(": ", 1)[-1]
+            elif actions:
                 entry["action"] = _join([a["text"] for a in actions])
                 entry["steps"] = actions
             elif ref.get("detail"):
@@ -499,10 +524,9 @@ class DeviceControlMap(BaseToolHandler):
             entry["when"] = "not in the database file yet"
             return
         if kind == "schedule":
-            timing = detail_renderer.render_schedule_details(
-                record, self.detail._lookup_name, include_scripts=False)["timing"]
-            entry["when"] = schedule_when(timing)
-            entry["timing"] = timing
+            rendered = detail_renderer.render_schedule_details(
+                record, self.detail._lookup_name, include_scripts=False)
+            entry["when"], entry["timing"] = rendered["when"], rendered["timing"]
             if live.get("next_execution"):
                 entry["next_run"] = live["next_execution"]
         elif kind == "trigger":
@@ -562,73 +586,31 @@ class DeviceControlMap(BaseToolHandler):
 
     # Scripts on disk, and the automations that run them --------------------
 
-    def _script_runners(self) -> Dict[str, List[Tuple[str, int, str, bool]]]:
-        """Script file name -> (kind, id, path in lower case, opened) of each
-        automation whose step runs a file of that name: as a linked script, or
-        `opened` by the automation's own embedded script."""
-        runners: Dict[str, List[Tuple[str, int, str, bool]]] = {}
-        for kind in ("trigger", "schedule", "action_group"):
-            for cid, record in (self.store.get_all_structures(kind) or {}).items():
-                for step in _steps_of(record):
-                    if not (isinstance(step, dict)
-                            and step.get("Class") == schema.ACTION_CLASS_SCRIPT):
-                        continue
-                    for path in detail_renderer.files_run_by(step):
-                        # Indigo's bookmark can hold the path in lower case
-                        # (measured: ".../python scripts/kitchen_lights_on.py"
-                        # for Kitchen_Lights_On.py), so file names compare
-                        # without regard to case.
-                        norm = os.path.normpath(path).lower()
-                        runner = (kind, cid, norm, not step.get("ScriptUseLink"))
-                        if runner not in runners.setdefault(os.path.basename(norm), []):
-                            runners[os.path.basename(norm)].append(runner)
-        return runners
+    def script_map(self) -> ScriptMap:
+        """Which automation runs which file, read now."""
+        return ScriptMap(self.store, list(self.script_dirs_provider() or []))
 
     def _script_routes(self, device_id: int, name: str,
                        controls: List[Dict[str, Any]], seen: set, notes: List[str],
-                       unreadable: List[str]) -> List[Dict[str, Any]]:
+                       unreadable: List[str], script_map: Optional[ScriptMap] = None
+                       ) -> List[Dict[str, Any]]:
         try:
-            dirs = list(self.script_dirs_provider() or [])
+            script_map = script_map or self.script_map()
         except Exception as exc:
-            notes.append(f"Script folders could not be listed: {exc}")
+            notes.append(f"Script folders could not be read: {exc}")
             return []
-        if not dirs:
+        if not script_map.dirs:
             notes.append("No Indigo script folder found, so no script files were searched.")
             return []
-        try:
-            hits = find_script_references(device_id, name, dirs, unreadable)
-        except Exception as exc:
-            notes.append(f"Script folder search failed: {exc}")
-            return []
+        unreadable.extend(script_map.unread)
         if unreadable:
             notes.append(unread_note(unreadable))
-
-        runners = self._script_runners() if hits else {}
-        scanned = {os.path.basename(os.path.normpath(d)).lower(): d for d in dirs}
+        hits = find_script_references(device_id, name, files=script_map.files.items())
         scripts: List[Dict[str, Any]] = []
         for hit in hits:
-            base = hit["script"].split("/")[-1].lower()
-            hit_tail = hit["script"].lower()
-            if "/" not in hit_tail and len(scanned) == 1:
-                hit_tail = f"{next(iter(scanned))}/{hit_tail}"     # the only folder there is
             run_by = []
-            for kind, cid, linked, opened in runners.get(base, []):
-                # The linked file's own folder settles which file it runs: a
-                # runner of Scripts/X.py is not a runner of Python Scripts/X.py.
-                linked_tail = "/".join(linked.split(os.sep)[-2:])
-                by_name_only = False
-                if linked_tail != hit_tail:
-                    if linked.split(os.sep)[-2:-1] and linked.split(os.sep)[-2] in scanned:
-                        continue          # the same name in another searched folder
-                    by_name_only = True   # a file outside the folders searched
-                starts = [(kind, cid, [])]
-                if kind == "action_group":
-                    for parent in self.store.find_references("action_group", cid):
-                        if parent.get("role") == "executes":
-                            chain = [c["id"] if isinstance(c, dict) else c
-                                     for c in (parent.get("via_action_groups") or [])]
-                            starts.append((parent["entity_type"], parent["id"], chain))
-                for s_kind, s_id, chain in starts:
+            for run in script_map.runs.get(hit["script"], []):
+                for s_kind, s_id, route in script_map.starts(run.kind, run.id):
                     entry: Dict[str, Any] = {
                         "entity_type": s_kind, "id": s_id,
                         "name": self.detail._display_name(s_kind, s_id),
@@ -640,25 +622,18 @@ class DeviceControlMap(BaseToolHandler):
                         "matched": f"lines {hit['lines'][:5]} of {hit['script']} "
                                    f"(by {' and '.join(hit['matched_by'])})",
                     }
-                    if opened:
+                    if run.opened:
                         entry["matched"] += "; the automation's own script opens that file"
-                    if by_name_only:
-                        entry["matched"] += (f"; the automation runs {linked}, "
-                                             + ("outside the folders searched" if os.sep in linked
-                                                else "with no folder given")
-                                             + ", so it is matched by file name only")
-                    if (s_kind, s_id) != (kind, cid):
+                    if run.doubt:
+                        entry["matched"] += f"; {run.doubt}"
+                    if route:
                         # The whole route, ending at the group that runs the file.
-                        route = chain + ([cid] if not chain or chain[-1] != cid else [])
                         entry["via_action_groups"] = [
                             {"id": ag, "name": self.detail._display_name("action_group", ag)}
                             for ag in route]
                     self._add_timing(entry, s_kind, s_id)
-                    entry["conditions"] = self._route_conditions(
-                        s_kind, s_id, [a["id"] for a in entry.get("via_action_groups", [])])
-                    key =(s_kind, s_id, tuple(a["id"] for a in
-                                               entry.get("via_action_groups", [])),
-                           "linked script")
+                    entry["conditions"] = self._route_conditions(s_kind, s_id, route)
+                    key = (s_kind, s_id, tuple(route), "linked script", hit["script"])
                     if key not in seen:
                         seen.add(key)
                         controls.append(entry)
@@ -667,17 +642,16 @@ class DeviceControlMap(BaseToolHandler):
                 "script": hit["script"],
                 "lines": hit["lines"],
                 "matched_by": hit["matched_by"],
-                "run_by": sorted(set(run_by)) or (
-                    "no trigger, schedule or action group was found that runs this file; "
-                    "a plugin (such as a script runner) or another script may"),
+                "run_by": sorted(set(run_by)) or NOT_RUN_BY,
                 "confidence": "heuristic",
             })
         return scripts
 
     # Control pages ----------------------------------------------------------
 
-    def _control_page_buttons(self, device_id: int,
-                              notes: List[str]) -> List[Dict[str, Any]]:
+    def read_pages(self, notes: List[str]) -> List[Tuple[int, str, List[Dict[str, Any]]]]:
+        """(id, name, elements) of every control page. One that could not be
+        read is said in `notes`."""
         if self.page_reader is None:
             notes.append("Control pages were not searched: no page reader available.")
             return []
@@ -686,9 +660,7 @@ class DeviceControlMap(BaseToolHandler):
         except Exception as exc:
             notes.append(f"Control pages could not be listed: {exc}")
             return []
-        found: List[Dict[str, Any]] = []
-        unread = 0
-        groups = self._groups_acting_on(device_id)
+        read, unread = [], 0
         for page_id, page_name in pages:
             try:
                 elements, _note = self.page_reader(page_id)
@@ -696,64 +668,127 @@ class DeviceControlMap(BaseToolHandler):
                 elements = None
             if elements is None:
                 unread += 1
-                continue
-            for element in elements:
-                hit = self._element_acts_on(element, device_id, groups)
-                if hit is None:
-                    continue
-                found.append({"page_id": page_id, "page": page_name,
-                              "element": element.get("caption")
-                              or element.get("type") or "element",
-                              "index": element.get("index"),
-                              "does": hit})
+            else:
+                read.append((page_id, page_name, elements))
         if unread:
             notes.append(f"{_count(unread, 'control page', 'control pages')} could not be "
-                         f"read, so a button on it would be missed.")
+                         f"read, so a use on it would be missed.")
+        return read
+
+    def _control_page_buttons(self, device_id: int, notes: List[str], pages: Iterable[Tuple],
+                              controls: Iterable[Dict[str, Any]] = (),
+                              scripts: Iterable[str] = ()) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        unclear = 0
+        groups = self._groups_acting_on(controls)
+        files = {name.rsplit("/", 1)[-1].lower() for name in scripts}
+        try:                    # a sensor's popup only shows it
+            popup = type(indigo.devices[device_id]).__name__ != "SensorDevice"
+        except Exception:
+            popup = True
+        for page_id, page_name, elements in pages:
+            for element in elements:
+                hit, sure = self._element_acts_on(element, device_id, groups, files, popup)
+                if hit is None:
+                    unclear += any(step.get("not_read") for step in element.get("on_tap") or [])
+                    continue
+                entry = {"page_id": page_id, "page": page_name,
+                         "element": element.get("caption")
+                         or element.get("type") or "element",
+                         "index": element.get("index"),
+                         "does": hit}
+                if not sure:
+                    entry["confidence"] = "heuristic"
+                found.append(entry)
+        if unclear:
+            notes.append(f"{_count(unclear, 'control page button runs', 'control page buttons run')}"
+                         f" a script or a step that could not be read, so what it does to the "
+                         f"device is not known.")
         return found
 
-    def _groups_acting_on(self, device_id: int) -> Dict[int, str]:
-        """Action groups whose steps act on the device, directly or through
-        groups they run: id -> name."""
-        groups: Dict[int, str] = {}
-        try:
-            refs = self.store.find_references("device", device_id)
-        except Exception:
-            return groups
-        for ref in refs:
-            if ref.get("role") != "acts_on":
-                continue
-            ids = [c["id"] if isinstance(c, dict) else c
-                   for c in (ref.get("via_action_groups") or [])]
-            if ref.get("entity_type") == "action_group":
-                ids.append(ref["id"])
-            for ag in ids:
-                if isinstance(ag, int) and ag not in groups:
-                    groups[ag] = self.detail._display_name("action_group", ag)
+    @staticmethod
+    def pages_quoting(kind: str, entity_id: int, pages: Iterable[Tuple]) -> List[Dict[str, Any]]:
+        """Control pages with a text that shows a value of the object, as
+        %%d:ID:state%% or %%v:ID%%."""
+        found: List[Dict[str, Any]] = []
+        for page_id, page_name, elements in pages:
+            quoted = next((hit.text for element in elements for hit in hits_in(element)
+                           if hit.substitution and hit.kind == kind and hit.id == entity_id), None)
+            if quoted:
+                found.append({"entity_type": "control_page", "id": page_id, "name": page_name,
+                              "role": "text_reference", "detail": f"{quoted} found in its text",
+                              "confidence": "heuristic"})
+        return found
+
+    def _server_only(self, device_id: int, controls: List[Dict[str, Any]],
+                     pages: List[Dict[str, Any]], readers: List[Dict[str, Any]],
+                     notes: List[str]) -> List[Dict[str, Any]]:
+        """What Indigo's own list of uses has and nothing else here found."""
+        listed: List[Dict[str, Any]] = []
+        self.detail._merge_server_dependencies("device", device_id, listed, notes)
+        known = {(e["entity_type"], e["id"]) for e in controls + readers}
+        known |= {("action_group", ag["id"]) for c in controls
+                  for ag in c.get("via_action_groups", [])}
+        known |= {("control_page", p["page_id"]) for p in pages}
+        return [{"entity_type": e["entity_type"], "id": e["id"], "name": e["name"],
+                 "detail": "Indigo lists it as using the device; how was not found here"}
+                for e in listed if (e["entity_type"], e["id"]) not in known]
+
+    @staticmethod
+    def _groups_acting_on(controls: Iterable[Dict[str, Any]]) -> Dict[int, Tuple[str, bool]]:
+        """Action groups that act on the device, by a step, a script or a
+        plugin's action, directly or through groups they run:
+        id -> (name, is it certain)."""
+        groups: Dict[int, Tuple[str, bool]] = {}
+        for control in controls:
+            sure = control.get("confidence") != "heuristic"
+            held = [(ag["id"], ag["name"]) for ag in control.get("via_action_groups") or []]
+            if control.get("entity_type") == "action_group":
+                held.append((control["id"], control["name"]))
+            for ident, name in held:
+                groups[ident] = (name, sure or groups.get(ident, (name, False))[1])
         return groups
 
     @staticmethod
     def _element_acts_on(element: Dict[str, Any], device_id: int,
-                         groups: Optional[Dict[int, str]] = None) -> Optional[str]:
+                         groups: Optional[Dict[int, Tuple[str, bool]]] = None,
+                         files: Iterable[str] = (), popup_switches: bool = True
+                         ) -> Tuple[Optional[str], bool]:
+        """(what tapping it does to the device, is that certain), or
+        (None, False) when nothing ties it to the device."""
         groups = groups or {}
-        actions = []
+        actions, sure = [], False
+
+        def through(group_id: Any) -> str:
+            name, certain = groups[group_id]
+            return f"action group {name}, which {'acts on it' if certain else 'may act on it'}"
+
         for step in element.get("on_tap") or []:
             if step.get("device_id") == device_id:
                 actions.append(str(step.get("action") or step.get("action_class")
                                    or "acts on it").split(" (")[0])
+                sure = True
             elif step.get("action_group_id") in groups:
-                actions.append(f"run action group {groups[step['action_group_id']]}, "
-                               f"which acts on it")
+                actions.append(f"run {through(step['action_group_id'])}")
+                sure = sure or groups[step["action_group_id"]][1]
+            elif device_id in (step.get("ids_in_it") or ()):
+                what = "a script" if "script" in step else "a step"
+                actions.append(f"run {what} that holds the device's id")
+            elif str(step.get("script") or "").rsplit("/", 1)[-1].lower() in files:
+                actions.append(f"run {step['script'].rsplit('/', 1)[-1]}, "
+                               f"which mentions the device")
         if actions:
-            return "tapping it will " + _join(actions)
+            return "tapping it will " + _join(actions), sure
         target = element.get("target") or {}
-        if target.get("id") == device_id and element.get("type") == "device" \
-                and str(element.get("action_class", "")).startswith("control"):
-            return "tapping it controls the device directly"
+        if target.get("id") == device_id and element.get("type") == "device":
+            if str(element.get("action_class", "")).startswith("control"):
+                return "tapping it controls the device directly", True
+            if popup_switches and element.get("client_action_code") == POPUP_CONTROLS:
+                return "tapping it opens the device's own controls", True
         if element.get("type") == "action_group" and target.get("id") in groups \
                 and str(element.get("action_class", "")) == "execute_group":
-            return (f"tapping it runs action group {groups[target['id']]}, "
-                    f"which acts on the device")
-        return None
+            return f"tapping it runs {through(target['id'])}", groups[target["id"]][1]
+        return None, False
 
     # Variables and plugins that hold the id --------------------------------
 
@@ -765,8 +800,8 @@ class DeviceControlMap(BaseToolHandler):
             notes.append(f"Variables' values could not be read: {exc}")
             return []
 
-    def _devices_holding_id(self, device_id: int,
-                            notes: List[str]) -> List[Dict[str, Any]]:
+    def _devices_holding_id(self, device_id: int, notes: List[str],
+                            kind: str = "device") -> List[Dict[str, Any]]:
         found: List[Dict[str, Any]] = []
         try:
             devices = list(self.devices_provider() or [])
@@ -775,13 +810,13 @@ class DeviceControlMap(BaseToolHandler):
             return found
         for dev in devices:
             try:
-                if dev.id == device_id:
+                if kind == "device" and dev.id == device_id:
                     continue
                 global_props = _plain_dict(getattr(dev, "globalProps", None)) or {}
             except Exception:
                 continue
             for namespace, props in global_props.items():
-                keys = _matching_keys(props, device_id)
+                keys = _matching_keys(props, device_id, kind=kind)
                 if keys:
                     found.append({"device_id": dev.id, "device": dev.name,
                                   "plugin": namespace, "settings": keys,
@@ -811,54 +846,56 @@ class DeviceControlMap(BaseToolHandler):
 
     @staticmethod
     def _summary(name, controls, scripts, pages, plugin_held, prefs,
-                 automations_checked: bool = True, readers: int = 0) -> str:
-        kinds = {"schedule": 0, "trigger": 0, "action_group": 0}
-        for c in controls:
-            kinds[c["entity_type"]] = kinds.get(c["entity_type"], 0) + 1
-        parts = []
-        if kinds["schedule"]:
-            parts.append(_count(kinds["schedule"], "schedule", "schedules"))
-        if kinds["trigger"]:
-            parts.append(_count(kinds["trigger"], "trigger", "triggers"))
-        if kinds["action_group"]:
-            parts.append(_count(kinds["action_group"], "action group", "action groups"))
-        if pages:
-            parts.append(_count(len(pages), "control page button", "control page buttons"))
-        if scripts:
-            parts.append(_count(len(scripts), "script file", "script files"))
-        if plugin_held:
-            parts.append(_count(len(plugin_held), "other device's settings",
-                                "other devices' settings"))
-        if prefs:
-            parts.append(_count(len(prefs), "plugin's settings", "plugins' settings"))
+                 automations_checked: bool, places: List[str],
+                 reacts: List[Dict[str, Any]], checks: List[Dict[str, Any]],
+                 quotes: List[Dict[str, Any]]) -> str:
+        """One or two sentences. Automations are counted once each however many
+        ways they use the device, and only the places searched are named."""
+        def distinct(entries):
+            return {(e["entity_type"], e["id"]) for e in entries}
+
+        holders = distinct(controls)
+        parts = [_count(count, one, many) for count, one, many in (
+            (sum(kind == "schedule" for kind, _ in holders), "schedule", "schedules"),
+            (sum(kind == "trigger" for kind, _ in holders), "trigger", "triggers"),
+            (sum(kind == "action_group" for kind, _ in holders), "action group", "action groups"),
+            (len(pages), "control page button", "control page buttons"),
+            (len(scripts), "script file", "script files"),
+            (len(plugin_held), "other device's settings", "other devices' settings"),
+            (len(prefs), "plugin's settings", "plugins' settings")) if count]
         unchecked = ("" if automations_checked else
                      " Indigo's automations were not checked: the database file could not "
                      "be read.")
         # What only watches, checks or quotes the device does not control it,
         # but it is a use of it, and it breaks if the device is deleted.
-        read_by = (f" {_count(readers, 'automation or variable watches', 'automations or variables watch')}, "
-                   f"{'checks' if readers == 1 else 'check'} or "
-                   f"{'quotes' if readers == 1 else 'quote'} it." if readers else "")
+        reacting = distinct(reacts)
+        checking = distinct(checks) - reacting
+        uses = [_count(len(found), one, many) for found, one, many in (
+            (reacting, "trigger reacts to it", "triggers react to it"),
+            (checking, "automation checks it in a condition",
+             "automations check it in a condition"),
+            (distinct(quotes) - reacting - checking, "other thing quotes or lists it",
+             "other things quote or list it")) if found]
+        read_by = f" {_join(uses)}." if uses else ""
         if not parts:
-            searched = ("the control page buttons, scripts or plugin settings"
-                        if not automations_checked else
-                        "Indigo's automations, control page buttons, scripts or plugin settings")
-            verb = "controls" if readers else "refers to"
+            searched = _join(places, "or") if places else "what was searched"
+            verb = "controls" if uses else "refers to"
             return f"Nothing in {searched} {verb} {name}.{read_by}{unchecked}"
-        disabled = sum(1 for c in controls if c.get("enabled") is False)
+        disabled = len(distinct(c for c in controls if c.get("enabled") is False))
         text = f"{name} is referred to by {_join(parts)}.{unchecked}"
         if disabled:
             text += f" {_count(disabled, 'of the automations is', 'of the automations are')} disabled."
         return text + read_by
 
     def _controllers(self, device_id: int,
-                     unreadable: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+                     unreadable: Optional[List[str]] = None,
+                     script_map: Optional[ScriptMap] = None) -> List[Dict[str, Any]]:
         """who_controls' automation list (linked scripts included), or []. A
         script that could not be read is added to `unreadable`."""
         try:
             mapped = self.who_controls(device_id, include_scripts=True,
                                        include_plugins=False, include_control_pages=False,
-                                       unreadable=unreadable)
+                                       unreadable=unreadable, script_map=script_map)
         except Exception:
             return []
         return mapped.get("controls", []) if isinstance(mapped, dict) else []
@@ -1002,6 +1039,8 @@ class DeviceControlMap(BaseToolHandler):
                 "not known, since the event log could not be read" if log_unread else
                 "nothing logged near it links to the device")
         kind = cause["entity_type"]
+        if kind == "script" and cause.get("script"):
+            return ("script", cause["script"]), f"the script {cause['name']}"
         if kind == "script":
             return ("script", None), ("a script that logs the device by name (run by an "
                                       "automation hidden from the event log)")
@@ -1011,8 +1050,13 @@ class DeviceControlMap(BaseToolHandler):
             return (kind, None), ("the device itself: its own switch or timer, or another "
                                   "controller it listens to (it reported the change, and Indigo "
                                   "had sent it no command)")
+        if kind == "plugin" and cause.get("script"):
+            return ((kind, (cause["name"], cause["script"])),
+                    f"plugin {cause['name']}, running {cause['script'].rsplit('/', 1)[-1]}")
+        group = cause.get("through_action_group")
         return ((kind, cause.get("id", cause["name"])),
-                f"{kind.replace('_', ' ')} {cause['name']}")
+                f"{kind.replace('_', ' ')} {cause['name']}"
+                + (f", through {group['name']}" if group else ""))
 
     @staticmethod
     def _cause_summary(groups: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:

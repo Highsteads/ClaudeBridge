@@ -246,3 +246,21 @@ def test_the_home_view_is_worked_out_again_each_time(desk):
     assert "home_status" not in registry.cacheable_names()
     assert [(_read(desk, "home_status").get("_meta") or {}).get("cache_hit", False)
             for _ in range(2)] == [False, False]
+
+
+# ── A command that fails may still have changed something ────────────────────
+
+def test_a_failed_command_still_drops_what_was_stored(desk, monkeypatch):
+    device = desk.indigo.devices.items[house.RELAY]
+    args = {"device_id": house.RELAY}
+    _read(desk, "get_device_by_id", args)
+    assert _read(desk, "get_device_by_id", args)["_meta"]["cache_hit"] is True
+
+    def half_done(*a, **k):
+        device.name = "Changed On The Way"
+        raise RuntimeError("the device did not answer")
+    monkeypatch.setattr(desk.indigo.device, "turnOff", half_done)
+    assert _read(desk, "device_control", {"device": house.RELAY, "action": "off"})["isError"]
+    after = _read(desk, "get_device_by_id", args)
+    assert after["_meta"]["cache_hit"] is False
+    assert "Changed On The Way" in after["content"][0]["text"]

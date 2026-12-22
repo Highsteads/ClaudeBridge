@@ -78,6 +78,7 @@ def _fresh_stats() -> Dict[str, Any]:
         "consecutive_failures": 0,
         "errors": 0,
         "last_error": None,
+        "unsendable_in_a_row": 0,   # too large, or cannot be put into a request
         "switched_off": None,    # why, when the dispatcher or a delete did it: see below
     }
 
@@ -172,6 +173,10 @@ class Subscription:
         if self.enabled:
             if again:
                 return f"waiting to try again at {again}: {error}.{held}"
+            unsent = self.stats.get("unsendable_in_a_row", 0)
+            if unsent > 1:
+                return (f"on, but not sending: none of the last {unsent} messages could be "
+                        f"sent. The reason: {error}.")
             if failed:
                 return f"working, but the last message did not get through: {error}."
             last_failure = self.stats.get("last_failure_at") or ""
@@ -193,18 +198,18 @@ class Subscription:
         return f"switched off: {reason}. Delete this webhook and create it again."
 
     def conditions_problem(self) -> Optional[str]:
-        """Why these conditions are refused now (a regex saved before a
-        stricter check), or None. Such a webhook matches nothing, so it never
+        """Why these conditions can never be met (a regex saved before a
+        stricter check, a word as a limit), or None. Such a webhook never
         fires; the list says so instead of leaving it silently dead."""
-        from ..common.state_filter import check_conditions
+        from .condition_check import never_met
+        if isinstance(self.conditions, dict) and self.conditions.get("any_change"):
+            return None                       # fires on any change, whatever stands beside it
         try:
-            check_conditions(self.conditions)
-        except ValueError as exc:
-            return (f"{exc}. This webhook matches nothing and will not fire until "
-                    f"it is deleted and created again with a pattern that is allowed.")
+            why = never_met(self.entity_type, self.conditions, stored=True)
         except Exception:
             return "its conditions could not be checked, so it matches nothing"
-        return None
+        return why and (f"{why.rstrip('.')}. This webhook matches nothing and will not fire until "
+                        f"it is deleted and created again with a condition that can be met.")
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Subscription":
@@ -221,10 +226,18 @@ class Subscription:
         else:
             entity_id = whole_id(raw_eid)
             eid_corrupt = entity_id is None
+        conditions = d.get("conditions")
+        if conditions is None:
+            conditions = {}
+        elif not isinstance(conditions, dict):
+            # Skipped, with a copy of the file kept. Let in, it broke the
+            # judging of every other webhook on the same kind of thing.
+            raise ValueError(f"its conditions are not an object but a "
+                             f"{type(conditions).__name__}")
         sub = cls(
             webhook_url=d.get("webhook_url", ""),
             entity_type=d.get("entity_type", ""),
-            conditions=d.get("conditions") or {},
+            conditions=conditions,
             entity_id=entity_id,
             # A hand-edited number would break every message of this webhook.
             auth_token=str(d.get("auth_token") or ""),
@@ -267,6 +280,7 @@ class Subscription:
         self.stats["last_success_at"] = now
         self.stats["last_http_status"] = http_status
         self.stats["consecutive_failures"] = 0
+        self.stats["unsendable_in_a_row"] = 0
 
     def record_failure(self, error: str, http_status: Optional[int] = None,
                        passing: bool = False, counted: bool = False) -> None:
@@ -277,10 +291,9 @@ class Subscription:
         if not counted:
             self.stats["fires"] += 1
         self.stats["last_fired_at"] = now
-        self.stats["last_failure_at"] = now
         self.stats["errors"] += 1
         self.stats["consecutive_failures"] += 1
-        self.stats["last_error"] = error
+        self._note_fault(error)
         if http_status is not None:
             self.stats["last_http_status"] = http_status
         # Auto-quarantine a persistently-failing target so a hostile or dead
@@ -293,10 +306,17 @@ class Subscription:
 
     def record_retry_failed(self, error: str, http_status: Optional[int] = None) -> None:
         """A message already recorded as failed has failed again."""
-        self.stats["last_failure_at"] = _now_iso()
-        self.stats["last_error"] = error
+        self._note_fault(error)
         if http_status is not None:
             self.stats["last_http_status"] = http_status
+
+    def _note_fault(self, error: str, unsendable: bool = False) -> None:
+        """What went wrong last. state_line gives it as the reason for a run of
+        messages that could not be sent, so any other fault ends that run."""
+        self.stats["last_failure_at"] = _now_iso()
+        self.stats["last_error"] = error
+        run = self.stats["unsendable_in_a_row"]
+        self.stats["unsendable_in_a_row"] = run + 1 if unsendable else 0
 
     @property
     def waiting(self) -> bool:
@@ -308,6 +328,11 @@ class Subscription:
         """Whether changes in the house still concern it. One that is waiting
         does listen: its messages are held rather than lost."""
         return self.enabled or self.waiting
+
+    @property
+    def deleted(self) -> bool:
+        """It, or what it watched, was deleted: nothing brings it back."""
+        return not self.enabled and self.stats.get("switched_off") == OFF_DELETED
 
     @property
     def quarantined(self) -> bool:
@@ -333,10 +358,15 @@ class Subscription:
 
     def record_dropped(self, reason: str) -> None:
         """Record a message that was not sent for a reason that is NOT this
-        subscription's target: the GLOBAL webhook rate cap, or a message that
-        is too large or cannot be put into a request. Updates diagnostics only
+        subscription's target: the GLOBAL webhook rate cap. Updates diagnostics only
         and deliberately does NOT touch consecutive_failures, so one busy
         subscription saturating the shared cap can never auto-quarantine an
         otherwise-healthy subscription (that would be a self-inflicted outage)."""
-        self.stats["last_failure_at"] = _now_iso()
-        self.stats["last_error"] = reason
+        self._note_fault(reason)
+
+    def record_unsendable(self, reason: str) -> None:
+        """A message that trying again cannot help: too large, or it cannot be
+        put into a request. Not the target's fault, so the webhook stays on, as
+        the next may be fit to send, and counts them so the list can say when
+        none has been."""
+        self._note_fault(reason, unsendable=True)

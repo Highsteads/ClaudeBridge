@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.15.0
+**Version:** 3.16.0
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -17,7 +17,7 @@ This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assi
 - **Controls your devices** — on, off, brightness, colour, thermostats, fans, sprinklers and locks — by name, and can switch something on for a set time and off again.
 - **Writes and fixes scripts and plugins with you**, saving a backup of a script before every change, then running it and reading the event log to see whether it worked.
 - **Finds what depends on what**, so you know which triggers, schedules and action groups use a device or variable before you change or delete it.
-- **Tells you what switches a device and when**, and, for each time it changed in the last fortnight, what most likely did it.
+- **Tells you what switches a device and when**, and, for each time it changed in the last fortnight, what most likely did it, or that it cannot tell.
 - **Checks the health of the system** — devices in error, low batteries, devices that have gone quiet, plugins with an update waiting.
 - **Keeps a record of every change** made through it, which you can print from the Plugins menu.
 - **Keeps each client to what you allow.** Every tool is marked read, write or admin, deleting needs a setting you switch on, and you can give a phone a read-only key.
@@ -29,7 +29,7 @@ Everything goes through Indigo's own web server, behind the access key Indigo al
 | You need | Notes |
 |---|---|
 | **Indigo 2023.2 or later** | I develop and test it on Indigo 2025.2. |
-| **[Claude Code](https://claude.ai/download)** | Anthropic's app for working with Claude on a Mac, on the Mac that runs Indigo. The plugin sets it up for you. The Claude desktop app can connect too — the guide shows how. |
+| **[Claude Code](https://claude.ai/download)** | Anthropic's app for working with Claude on a Mac, on the Mac that runs Indigo. The plugin sets it up for you. The Mac needs the `python3` command too, and macOS offers to install it if it is missing. The Claude desktop app can connect too — the guide shows how. |
 | **A paid Claude account** | Claude Code needs one, usually a Claude Pro or Max subscription from [claude.ai](https://claude.ai). If you already have one, there is nothing more to pay. |
 
 Other plugins can add tools of their own to Claude Bridge — my [Dashboards](https://github.com/Highsteads/Dashboards) plugin does, for example.
@@ -44,7 +44,7 @@ Other plugins can add tools of their own to Claude Bridge — my [Dashboards](ht
 
 1. When Indigo asks whether to enable the plugin, say yes. The plugin creates a **Claude Bridge** device, and sets Claude Code up to use it.
 2. Check the Indigo Event Log says **Claude Code integration configured**. If it says **No bearer token available** instead, Indigo has no access key yet, and the [Getting started](https://highsteads.github.io/ClaudeBridge/getting-started.html) page shows how to make one.
-3. Quit and restart Claude Code, type `/mcp`, and check **indigo-mcp** is listed as connected. Then ask it "which lights are on?"
+3. Quit Claude Code and start it again, in your home folder or any folder inside it. For a folder anywhere else, such as Indigo's own, the guide has [one more line to type](https://highsteads.github.io/ClaudeBridge/getting-started.html#setting-claude-code-up-by-hand). Type `/mcp`, and check **indigo-mcp** is listed as connected. Then ask it "which lights are on?"
 
 The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each step, explains every setting and menu item, and covers what to do if something does not work.
 
@@ -52,6 +52,45 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
+
+### 3.16.0 (2026-12-22)
+
+The last part of the error check: the answer to "what switched it?" now reaches through scripts, webhooks tell you when they can never fire, setting up looks after itself, and every page of the guide has been read against the plugin.
+
+**What switched it?**
+- **The automation behind a script.** Many houses switch lights from Python scripts, and the log then names only the script. Claude Bridge now works out which trigger, schedule or button ran it, from when each was due and from the lines the script writes. In a week of one real house it named the right one in 451 of 661 changes, against 124 before. Where several run the same script and nothing tells them apart it lists them and says so.
+- **What another plugin says it did.** A plugin that writes "turned off Porch Lamp" or "Porch Lamp -> 30%" in the log is now named as the cause. One that only passes on the news, such as a notification, is not. A plugin that runs your scripts is named together with the script that wrote the line.
+- **Only looking is not a cause.** A script, or a piece of code Claude Bridge ran, that reads a device and never switches it is no longer blamed.
+- **`who_controls` sees more.** All Off and All Lights steps, tiles on control pages and buttons that work through a script are listed, and one automation is never counted twice.
+- **`find_automation_references`** says when an id does not exist at all, and now searches the settings of other devices and plugins, and the text on control pages.
+- **Schedules in words.** `list_schedules` and `get_automation` say "at sunset, on weekdays" with the days and dates, and a condition shows what its device or variable holds now.
+
+**Webhooks**
+- **One that can never fire is refused**, and the reply names the states the device does have. Those you have already saved are checked as well: `webhook_list`, the menu item that prints them and the start of the plugin say which cannot fire as things are, and why.
+- **A name that turns private is waited for.** While the internet is down a router may answer for every name with its own address. The message is now held until the name is right again, also when the plugin has restarted since the webhook was made.
+- **The allow-list is checked as you save it.** An entry with `https://`, a port or a path in it never matched anything, and Configure now says what to write.
+- **A webhook on any change** is now sent for a rename and for a device's error state as well.
+- **Clear All Event Webhook Subscriptions asks first.**
+- **The example receiver** answers only when it has dealt with a message, so nothing is lost while Pushover cannot be reached. If you run a copy of it, take the new one.
+- **Claude Events.** `fire_indigo_event` names each trigger it asked to run and any that failed (`triggers_matched`, `triggers_asked` and `triggers_failed`, in place of `triggers_fired`). Before Indigo 2025.1 a trigger cannot be told which event was sent, so with more than one Claude Event trigger switched on nothing is run, and the reply says so.
+
+**Setting up**
+- **Restart each Claude client once after this update.** `indigo_mcp_proxy.py`, the small program that joins Claude to Indigo, now carries a version, and `server_info` and the health page name any client still running an old copy, with the step that cures it. A copy you put on another Mac has to be copied again.
+- **`scopes.json` that goes missing** no longer gives every key full access at the next start. Keys can only read until the file is back, or until you choose the new menu item, Stop Using scopes.json.
+- **The example key from the guide is an error in the Event Log.** If your `secrets.json` still holds it, anyone who has read the guide knows it. A Claude that signs in with it already goes on working, and no new one is set up with it. Step 3 of Getting started shows how to make your own.
+- **Your own `.mcp.json` is left as you had it.** Take Claude Bridge's entry out and it stays out. If the whole file has gone, as on a new Mac, the entry is put in again. If you had taken it out before this update it comes back once, at the first start.
+- **A quieter start.** Fewer lines in the Event Log when all is well.
+
+**Smaller things**
+- **A delete says whether it was seen to happen.** `confirmed` is false when Indigo still lists the thing a second later, or when Claude Bridge could not look. The first used to be reported as a failure, though Indigo may only be slow.
+- **Unused variables.** `audit` no longer lists one that a message, another variable's value, or a device's or plugin's settings names.
+- **`control_pages`** gives a button's level as `brightness_percent`, as `get_automation` does.
+- **The guide** was read against the plugin page by page, and says what each Mac needs before Claude can reach Indigo.
+
+**Plugins that give Claude tools**
+- A tool whose arguments hold a rule that nothing could meet is left out, and the Event Log names it and says why. Before, it was offered and every call to it failed. The plugin's other tools are offered as usual.
+
+There are 74 tools: 33 read, 20 write, 21 admin.
 
 ### 3.15.0 (2026-12-22)
 The third part of the error check, and the first new features to come out of it. The rule for commands is now the same everywhere: the reply says what was asked, what the thing read before and after, and whether it was seen to change.
@@ -133,44 +172,6 @@ The second part of the error check: the answers that could mislead. The rule thr
 
 **Alerts by webhook**
 - **The example Pushover relay passes a failure back.** It answered "delivered" even when Pushover could not be reached, so an alert sent during an outage was lost. It now says what became of each message, and Claude Bridge holds the ones that were not taken. If you run a copy of `examples/webhook_pushover_relay.py`, replace it. The security page has a new part on what a receiver of your own should answer.
-
-Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new wording.
-
-### 3.14.1 (2026-12-22)
-The first part of a full error check: the faults that could do harm in a house, and the places where a password could still show.
-
-**Switching things**
-- **Half an emoji can no longer hang Indigo.** Text cut through the middle of an emoji stopped the plugin dead and left Indigo's web server hanging until it was restarted. The fault is Indigo's own (seen on 2026.1). Claude Bridge now refuses such text before Indigo sees any of it.
-- **A name switches only the device it names.** Part of a word was enough, so "Socket 1 Pump" could switch Socket 12 Pump. Every word must now be a whole word of one device's name, with its number beside it, and no other device may come close. Anything less is refused, with the nearest names and their ids. A name that two things share is refused too.
-- **"On for half a second" no longer leaves a device on.** Indigo works in whole seconds and took 0.5 as no limit at all. Part of a second is now refused. So is turning a trigger or schedule off for a while when it is already off, because Indigo would have switched it on at the end.
-- **A command that would go nowhere is refused.** A change of level, colour, mode, speed or zone, or an action, sent to a disabled device or to one whose plugin is stopped was usually reported as done.
-- **More changes are read back.** After a change of level, mode, speed, colour or sprinkler zone, or of whether a trigger or schedule is on, Claude Bridge looks again and the reply says whether the change was seen.
-- **An earlier timer is mentioned.** If Claude Bridge set a timer that has yet to run out, a later command to that device says when it will act and how to cancel it.
-
-**Deleting and copying**
-- **Deleting a copy leaves the original alone.** On a real Indigo server, deleting a device also deletes the devices grouped with it, and a copy joins its original's group. `delete_device` now deletes only the device it is given, and `duplicate` takes the copy out of the group.
-- **You see what goes with it first.** `delete_device`, `rename_device` and `enable_device` take an exact name as well as an id. Before you confirm a delete, the reply names the triggers, schedules and action groups that would go or lose a step. A device folder is not deleted with its devices when one of them is grouped with a device outside it. A delete that Indigo did not carry out is reported as a failure.
-
-**The confirm step**
-- **It looks behind virtual devices.** Switching one of Indigo's own virtual devices can run an action group or a script, or switch a group of devices. That now asks first when what is behind it would have.
-- **It finds a device's id inside text.** One in a list, in JSON text or used as the name of a setting is now seen. Quoting a lock's state in a message holds nothing.
-
-**Passwords**
-- **One rule hides credentials everywhere.** Door codes in an automation's steps, HomeKit pairing codes, a login inside a web address and passwords under unusual names could still show in a reply, a device's history, the event log, the change log or a webhook. All of them now go through the same rule. Entries already in the change log are left as they were, so a code recorded before this version is still in that file.
-- **A setting that cannot be read is named.** If `IndigoSecrets.py` works out a password when it runs, Claude Bridge cannot know the result, and the event log says once which setting that is.
-
-**Webhooks**
-- **A message survives an outage.** One that could not be delivered was dropped after a few seconds, and a receiver that was away for a while was switched off for good. It is now held and tried again for up to a day, and the webhook comes back by itself within a quarter of an hour, or at the next message. `webhook_list` says in words how each one is doing.
-
-**Setting up**
-- **Claude Code is given this Mac's own address.** With a Reflector set up, the connection was written with the Reflector's address, so Claude went out over the internet to reach the Mac it was running on. An entry you have pointed somewhere else yourself is left alone.
-- **Print MCP Client Connection Information** shows only addresses that can work, and says when to use each.
-
-**Scripts**
-- **A folder in a script's name is obeyed.** Only *Python Scripts* and *Scripts* are taken.
-- **Backups last longer.** Every backup from the last 30 days is kept, as well as the newest five of each script, and Claude can read them. Saving a script that has not changed makes no backup.
-- **Printing has a limit.** About a million characters of what a script prints are kept, and the reply says how much there was.
-- **Claude can no longer click Stop Server** or anything in the Apple menu.
 
 Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new wording.
 

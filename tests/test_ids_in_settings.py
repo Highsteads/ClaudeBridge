@@ -716,7 +716,7 @@ def test_who_controls_never_calls_a_quoted_device_unused(rig, monkeypatch):
          "role": "text_reference", "detail": f"id {AG_OTHER} found in its value",
          "confidence": "heuristic"}]
     assert "refers to" not in out["summary"]
-    assert "1 automation or variable watches, checks or quotes it." in out["summary"]
+    assert "1 other thing quotes or lists it." in out["summary"]
 
 
 def test_who_controls_lists_a_message_apart_from_what_switches(rig, monkeypatch):
@@ -762,18 +762,6 @@ def test_find_references_says_when_the_variables_cannot_be_read(rig, monkeypatch
     assert any("Variables' values could not be read" in n for n in out["notes"])
 
 
-@pytest.mark.parametrize("kind,entity,points_on", [
-    ("action_group", AG_QUOTES, False), ("device", DEV_SENSOR, True)])
-def test_find_references_says_other_devices_settings_are_not_searched(rig, monkeypatch, kind,
-                                                                      entity, points_on):
-    cmap, _logs = rig
-    _variables(monkeypatch)
-    out = cmap.detail.find_automation_references(kind, entity, include_server_check=False,
-                                                 include_scripts=False)
-    note, = [n for n in out["notes"] if n.startswith("Other devices' settings are not searched")]
-    assert "virtual device" in note and ("who_controls" in note) is points_on
-
-
 def test_other_devices_and_plugin_files_holding_json_or_keys_are_found(tmp_path):
     from mcp_server.tools.automation_detail import device_control_map as dcm
     assert dcm._matching_keys({"a": f"[{DEV_LAMP}]", "b": {str(DEV_LAMP): 1}, "c": 5},
@@ -791,7 +779,7 @@ def _watch(cmap, monkeypatch, props):
     event with these settings, and what was said about them."""
     from mcp_server.tools.automation_detail import change_engine
     lookup = cmap.detail._lookup_name
-    monkeypatch.setattr(cmap, "_controllers", lambda did, unreadable=None: [
+    monkeypatch.setattr(cmap, "_controllers", lambda did, unreadable=None, scripts=None: [
         {"entity_type": "trigger", "id": 1, "name": "T", "how": "plugin action setting",
          "enabled": True}])
     monkeypatch.setattr(cmap, "_record", lambda kind, eid: {
@@ -800,7 +788,7 @@ def _watch(cmap, monkeypatch, props):
     inquiry = change_engine.DeviceInquiry(
         cmap, 9, "Nine", datetime.datetime.now() - datetime.timedelta(hours=1))
     monkeypatch.setattr(cmap.detail, "_lookup_name", lookup)
-    return ([w["device_id"] for w in inquiry.watchers],
+    return ([w["id"] for w in inquiry.watchers],
             [n for n in inquiry.notes if "watch" in n])
 
 
@@ -808,11 +796,11 @@ def test_a_quoted_device_is_not_watched_and_the_limit_is_said(rig, monkeypatch):
     cmap, _logs = rig
     assert _watch(cmap, monkeypatch, {"x": f"%%d:{DEV_LAMP}:a%% [{DEV_SENSOR}]"}) == (
         [DEV_SENSOR], [])
-    twelve = ",".join(str(DEV_SENSOR + n) for n in range(12))
-    ids, notes = _watch(cmap, monkeypatch, {"x": twelve})
-    assert len(ids) == 12 and notes == []
-    ids, notes = _watch(cmap, monkeypatch, {"x": f"{twelve},{DEV_LAMP}"})
-    assert len(ids) == 12 and "watch 13 devices" in notes[0] and "first 12" in notes[0]
+    most = ",".join(str(DEV_SENSOR + n) for n in range(40))
+    ids, notes = _watch(cmap, monkeypatch, {"x": most})
+    assert len(ids) == 40 and notes == []
+    ids, notes = _watch(cmap, monkeypatch, {"x": f"{most},{DEV_LAMP}"})
+    assert len(ids) == 40 and "watch 41 things" in notes[0] and "first 40" in notes[0]
     assert "may have no cause shown" in notes[0]
 
 

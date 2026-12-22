@@ -110,7 +110,7 @@ def test_device_action_without_a_device_is_refused(actions):
 
 
 def test_device_action_with_a_device_is_allowed(actions):
-    verdict = plugin_actions.check_call(actions, "setTimerStartValue", 1984141373,
+    verdict = plugin_actions.check_call(actions, "setTimerStartValue", 1000000706,
                                         {"amount": "43", "amountType": "seconds"})
     assert verdict["ok"] is True
     assert verdict["error"] == ""

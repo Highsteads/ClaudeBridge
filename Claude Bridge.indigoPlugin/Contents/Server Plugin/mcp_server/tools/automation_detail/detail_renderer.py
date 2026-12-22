@@ -7,12 +7,13 @@ module unit-tests standalone. Name resolution comes in as a callable
 """
 
 import base64
+import datetime
 import re
 from typing import Any, Callable, Dict, List, Optional
 
 from ...adapters.indidb import schema
-from ...common.device_props import (redact_action_props, shown_state_value,
-                                    shown_variable_value)
+from ...common.device_props import (is_secret_state_name, mask_tree, redact_action_props,
+                                    shown_state_value, shown_variable_value)
 
 NameLookup = Callable[[str, int], Optional[str]]
 
@@ -20,7 +21,12 @@ NameLookup = Callable[[str, int], Optional[str]]
 _UNSET_SENTINELS = {4294967295, 18446744073709551615}
 
 # Printable POSIX path ending in a script extension, for ScriptLink2 decode.
-_LINK_PATH_RE = re.compile(rb"/[ -~]{3,300}?\.(?:py|scpt|applescript|sh)")
+# The path in a script link: ASCII or UTF-8 letters, up to an extension that
+# ends a name (not the ".sh" of a folder called my.shows).
+_LINK_PATH_RE = re.compile(rb"/(?:[ -~]|[\xc2-\xf4][\x80-\xbf]{1,3}){3,300}?"
+                           rb"\.(?:py|scpt|applescript|sh)(?![0-9A-Za-z_./-])")
+# For a link with something else straight after the path.
+_LINK_ANY_RE = re.compile(rb"/[ -~]{3,300}?\.(?:py|scpt|applescript|sh)")
 
 
 def _named(name_lookup: NameLookup, kind: str, entity_id: Any) -> Dict[str, Any]:
@@ -42,6 +48,15 @@ def _plugin_config(meta: Dict[str, Any], plugin_id: Any, xml_name: str) -> Any:
             else redact_action_props({key: props})[key] for key, props in meta.items()}
 
 
+def _time_of_day(seconds: Any) -> Optional[str]:
+    """A time window's start or end as HH:MM, or the number itself when it is
+    not a time of day, so that it does not read as unset."""
+    said = schema.seconds_to_hhmm(seconds)
+    if said is None and seconds is not None:
+        return f"not decoded (the file holds {seconds})"
+    return said
+
+
 def decode_script_link(link_b64: Any) -> Optional[str]:
     """
     Best-effort path extraction from a ScriptLink2 value (base64 macOS
@@ -54,15 +69,14 @@ def decode_script_link(link_b64: Any) -> Optional[str]:
         blob = base64.b64decode(link_b64, validate=False)
     except Exception:
         return None
-    matches = _LINK_PATH_RE.findall(blob)
-    if not matches:
-        return None
     # The sandbox-extension copy is the longest, most complete occurrence.
-    best = max(matches, key=len)
-    try:
-        return best.decode("ascii")
-    except UnicodeDecodeError:
-        return None
+    for match in sorted(_LINK_PATH_RE.findall(blob) or _LINK_ANY_RE.findall(blob),
+                        key=len, reverse=True):
+        try:
+            return match.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return None
 
 
 # A quoted name ending in .py, in a script that runs what it opens.
@@ -135,6 +149,18 @@ def render_embedded_script(
 
 # ── Conditions ────────────────────────────────────────────────────────────────
 
+# The VarState and DevComp codes that compare with a value (equal, not equal,
+# greater, less). With these an empty value or a 0 means something.
+_COMPARING_CONDITIONS = frozenset({2, 3, 4, 5})
+
+
+def _compares(record: Dict[str, Any], change: str, comparing: Any, known: Any, value: str) -> bool:
+    """Is the value beside a condition's or a trigger's code one it compares
+    with? With a code that is not known it may be."""
+    code = record.get(change)
+    return code in comparing or (code not in known and bool(record.get(value)))
+
+
 def render_condition(
     condition: Any, name_lookup: NameLookup, include_scripts: bool = True
 ) -> Dict[str, Any]:
@@ -166,18 +192,18 @@ def render_condition(
         rendered["variable"] = _named(name_lookup, "variable", condition.get("VarID"))
         rendered["comparison"] = schema.label(schema.VAR_STATE_CODES,
                                               condition.get("VarState"))
-        if condition.get("VarValue"):
+        if _compares(condition, "VarState", _COMPARING_CONDITIONS,
+                     schema.VAR_STATE_CODES, "VarValue"):
             rendered["value"] = shown_variable_value(rendered["variable"].get("name"),
-                                          condition["VarValue"])
+                                                     condition.get("VarValue", ""))
         var2 = condition.get("VarID2")
         if isinstance(var2, int) and var2 > 0:
             rendered["compare_to_variable"] = _named(name_lookup, "variable", var2)
     elif cond_type == 5:
         start = condition.get("StartTimeDate")
         end = condition.get("EndTimeDate")
-        rendered["start"] = schema.seconds_to_hhmm(start)
-        rendered["end"] = (None if end in _UNSET_SENTINELS
-                           else schema.seconds_to_hhmm(end))
+        rendered["start"] = _time_of_day(start)
+        rendered["end"] = None if end in _UNSET_SENTINELS else _time_of_day(end)
         rendered["operator"] = schema.label(schema.TIME_DATE_OPERATORS,
                                             condition.get("TimeDateCompareOperator"))
     elif cond_type == 7:
@@ -186,9 +212,10 @@ def render_condition(
             rendered["state"] = condition["DevState"]
         rendered["comparison"] = schema.label(schema.DEV_COMP_CODES,
                                               condition.get("DevComp"))
-        if condition.get("DevValue"):
+        if _compares(condition, "DevComp", _COMPARING_CONDITIONS,
+                     schema.DEV_COMP_CODES, "DevValue"):
             rendered["value"] = shown_state_value(condition.get("DevState"),
-                                                  condition["DevValue"])
+                                                  condition.get("DevValue", ""))
     elif cond_type == 100:
         condition_list = condition.get("ConditionList") or {}
         rendered["logic"] = schema.label(schema.CONDITION_LOGIC,
@@ -219,7 +246,7 @@ def render_action_steps(
         step_class = step.get("Class")
         entry: Dict[str, Any] = {
             "step": position,
-            "type": schema.label(schema.ACTION_CLASSES, step_class, prefix="class"),
+            "type": schema.action_class_label(step_class),
         }
         if step.get("DelayAction"):
             entry["delay_seconds"] = step.get("DelayAmount")
@@ -235,6 +262,11 @@ def render_action_steps(
                 entry["brightness_percent"] = value / 10.0  # stored in tenths
             elif isinstance(value, int) and value != 0:
                 entry["value"] = value
+            levels = step.get("DeviceActionValueDict")
+            if isinstance(levels, dict) and levels:
+                entry["levels"] = mask_tree(levels, is_secret=is_secret_state_name)
+            if action_code in schema.HOUSE_WIDE_ACTIONS:
+                entry["reach"] = "house-wide: every device of Indigo's own that answers it"
             if step.get("AutoComplement"):
                 entry["auto_complement_seconds"] = step.get("ComplementCountdown")
 
@@ -257,10 +289,11 @@ def render_action_steps(
 
         elif step_class == schema.ACTION_CLASS_SCRIPT:
             if step.get("ScriptUseLink"):
-                entry["script"] = {
-                    "kind": "linked file",
-                    "path": decode_script_link(step.get("ScriptLink2")),
-                }
+                path = decode_script_link(step.get("ScriptLink2"))
+                entry["script"] = {"kind": "linked file", "path": path}
+                if path is None:
+                    entry["script"]["note"] = ("the link to the file could not be read, so "
+                                               "which script it runs is not known")
             else:
                 entry["script"] = render_embedded_script(
                     step.get("ScriptSource"), step.get("ScriptType"),
@@ -282,6 +315,13 @@ def render_action_steps(
             meta = step.get("MetaProps")
             if isinstance(meta, dict):
                 entry["config"] = _plugin_config(meta, step.get("PluginID"), "Actions.xml")
+
+        elif step_class not in schema.ACTION_CLASSES:
+            for key, kind in (("DeviceID", "device"), ("DevID", "device"),
+                              ("VarID", "variable"), ("ActionGroupID", "action_group")):
+                if isinstance(step.get(key), int) and step[key] > 0:
+                    entry[kind] = _named(name_lookup, kind, step[key])
+            entry["note"] = "Claude Bridge does not decode what this kind of step does"
 
         rendered.append(entry)
     return rendered
@@ -322,15 +362,18 @@ def render_trigger_details(
             event["state"] = record["DeviceStateSelector"]
         event["change"] = schema.label(schema.DEVICE_STATE_CHANGE_CODES,
                                        record.get("DeviceStateChange"))
-        if record.get("DeviceStateValue"):
+        if _compares(record, "DeviceStateChange", schema.COMPARING_STATE_CHANGES,
+                     schema.DEVICE_STATE_CHANGE_CODES, "DeviceStateValue"):
             event["value"] = shown_state_value(record.get("DeviceStateSelector"),
-                                               record["DeviceStateValue"])
+                                               record.get("DeviceStateValue", ""))
     elif trigger_class == 502:
         event["variable"] = _named(name_lookup, "variable", record.get("VarID"))
         event["change"] = schema.label(schema.VAR_CHANGE_CODES,
                                        record.get("VarChange"))
-        if record.get("VarValue"):
-            event["value"] = shown_variable_value(event["variable"].get("name"), record["VarValue"])
+        if _compares(record, "VarChange", schema.COMPARING_VAR_CHANGES,
+                     schema.VAR_CHANGE_CODES, "VarValue"):
+            event["value"] = shown_variable_value(event["variable"].get("name"),
+                                                  record.get("VarValue", ""))
     elif trigger_class == 598:
         event["plugin_id"] = record.get("PluginID")
         if record.get("TypeLabelPlugin"):
@@ -351,12 +394,97 @@ def render_trigger_details(
     return details
 
 
-def render_schedule_details(
-    record: dict, name_lookup: NameLookup, include_scripts: bool = True
-) -> Dict[str, Any]:
-    details = _common_fields(record)
-    details["entity_type"] = "schedule"
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
+           "September", "October", "November", "December")
 
+
+def _date_words(day: Any, month: Any, year: Any) -> Optional[str]:
+    """'3 December 2026', or None when the parts are not a date."""
+    try:
+        datetime.date(year, month, day)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f"{day} {_MONTHS[month - 1]} {year}"
+
+
+def _date_in(record: Dict[str, Any], prefix: str) -> Optional[str]:
+    return _date_words(*(record.get(prefix + part) for part in ("Day", "Month", "Year")))
+
+
+def _length(seconds: Any) -> str:
+    """1800 -> '30 minutes'"""
+    if isinstance(seconds, int) and seconds >= 60 and seconds % 60 == 0:
+        count, unit = seconds // 60, "minute"
+    else:
+        count, unit = seconds, "second"
+    return f"{count} {unit}" + ("" if count == 1 else "s")
+
+
+def _every(count: Any, unit: str) -> str:
+    return f"every {unit}" if count == 1 else f"every {count} {unit}s"
+
+
+def _which_days(timing: Dict[str, Any]) -> str:
+    """The days part of schedule_when's phrase."""
+    kind = str(timing.get("date_type", ""))
+    if "repeat_every_weeks" in timing or "weekdays" in timing:
+        days, repeat = timing.get("weekdays"), timing.get("repeat_every_weeks")
+        if not days:
+            return ", which days of the week: timing not decoded"
+        listed = days[0] if len(days) == 1 else f"{', '.join(days[:-1])} and {days[-1]}"
+        if repeat == 0:
+            return f", on {listed}, once only"
+        if isinstance(repeat, int) and repeat > 1:
+            return f", {_every(repeat, 'week')} on {listed}"
+        return f", every {listed}"
+    if "repeat_every_years" in timing or "date" in timing:
+        date, repeat = timing.get("date"), timing.get("repeat_every_years")
+        if not date:
+            return ", on one date: timing not decoded"
+        if isinstance(repeat, int) and repeat > 0:
+            return f", {_every(repeat, 'year')} from {date}"
+        return f" on {date}, once only"
+    repeat = timing.get("repeat_every_days")
+    if repeat is None:
+        return "" if not kind or kind.startswith("every day") else \
+            f", which days: timing not decoded ({kind.rsplit('(', 1)[-1].rstrip(')')})"
+    return ", once only" if repeat == 0 else f", {_every(repeat, 'day')}"
+
+
+def schedule_when(timing: Dict[str, Any]) -> str:
+    """A schedule's rendered timing as a phrase a person would say. What the
+    file holds that is not decoded is said to be, never guessed."""
+    time_type = str(timing.get("time_type", ""))
+    if "absolute" in time_type and timing.get("at"):
+        when = f"at {timing['at']}"
+    elif "sun" in time_type:
+        offset = timing.get("sun_offset")
+        base = "sunrise" if "sunrise" in time_type else "sunset"
+        when = f"at {base}" + (f" {offset}" if offset and offset not in ("+0m", "-0m") else "")
+    elif "interval" in time_type and timing.get("every_seconds"):
+        when = f"every {timing['every_seconds']} seconds"
+    else:
+        when = "at a time: timing not decoded" + (f" ({time_type})" if time_type else "")
+    when += _which_days(timing)
+    first, last = timing.get("not_before"), timing.get("not_after")
+    if first and last:
+        when += f", between {first} and {last}"
+    elif first or last:
+        when += f", not before {first}" if first else f", not after {last}"
+    if timing.get("randomize_window_seconds"):
+        when += f", moved at random by up to {_length(timing['randomize_window_seconds'])}"
+    ends = timing.get("end_limit")
+    if ends:
+        last_day = _date_words(ends.get("day"), ends.get("month"), ends.get("year"))
+        when += f", until {last_day}" if last_day else ", until a date that is not decoded"
+    return when
+
+
+_WEEK = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def schedule_timing(record: Dict[str, Any]) -> Dict[str, Any]:
+    """A schedule record's timing, decoded. schedule_when puts it in words."""
     time_type = record.get("TimeType")
     timing: Dict[str, Any] = {
         "time_type": schema.label(schema.TIME_TYPES, time_type, prefix="TimeType"),
@@ -372,11 +500,20 @@ def render_schedule_details(
             timing["sun_offset"] = f"{sign}{abs(delta) // 60}m"
     elif time_type == 3:
         timing["every_seconds"] = record.get("Countdown")
-    repeat = record.get("RepeatInterval")
-    if isinstance(repeat, int):
-        timing["repeat_every_days"] = repeat  # 0 = fire once only
+    date_type = record.get("DateType")
+    if date_type == 1:
+        timing["weekdays"] = schema.weekdays(record.get("DayFlag"))
+    elif date_type == 2:
+        timing["date"] = _date_in(record, "DateStart")
+    repeat, unit = record.get("RepeatInterval"), schema.REPEAT_UNITS.get(date_type)
+    if isinstance(repeat, int) and unit:
+        timing[f"repeat_every_{unit}"] = repeat  # 0 = fire once only
+    for used, key, name in (("UseStartCap", "TimeStartCap", "not_before"),
+                            ("UseEndCap", "TimeEndCap", "not_after")):
+        if record.get(used):
+            timing[name] = _time_of_day(record.get(key))
     if record.get("RandomizeAmount"):
-        timing["randomize_window"] = record["RandomizeAmount"]
+        timing["randomize_window_seconds"] = record["RandomizeAmount"]
     if record.get("UseEndLimit"):
         timing["end_limit"] = {
             "day":   record.get("DateEndDay"),
@@ -385,6 +522,46 @@ def render_schedule_details(
         }
     if record.get("AutoDelete"):
         timing["auto_delete_after_firing"] = True
+    return timing
+
+
+def runs_on(record: Dict[str, Any], day: datetime.date) -> Optional[bool]:
+    """Does a schedule's day pattern hold this day? None when the pattern is
+    not decoded, or repeats in a way that needs a first day to count from."""
+    kind, repeat = record.get("DateType"), record.get("RepeatInterval")
+    if record.get("UseEndLimit"):
+        last = tuple(record.get(f"DateEnd{part}") for part in ("Year", "Month", "Day"))
+        if not all(isinstance(n, int) for n in last):
+            return None
+        if (day.year, day.month, day.day) > last:
+            return False
+    if kind == 1:
+        days = schema.weekdays(record.get("DayFlag"))
+        if days is None:
+            return None
+        if _WEEK[day.weekday()] not in days:
+            return False
+    elif kind == 2:
+        first = tuple(record.get(f"DateStart{part}") for part in ("Year", "Month", "Day"))
+        if not all(isinstance(n, int) for n in first):
+            return None
+        if (day.month, day.day) != first[1:] or day.year < first[0] \
+                or (repeat == 0 and day.year != first[0]):
+            return False
+        if repeat == 0:
+            return True
+    elif kind != 0:
+        return None
+    return True if repeat == 1 else None
+
+
+def render_schedule_details(
+    record: dict, name_lookup: NameLookup, include_scripts: bool = True
+) -> Dict[str, Any]:
+    details = _common_fields(record)
+    details["entity_type"] = "schedule"
+    timing = schedule_timing(record)
+    details["when"] = schedule_when(timing)
     details["timing"] = timing
 
     details["condition"] = render_condition(record.get("Condition"), name_lookup,

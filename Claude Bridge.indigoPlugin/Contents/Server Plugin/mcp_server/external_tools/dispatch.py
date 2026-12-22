@@ -36,6 +36,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Optional
 
+from ..common import stuck_actions
 from ..common.exec_lock import MAX_WAIT_SECONDS
 
 try:
@@ -89,6 +90,12 @@ def invoke_provider_tool(
                 "error": (f"The {display_name} plugin is not running, so its tools are "
                           f"unavailable. Enable or restart it in Indigo and try again.")}
 
+    # The plugin answers one call at a time, so while an earlier one is still
+    # going this one could only wait behind it, on a thread left there for good.
+    busy = stuck_actions.refusal(provider_id, logger, stuck_actions.GRACE_SECONDS)
+    if busy:
+        return {**busy, "provider": provider_id}
+
     props = {"tool": bare_name, "arguments": json.dumps(arguments or {})}
     slot: Dict[str, Any] = {}
     handoff = threading.Lock()
@@ -104,7 +111,8 @@ def invoke_provider_tool(
             slot["done"] = True
             abandoned = slot.get("abandoned", False)
         if abandoned:
-            ok, error = _log_late_outcome(slot, provider_id, label,
+            stuck_actions.ended(provider_id, call_id)
+            ok, error = _log_late_outcome(slot, provider_id, f"{label} (call {call_id})",
                                           time.monotonic() - started, logger)
             if on_late_outcome is not None:
                 try:
@@ -120,22 +128,24 @@ def invoke_provider_tool(
         still_running = not slot.get("done", False)
         if still_running:
             slot["abandoned"] = True
+            stuck_actions.mark(provider_id, label, call_id, started)
     if still_running:
         if wait < timeout_seconds:
             # Capped, not timed out: the provider is inside its declared
             # deadline and may well finish.
-            logger.warning(f"⏱ {label} still running after {wait:g}s — replying now so the "
-                           f"web server is not held; its outcome will be logged when it lands")
+            logger.warning(f"⏱ {label} (call {call_id}) still running after {wait:g}s — replying "
+                           f"now so the web server is not held; its outcome will be logged when "
+                           f"it lands")
             return {"status": "running", "provider": provider_id, "call_id": call_id,
                     "elapsed_seconds": round(time.monotonic() - started, 1),
                     "note": (f"{label} is still working after {wait:g}s. Claude Bridge will "
                              f"not hold Indigo's web server any longer than that, so this "
                              f"reply comes back now. The call cannot be cancelled: it keeps "
                              f"running inside {display_name} and may still finish, including "
-                             f"any change it makes. Its outcome is written to the Claude "
-                             f"Bridge event log when it lands; check that (or read the state "
-                             f"it changes) before trying again.")}
-        logger.error(f"⏱ {label} timed out after {timeout_seconds}s — the call is still "
+                             f"any change it makes. Its outcome is written to the event "
+                             f"log and to the change log (change_log) when it lands; check "
+                             f"that, or read the state it changes, before trying again.")}
+        logger.error(f"⏱ {label} (call {call_id}) timed out after {timeout_seconds}s — it is still "
                      f"running inside {display_name} and cannot be cancelled")
         # Not a plain failure: the call is still running inside the provider
         # and may yet finish, change included. Say so, so the model does not
@@ -145,9 +155,9 @@ def invoke_provider_tool(
                 "error": (f"{label} did not reply within {timeout_seconds}s. The call "
                           f"cannot be cancelled: it is still running inside "
                           f"{display_name} and may still finish, including any change it "
-                          f"makes. Its outcome is written to the Claude Bridge event log "
-                          f"when it lands; check that (or read the state it changes) before "
-                          f"trying again. If it never lands, the provider may be hung: check "
+                          f"makes. Its outcome is written to the event log and to the change "
+                          f"log (change_log) when it lands; check that, or read the state it "
+                          f"changes, before trying again. If it never lands, the provider may be hung: check "
                           f"its plugin.log.")}
 
     if "exception" in slot:
@@ -167,17 +177,15 @@ def _log_late_outcome(slot: Dict[str, Any], provider_id: str, label: str,
     Returns (ok, error) for the change log."""
     try:
         if "exception" in slot:
-            logger.warning(f"{label} finished after {elapsed:.0f}s, after its reply had "
-                           f"gone back, and FAILED: {slot['exception']}")
-            return False, str(slot["exception"])
-        outcome = parse_envelope(slot.get("value"), provider_id, label, logger)
-        if outcome.get("success"):
-            logger.info(f"{label} finished after {elapsed:.0f}s, after its reply had gone "
-                        f"back, and succeeded")
-            return True, None
-        logger.warning(f"{label} finished after {elapsed:.0f}s, after its reply had "
-                       f"gone back, and FAILED: {outcome.get('error')}")
-        return False, str(outcome.get("error") or "failed")
+            ok, error = False, str(slot["exception"]) or repr(slot["exception"])
+        else:
+            outcome = parse_envelope(slot.get("value"), provider_id, label, logger)
+            ok = bool(outcome.get("success"))
+            error = None if ok else str(outcome.get("error") or "failed")
+        stuck_actions.log_end(f"{label} finished after {elapsed:.0f}s, after its reply had gone "
+                              f"back, and {'succeeded' if ok else f'FAILED: {error}'}",
+                              ok, logger)
+        return ok, error
     except Exception as exc:      # noqa: BLE001 — a log line must never kill the thread
         return False, f"outcome could not be read ({type(exc).__name__})"
 

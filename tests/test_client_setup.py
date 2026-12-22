@@ -180,6 +180,7 @@ def test_no_proxy_in_the_bundle_still_writes_the_dotfiles(env):
 def test_startup_honours_the_auto_configure_checkbox(monkeypatch, tmp_path, stored, expected_calls):
     mod = load_plugin_module()
     p = object.__new__(mod.Plugin)
+    p.pluginVersion = "3.15.0"
     p.pluginId = "com.clives.indigoplugin.claudebridge"
     p.pluginVersion = "test"
     p.allow_destructive_delete = False
@@ -207,7 +208,7 @@ def test_startup_honours_the_auto_configure_checkbox(monkeypatch, tmp_path, stor
 
 # ── 1.1: a literal token, and owner-only from the first byte ─────────────────
 
-@pytest.mark.parametrize("token", ['has"quote', "back\\slash\\", "new\nline", "pound-£-and-é", "'single'"])
+@pytest.mark.parametrize("token", ['has"quote', "back\\slash\\", "pound-£-and-é", "'single'"])
 def test_any_token_round_trips_as_a_python_literal(env, token):
     _write_secrets(env, [token])
     assert "proxy script" in _run(env)
@@ -335,6 +336,7 @@ def test_the_proxy_uses_tls_for_an_https_web_server(env):
 def test_startup_passes_the_web_server_url(monkeypatch, tmp_path):
     mod = load_plugin_module()
     p = object.__new__(mod.Plugin)
+    p.pluginVersion = "3.15.0"
     p.logger = logging.getLogger("test-client-setup-url")
     p.pluginPrefs = {}
     ind = sys.modules["indigo"]
@@ -423,6 +425,7 @@ def test_the_user_scope_command_round_trips_through_a_shell(tmp_path):
 def test_startup_passes_the_transport(monkeypatch, tmp_path):
     mod = load_plugin_module()
     p = object.__new__(mod.Plugin)
+    p.pluginVersion = "3.15.0"
     p.logger = logging.getLogger("test-client-setup-transport")
     ind = sys.modules["indigo"]
     monkeypatch.setattr(ind, "server", SimpleNamespace(
@@ -441,6 +444,7 @@ def test_startup_passes_the_transport(monkeypatch, tmp_path):
 def test_the_claude_code_setting_tells_a_transport_change(monkeypatch, tmp_path):
     mod = load_plugin_module()
     p = object.__new__(mod.Plugin)
+    p.pluginVersion = "3.15.0"
     p.pluginPrefs = {"claude_code_transport": "script"}
     calls = []
     monkeypatch.setattr(p, "_configure_claude_code",

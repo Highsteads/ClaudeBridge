@@ -17,6 +17,8 @@ is testable with no Indigo present.
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..adapters.indidb import schema
+from .id_text import ids_in
+from .indigo_plain import to_plain
 
 # indigo.utils.FULL_PAGE_FLAGS — calc_getPage_flags(False, True, False, False).
 # Despite the name, the second argument is `ignore_actions`, so this asks for
@@ -66,17 +68,6 @@ CAPTION_PLACEMENTS: Dict[int, str] = {
 # TextAlignmentTypeEnum
 TEXT_ALIGNMENTS: Dict[int, str] = {0: "left", 1: "right", 2: "center"}
 
-# DeviceAction codes that actually USE DeviceActionValue. Every other action
-# carries a meaningless 0 — the control-pages skill tells authors to include
-# `<DeviceActionValue>0</DeviceActionValue>` on every device action, so a
-# generated page has one on its toggles too, and reporting it makes a toggle
-# read as "toggle to 0". Only surface the value where it means something.
-VALUE_BEARING_DEVICE_ACTIONS = frozenset({
-    7,   # set brightness (0-1000, tenths of a percent)
-    8,   # brighten by
-    9,   # dim by
-})
-
 # ClientActionTypeEnum — what the CLIENT does on tap, as opposed to the server
 # action. 1014 is how a thermostat or dimmer gets its popup, so without this a
 # setpoint control is indistinguishable from a read-only sensor tile.
@@ -123,6 +114,10 @@ def _named(table: Dict[int, str], code: Any) -> Optional[str]:
     return table.get(code) if isinstance(code, int) else None
 
 
+# ClientActionType of a tile that opens the device's own popup controls.
+POPUP_CONTROLS = 1014
+
+
 def describe_action_steps(action_group: Any) -> List[Dict[str, Any]]:
     """Decode the ActionGroup attached to a page element — what tapping it DOES.
 
@@ -148,45 +143,55 @@ def describe_action_steps(action_group: Any) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for step in steps:
         try:
-            s = dict(step)
+            s = to_plain(step)
+            if not isinstance(s, dict):
+                raise TypeError("not a step")
         except Exception:
-            out.append({"action": "undecodable"})
+            out.append({"action": "undecodable", "not_read": True})
             continue
-
-        cls = s.get("Class")
-        entry: Dict[str, Any] = {
-            "action_class": schema.label(schema.ACTION_CLASSES, cls, "class"),
-        }
-        if cls == schema.ACTION_CLASS_DEVICE:
-            device_action = s.get("DeviceAction")
-            entry["action"] = schema.label(
-                schema.DEVICE_ACTION_CODES, device_action)
-            if (device_action in VALUE_BEARING_DEVICE_ACTIONS
-                    and s.get("DeviceActionValue") is not None):
-                entry["value"] = s.get("DeviceActionValue")
-        elif cls == schema.ACTION_CLASS_THERMOSTAT:
-            entry["action"] = schema.label(
-                schema.THERMOSTAT_ACTION_CODES, s.get("HVACAction"))
-        elif cls == schema.ACTION_CLASS_UNIVERSAL:
-            # The .indiDb decoder reads a universal step's code from
-            # DeviceAction and a variable from VarID; this read UniversalAction
-            # and VariableID. No GetControlPage reply with such a step has
-            # been captured, so read both spellings, the database's first
-            # (deep review U4, unverified either way).
-            code = s.get("DeviceAction")
-            if code is None:
-                code = s.get("UniversalAction")
-            entry["action"] = schema.label(schema.UNIVERSAL_ACTION_CODES, code)
-
-        for keys, out_key in ((("DeviceID",), "device_id"),
-                              (("ActionGroupID",), "action_group_id"),
-                              (("VarID", "VariableID"), "variable_id")):
-            for key in keys:
-                if s.get(key) is not None:
-                    entry[out_key] = s.get(key)
-                    break
-        out.append(entry)
+        out.append(_describe_step(s))
     return out
+
+
+# What render_action_steps gives that is said here in another way.
+_RENDERED_ELSEWHERE = ("step", "type", "device", "variable", "action_group", "script",
+                       "auto_complement_seconds")
+
+
+def _describe_step(s: Dict[str, Any]) -> Dict[str, Any]:
+    """One step in the words get_automation uses, with the ids as plain keys."""
+    # Imported here: the renderer's package imports the tools, which import this.
+    from ..tools.automation_detail.detail_renderer import files_run_by, render_action_steps
+
+    cls = s.get("Class")
+    # The database file keeps a universal step's code in DeviceAction and a
+    # variable in VarID; a page may say UniversalAction and VariableID. No
+    # page with such a step has been captured, so both are read, the
+    # database's first.
+    if cls == schema.ACTION_CLASS_UNIVERSAL and s.get("DeviceAction") is None:
+        s = dict(s, DeviceAction=s.get("UniversalAction"))
+    if s.get("VarID") is None and s.get("VariableID") is not None:
+        s = dict(s, VarID=s["VariableID"])
+    rendered = render_action_steps([s], lambda kind, ident: None, include_scripts=False)[0]
+
+    entry: Dict[str, Any] = {"action_class": rendered["type"]}
+    entry.update({k: v for k, v in rendered.items() if k not in _RENDERED_ELSEWHERE})
+    if rendered.get("auto_complement_seconds"):
+        entry["reverts_after_seconds"] = rendered["auto_complement_seconds"]
+    for key, out_key in (("DeviceID", "device_id"), ("ActionGroupID", "action_group_id"),
+                         ("VarID", "variable_id")):
+        if s.get(key) is not None:
+            entry[out_key] = s[key]
+    if cls == schema.ACTION_CLASS_SCRIPT:
+        files = files_run_by(s)
+        entry["script"] = files[0] if files else "embedded"
+        if s.get("ScriptUseLink") and not files:
+            entry["script"], entry["not_read"] = "linked file", True
+    # The ids in a script's text or a plugin's settings; the text is not shown.
+    held = ids_in({k: s[k] for k in ("ScriptSource", "MetaProps") if s.get(k)})
+    if held:
+        entry["ids_in_it"] = held
+    return entry
 
 
 def describe_element(raw: Dict[str, Any]) -> Dict[str, Any]:

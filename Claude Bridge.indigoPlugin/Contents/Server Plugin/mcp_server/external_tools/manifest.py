@@ -67,6 +67,7 @@ class ProviderManifest:
     prefix: str
     tools: List[ExternalTool] = field(default_factory=list)
     path: str = ""
+    left_out: List[str] = field(default_factory=list)   # a tool, and what is wrong with it
 
     def exposed_name(self, tool: ExternalTool) -> str:
         return f"{self.prefix}_{tool.name}"
@@ -82,6 +83,55 @@ def derive_prefix(plugin_id: str) -> str:
     segment = re.sub(r"^[^a-z]+", "", segment)
     segment = re.sub(r"_+", "_", segment).strip("_") or "plugin"
     return segment[:32]
+
+
+JSON_TYPES = ("string", "number", "integer", "boolean", "array", "object", "null")
+
+
+def _schema_problem(schema: Any) -> str:
+    """What makes one argument's schema unusable, or "". Every call that gave
+    the argument would be refused, or fail, and nobody would be told why."""
+    if not isinstance(schema, dict):
+        return "must be an object"
+    if "type" in schema:
+        declared = schema["type"]
+        names = declared if isinstance(declared, list) else [declared]
+        if not names or any(not isinstance(n, str) or n not in JSON_TYPES for n in names):
+            return (f"has the type {declared!r}; a type is one of {', '.join(JSON_TYPES)}, "
+                    f"or a list of them")
+    if "enum" in schema and not (isinstance(schema["enum"], list) and schema["enum"]):
+        return "has an enum that is not a list with something in it"
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            if not (isinstance(schema[key], list) and schema[key]):
+                return f"has {key} that is not a list with something in it"
+            for sub in schema[key]:
+                why = _schema_problem(sub)
+                if why:
+                    return f"{why} (inside {key})"
+    if isinstance(schema.get("items"), dict):
+        why = _schema_problem(schema["items"])
+        if why:
+            return f"{why} (inside items)"
+    return ""
+
+
+def _arguments_problem(properties: Dict[str, Any], required: List[str], destructive: bool) -> str:
+    """What makes a tool's arguments unusable, or "". A client may refuse
+    every tool it is offered for one schema that is not valid, so such a tool is
+    left out; the plugin's other tools are not."""
+    for argument, one in properties.items():
+        why = _schema_problem(one)
+        if why:
+            return f"properties.{argument} {why}"
+    # Claude Bridge refuses an argument that is not declared, so one that is
+    # required as well made the tool impossible to call. It is not refused
+    # for a tool that declares none, unless that tool is given `confirm`.
+    undeclared = [r for r in required if r not in properties]
+    if undeclared and (properties or destructive):
+        return (f"required names {', '.join(map(repr, undeclared))}, which its properties do "
+                f"not declare, so the tool could never be called")
+    return ""
 
 
 def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> ProviderManifest:
@@ -125,7 +175,7 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
     if declared_prefix is not None:
         # A declared prefix is checked, never quietly replaced: silently
         # substituting one would surprise the author who wrote it.
-        if not isinstance(declared_prefix, str) or not PREFIX_RE.match(declared_prefix):
+        if not isinstance(declared_prefix, str) or not PREFIX_RE.fullmatch(declared_prefix):
             raise ManifestError(
                 f"tool_prefix {declared_prefix!r} is invalid (must match {PREFIX_RE.pattern})")
         prefix = declared_prefix
@@ -141,12 +191,13 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
         raise ManifestError("tools must be a non-empty array")
 
     tools: List[ExternalTool] = []
+    left_out: List[str] = []
     seen = set()
     for i, raw in enumerate(raw_tools):
         if not isinstance(raw, dict):
             raise ManifestError(f"tools[{i}] must be an object")
         name = raw.get("name")
-        if not isinstance(name, str) or not TOOL_NAME_RE.match(name):
+        if not isinstance(name, str) or not TOOL_NAME_RE.fullmatch(name):
             raise ManifestError(
                 f"tools[{i}].name {name!r} is invalid (must match {TOOL_NAME_RE.pattern})")
         if name in seen:
@@ -174,6 +225,11 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
         if not isinstance(required, list) or not all(isinstance(r, str) for r in required):
             raise ManifestError(
                 f"tools[{i}].inputSchema.required must be an array of argument names")
+
+        why = _arguments_problem(properties, required, raw.get("destructive") is True)
+        if why:
+            left_out.append(f"{name}: its inputSchema.{why}")
+            continue
 
         # An undeclared write flag is treated as a write, so the write gate
         # fails safe for a provider that forgot to say.
@@ -219,5 +275,7 @@ def parse_manifest(text: str, expected_plugin_id: str, path: str = "") -> Provid
             admin=admin,
         ))
 
+    if not tools:
+        raise ManifestError(f"none of its tools can be used ({'. '.join(left_out)})")
     return ProviderManifest(plugin_id=plugin_id, display_name=display_name,
-                            prefix=prefix, tools=tools, path=path)
+                            prefix=prefix, tools=tools, path=path, left_out=left_out)

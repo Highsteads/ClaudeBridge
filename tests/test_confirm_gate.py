@@ -657,6 +657,28 @@ def test_all_off_is_held_when_a_native_gated_device_answers_it(tmp_path):
     assert h.calls == []
 
 
+def test_all_off_is_held_though_the_lock_says_it_does_not_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr(LOCK, "supportsAllOff", False, raising=False)
+    assert _held(_call(_handler(tmp_path), "all_devices", {"action": "all_off"}))
+
+
+def test_all_off_is_held_for_a_lock_on_indigos_own_z_wave(tmp_path, monkeypatch):
+    monkeypatch.setattr(LOCK, "pluginId", "com.perceptiveautomation.indigoplugin.zwave",
+                        raising=False)
+    body = _payload(_call(_handler(tmp_path), "all_devices", {"action": "all_off"}))
+    assert body["devices"] == ["Front Door Lock (device is a lock)"]
+
+
+def test_all_off_is_held_for_a_gated_device_of_a_class_not_known(tmp_path):
+    class NewKindOfDevice(SimpleNamespace):
+        pass
+    h = _handler(tmp_path)
+    confirm_gate.indigo.devices[100000199] = _dev(NewKindOfDevice, 100000199, "New Kind")
+    runtime_config.configure(confirm_devices="100000199")
+    body = _payload(_call(h, "all_devices", {"action": "all_off"}))
+    assert any(d.startswith("New Kind") for d in body["devices"])
+
+
 def test_lights_broadcasts_count_only_native_dimmers(tmp_path):
     h = _handler(tmp_path)
     assert not _held(_call(h, "all_devices", {"action": "lights_on"}))    # lock is a relay
@@ -960,6 +982,48 @@ def test_a_provider_tool_that_asks_is_held_and_one_that_does_not_runs(tmp_path):
         scope_manager.unregister_dynamic_scopes(["garage_open", "garage_status"])
 
 
+@pytest.mark.parametrize("still_allowed", [True, False])
+def test_the_delete_setting_is_asked_again_when_a_held_call_is_confirmed(
+        tmp_path, monkeypatch, still_allowed):
+    """A plugin's tool that both removes something and asks to be confirmed:
+    held, and run only if deleting is still allowed when the yes arrives."""
+    from mcp_server.security import delete_gate, scope_manager
+    monkeypatch.setattr(runtime_config, "_config",
+                        {**runtime_config._config, "allow_destructive_delete": True})
+    h = _handler(tmp_path)
+    ran = []
+    h._tools["garage_forget"] = {
+        "description": "d", "external_provider": "com.example.garage", "write": True,
+        "confirm": True, "function": lambda **kw: ran.append(kw) or "{}",
+        "inputSchema": {"type": "object", "properties": {"confirm": {"type": "boolean"}}}}
+    scope_manager.register_dynamic_scope("garage_forget", "write")
+    delete_gate.register_dynamic_destructive("garage_forget")
+    try:
+        resp = _call(h, "garage_forget", {"confirm": True})
+        assert _held(resp) and ran == []
+        runtime_config.configure(allow_destructive_delete=still_allowed)
+        _call(h, "confirm", {"token": _payload(resp)["token"]})
+        assert ran == ([{}] if still_allowed else [])
+    finally:
+        scope_manager.unregister_dynamic_scopes(["garage_forget"])
+        delete_gate.unregister_dynamic_destructive(["garage_forget"])
+
+
+def test_callers_with_no_key_are_one_caller_to_the_confirm_step(tmp_path):
+    """With no key there is nothing to tell two of them apart, so either may
+    say yes; a caller with a key is not one of them, and the yes works once."""
+    h = _handler(tmp_path)
+
+    def keyless(name, args):
+        return h._handle_tools_call(1, {"name": name, "arguments": args}, {})
+
+    token = _payload(keyless("lock_control", {"device": 100000101, "action": "lock"}))["token"]
+    assert _call(h, "confirm", {"token": token})["result"]["isError"] is True and h.calls == []
+    assert keyless("confirm", {"token": token})["result"]["isError"] is False
+    assert keyless("confirm", {"token": token})["result"]["isError"] is True
+    assert len(h.calls) == 1
+
+
 # ── The database store says when its newest file will not parse ──────────────
 
 def test_the_store_reports_a_file_that_fails_to_parse(tmp_path):
@@ -1244,3 +1308,77 @@ def test_a_copy_of_a_kind_duplicate_does_not_take_is_refused_by_the_tool(tmp_pat
     h = _handler(tmp_path)
     resp = _call(h, "duplicate", {"kind": "variable", "id": 1})
     assert "'kind' must be one of" in refusal_of(resp) and h.calls == []
+
+
+# ── Settings that are missing, or not a plain yes or no ──────────────────────
+
+@pytest.mark.parametrize("saved", [None, "maybe"])
+def test_the_step_stays_on_when_its_setting_is_missing_or_unreadable(tmp_path, monkeypatch,
+                                                                     saved):
+    monkeypatch.setattr(runtime_config, "_config",
+                        {} if saved is None else {"confirm_step_enabled": saved})
+    h = _handler(tmp_path)
+    assert _held(_call(h, "lock_control", {"device": 100000101, "action": "unlock"}))
+    assert h.calls == []
+
+
+@pytest.mark.parametrize("setting", ["IsLockSubType", "MCPMustConfirm"])
+@pytest.mark.parametrize("word", ["True", "1", "yes", "on"])
+def test_a_device_setting_written_as_a_word_still_holds(tmp_path, fake_indigo, setting, word):
+    plug = _dev(RelayDevice, 100000108, "Shed Plug", **{setting: word})
+    fake_indigo.devices[plug.id] = plug
+    h = _handler(tmp_path)
+    assert _held(_call(h, "device_control", {"device": 100000108, "action": "on"}))
+    assert h.calls == []
+
+
+def test_a_house_wide_command_counts_a_kind_of_device_it_does_not_know(tmp_path,
+                                                                      fake_indigo):
+    class NewKindOfDevice(SimpleNamespace):
+        pass
+    fake_indigo.devices[100000108] = _dev(NewKindOfDevice, 100000108, "New Thing")
+    runtime_config.configure(confirm_devices="100000108")
+    for action in ("lights_on", "lights_off", "all_off"):
+        h = _handler(tmp_path)
+        resp = _call(h, "all_devices", {"action": action})
+        assert _held(resp) and "New Thing" in str(_payload(resp)["devices"]), action
+        assert h.calls == []
+
+
+# ── What a condition and a plugin action reach ───────────────────────────────
+
+def test_a_condition_script_kept_with_the_action_steps_is_held(tmp_path):
+    h = _handler(tmp_path)
+    steps = {**_steps({"Class": 1, "DeviceID": 100000104}),
+             "Condition": {"Type": 4, "ScriptSource": "return True"}}
+    h.indidb_store = SimpleNamespace(get_structure=lambda kind, eid: {"ActionGroup": steps},
+                                     current_file_failing=lambda: False)
+    resp = _call(h, "execute_schedule_now", {"schedule_id": 100000402})
+    assert _held(resp) and "condition is a script" in _payload(resp)["reason"], resp
+    assert h.calls == []
+
+
+def test_a_confirmed_plugin_action_reaches_the_device_it_was_held_for(tmp_path, fake_indigo):
+    """Held by name; by the time it is approved another device has the name."""
+    h = _handler(tmp_path)
+    resp = _call(h, "execute_device_action",
+                 {"device_id": "Garage Opener", "action_type_id": "open"})
+    assert _held(resp)
+    fake_indigo.devices[100000102] = _dev(RelayDevice, 100000102, "Old Garage Opener",
+                                          sub="Garage Controller",
+                                          plugin="com.example.garage")
+    fake_indigo.devices[100000108] = _dev(RelayDevice, 100000108, "Garage Opener",
+                                          plugin="com.example.other")
+    _call(h, "confirm", {"token": _payload(resp)["token"]})
+    ((_, args, kwargs),) = h.calls
+    sent = list(args) + list(kwargs.values())
+    assert 100000102 in sent and "Garage Opener" not in sent, sent
+
+
+def test_what_is_approved_is_what_was_asked_though_the_caller_changes_it():
+    store = confirm_gate.PendingStore()
+    args = {"device": 100000101, "action": "unlock"}
+    token = store.issue("key-a", "lock_control", args)
+    args["device"] = 100000104
+    entry, _ = store.take(token, "key-a")
+    assert entry["args"] == {"device": 100000101, "action": "unlock"}

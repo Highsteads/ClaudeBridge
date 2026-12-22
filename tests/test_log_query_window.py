@@ -366,3 +366,71 @@ def test_lines_that_cannot_match_are_not_blanked(folder, handler, monkeypatch):
                         lambda self, text: blanked.append(text) or real(self, text))
     assert _search(handler, lambda: {SECRET: "A_KEY"}, contains="entry 7")["count"] == 1
     assert blanked == ["entry 7"]
+
+
+# ── Levels, limits and damaged files ────────────────────────────────────────
+
+def test_asking_for_warnings_gives_the_errors_too(folder, handler):
+    _write(folder, "2026-09-20", ["2026-09-20 10:00:00.000\tApp\tfine",
+                                  "2026-09-20 10:00:01.000\tPlug Warning\tlow",
+                                  "2026-09-20 10:00:02.000\tPlug Error\tbroke"])
+    out = handler.query(level="warnings", after="2026-09-20T00:00:00")
+    assert _texts(out) == ["low", "broke"]
+
+
+def test_a_window_is_never_wider_than_the_scan_limit(folder, handler):
+    for day in ("2026-09-01", "2026-09-07", "2026-09-20"):
+        _write(folder, day, [f"{day} 10:00:00.000\tApp\ton {day}"])
+    out = handler.query(after="2026-09-01T00:00:00")
+    assert _texts(out) == ["on 2026-09-07", "on 2026-09-20"]       # fourteen days
+    assert out["range"]["span_days"] == 14 and out["range"]["span_clamped"] is True
+    assert out["range"]["scanned_from"] == "2026-09-07"
+    exact = handler.query(after="2026-09-07T00:00:00")
+    assert exact["range"]["span_clamped"] is False
+
+
+def test_a_before_alone_reads_the_days_leading_up_to_it(folder, handler):
+    for day in ("2026-09-05", "2026-09-10"):
+        _write(folder, day, [f"{day} 10:00:00.000\tApp\ton {day}"])
+    out = handler.query(before="2026-09-10T12:00:00")
+    assert _texts(out) == ["on 2026-09-05", "on 2026-09-10"]
+
+
+def test_a_window_that_starts_where_it_ends_is_refused(folder, handler):
+    _write(folder, "2026-09-20", ["2026-09-20 10:00:00.000\tApp\tnow"])
+    out = handler.query(after="2026-09-20T10:00:00", before="2026-09-20T10:00:00")
+    assert out["success"] is False and "inverted or empty" in out["error"]
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_a_yes_or_no_is_not_a_number_of_lines(folder, handler, given):
+    _write(folder, "2026-09-20", ["2026-09-20 10:00:00.000\tApp\tnow"])
+    out = handler.query(line_count=given, after="2026-09-20T00:00:00")
+    assert out == {"error": "line_count must be a positive integer", "success": False}
+
+
+def test_a_file_that_cannot_be_read_is_warned_about_in_the_log(folder, handler, caplog):
+    _write(folder, "2026-09-19", ["2026-09-19 10:00:00.000\tApp\tyesterday"])
+    (folder / "2026-09-20 Events.txt").mkdir()
+    with caplog.at_level(logging.DEBUG):
+        handler.query(after="2026-09-19T00:00:00")
+    assert any(r.levelno == logging.WARNING and "2026-09-20 Events.txt" in r.getMessage()
+               for r in caplog.records), caplog.text
+
+
+def test_a_line_that_is_not_utf8_is_still_read(folder, handler):
+    (folder / "2026-09-20 Events.txt").write_bytes(
+        b"2026-09-20 10:00:00.000\tApp\ttemperature 21\xb0\n"
+        b"2026-09-20 10:00:01.000\tApp\tfine\n")
+    out = handler.query(after="2026-09-20T00:00:00")
+    assert _texts(out) == ["temperature 21\ufffd", "fine"]
+
+
+def test_an_entrys_further_lines_are_not_given_to_another_entry(folder, handler):
+    _write(folder, "2026-09-20", ["2026-09-20 09:00:00.000\tApp\tfirst",
+                                  "2026-09-20 10:00:00.000\tApp\tsecond",
+                                  "  a line of the second",
+                                  "2026-09-20 11:00:00.000\tApp\tthird",
+                                  "  a line of the third"])
+    out = handler.query(after="2026-09-20T00:00:00", before="2026-09-20T10:30:00")
+    assert _texts(out) == ["first", "second\n  a line of the second"]

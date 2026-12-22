@@ -80,7 +80,7 @@ def test_tools_call_not_retried_when_receive_failed(monkeypatch, capsys):
 def test_idempotent_retried_when_receive_failed(monkeypatch, capsys):
     # An idempotent method is still retried even after a post-send failure.
     seq = _patch_conns(monkeypatch, [_Conn("getresponse"), _Conn(None)])
-    proxy.post_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+    proxy.post_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     out = capsys.readouterr().out
     assert "not retried" not in out
     assert '"result"' in out

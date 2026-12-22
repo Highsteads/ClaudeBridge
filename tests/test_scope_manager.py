@@ -246,6 +246,7 @@ def test_a_key_among_the_scopes_is_never_shown_when_a_call_is_refused(tmp_path, 
     import logging
 
     import conftest
+    import mcp_server.mcp_handler  # noqa: F401  bound first, or it keeps the stand-in below
 
     monkeypatch.setattr(conftest, "DISPATCH_AUTH", {"Authorization": "Bearer tablet"})
     kept = []
@@ -277,3 +278,26 @@ def test_a_refused_resource_read_does_not_log_a_pasted_key(tmp_path, caplog):
         reply = h._resources_scope_denied(1, {"Authorization": "Bearer tablet"})
     assert "Resource access requires" in json.dumps(reply)
     assert "1 unknown" in caplog.text and PASTED not in caplog.text
+
+
+def test_a_caller_with_no_key_gets_nothing_from_a_scopes_file(tmp_path):
+    """The default scopes are for a key the file does not list, not for no key."""
+    mgr = ScopeManager(scopes_file=_write(tmp_path, {
+        "tokens": {"tablet": {"name": "tablet", "scopes": ["read"]}},
+        "default_scopes": ["read"]}))
+    assert mgr.scopes_for_token("another-key") == {"read"}
+    for nobody in (None, ""):
+        assert mgr.scopes_for_token(nobody) == set()
+        with pytest.raises(sm.ScopeDenied):
+            mgr.check(nobody, "list_devices")
+
+
+def test_loading_a_scopes_file_others_can_read_closes_it(tmp_path, caplog):
+    path = tmp_path / "scopes.json"
+    _write(tmp_path, {"tokens": {}})
+    path.chmod(0o644)
+    mgr = ScopeManager(scopes_file=str(path))
+    assert path.stat().st_mode & 0o077 == 0 and mgr.is_configured
+    path.chmod(0o640)                       # as a restore from a backup leaves it
+    mgr.reload()
+    assert path.stat().st_mode & 0o077 == 0

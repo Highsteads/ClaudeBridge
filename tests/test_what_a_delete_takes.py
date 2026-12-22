@@ -159,12 +159,44 @@ def test_a_type_error_after_the_device_went_is_not_tried_again(house, tmp_path, 
     assert reply["success"] is False and seen == [LONE]
 
 
-def test_a_delete_indigo_did_not_do_is_a_failure(house, tmp_path, monkeypatch, caplog):
+def test_a_delete_not_seen_to_happen_is_not_confirmed(house, tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(house.device, "delete",
                         lambda elem, autoDeleteSiblingDevices=True: None)
     reply = call(tmp_path, "delete_device", device_id=LONE, confirm=True)
-    assert reply["success"] is False and "still lists" in reply["error"]
-    assert [r.levelname for r in caplog.records if "still lists" in r.getMessage()] == ["WARNING"]
+    assert reply["success"] is True and reply["confirmed"] is False and "error" not in reply
+    assert reply["message"].startswith("Not confirmed") and "still lists it." in reply["message"]
+    assert "Deleted" not in reply["message"] and "It may only be slow" in reply["message"]
+    said = [r for r in caplog.records if "still lists" in r.getMessage()]
+    assert [r.levelname for r in said] == ["WARNING"] and "failed" not in said[0].getMessage()
+
+
+def test_a_delete_that_could_not_be_looked_at_is_not_confirmed(house, tmp_path, monkeypatch):
+    looks, look = [], delete_effects.snapshot
+
+    def busy_afterwards(effects):
+        looks.append(look(effects))
+        if len(looks) > 1:
+            looks[-1].names.clear()
+            looks[-1].unread.add("device")
+        return looks[-1]
+    monkeypatch.setattr(delete_effects, "snapshot", busy_afterwards)
+    reply = call(tmp_path, "delete_device", device_id=LONE, confirm=True)
+    assert reply["success"] is True and reply["confirmed"] is False
+    assert reply["message"].startswith("Not confirmed") and "could not read" in reply["message"]
+
+
+def test_a_folder_that_could_not_be_looked_for_is_not_confirmed(house, tmp_path, monkeypatch):
+    seen, note = [], delete_effects.note_folder
+
+    class Busy:
+        @property
+        def folders(self):
+            raise RuntimeError("busy")
+    monkeypatch.setattr(delete_effects, "note_folder", lambda reply, collection, folder: (
+        seen.append(folder), note(reply, Busy(), folder))[1])
+    reply = call(tmp_path, "delete_folder", kind="device", folder="Empty", confirm=True)
+    assert seen and reply["success"] is True and reply["confirmed"] is False
+    assert "could not read" in reply["message"]
 
 
 class _Clock:
@@ -192,7 +224,7 @@ def test_the_reply_waits_a_moment_for_indigo_to_finish(house, tmp_path, monkeypa
     monkeypatch.setattr(house.device, "delete",
                         lambda elem, autoDeleteSiblingDevices=True: None)
     reply = call(tmp_path, "delete_device", device_id=MOTION, confirm=True)
-    assert reply["success"] is True and ("trigger", ON_MOTION) in gone(reply)
+    assert reply["confirmed"] is True and ("trigger", ON_MOTION) in gone(reply)
     assert clock.slept == 2
 
 
@@ -455,12 +487,12 @@ def test_a_grouped_device_missing_from_the_list_that_goes_is_reported(house, tmp
     assert reply["group_kept"] == []
 
 
-def test_a_device_missing_from_the_list_that_stayed_is_a_failure(house, tmp_path, monkeypatch):
+def test_a_device_missing_from_the_list_that_stayed_is_not_confirmed(house, tmp_path, monkeypatch):
     house.devices.hidden = {LONE}
     monkeypatch.setattr(house.device, "delete",
                         lambda elem, autoDeleteSiblingDevices=True: None)
     reply = call(tmp_path, "delete_device", device_id=LONE, confirm=True)
-    assert reply["success"] is False and "still lists it" in reply["error"]
+    assert reply["confirmed"] is False and "still lists it" in reply["message"]
 
 
 def test_a_folder_knows_its_own_device_that_is_missing_from_the_list(house, tmp_path):
@@ -508,7 +540,7 @@ def test_nothing_is_said_to_have_lost_a_step_when_nothing_was_deleted(house, tmp
     monkeypatch.setattr(house.device, "delete",
                         lambda elem, autoDeleteSiblingDevices=True: None)
     reply = call(tmp_path, "delete_device", device_id=MOTION, confirm=True)
-    assert reply["success"] is False and "message" not in reply
+    assert reply["confirmed"] is False
     assert not [key for key in reply if key.startswith("still_there")]
 
 
@@ -517,7 +549,7 @@ def test_what_went_without_the_device_itself_is_not_said_to_go_with_it(house, tm
     monkeypatch.setattr(house.device, "delete", lambda elem, autoDeleteSiblingDevices=True:
                         house.remove("trigger", ON_MOTION))
     reply = call(tmp_path, "delete_device", device_id=MOTION, confirm=True)
-    assert reply["success"] is False and gone(reply) == {("trigger", ON_MOTION)}
+    assert reply["confirmed"] is False and gone(reply) == {("trigger", ON_MOTION)}
     assert "along with it" not in reply["also_deleted_note"]
     assert "cannot be undone" in reply["also_deleted_note"]
 
@@ -536,13 +568,50 @@ def test_a_folder_delete_that_fell_short_counts_what_really_went(
     with caplog.at_level("INFO"):
         reply = call(tmp_path, "delete_folder", kind=kind, folder=folder,
                      delete_children=True, confirm=True)
-    assert reply["success"] is False and reply["deleted_children"] == removed
-    assert "message" not in reply
-    assert ("still lists them." if removed == 0 else "still lists it.") in reply["error"]
+    assert reply["confirmed"] is False and reply["deleted_children"] == removed
+    assert ("still lists them." if removed == 0 else "still lists it.") in reply["message"]
     if kind == "variable":
         assert ("still_there" in reply) is (removed == 1)
     said = [r for r in caplog.records if "still lists" in r.getMessage()]
     assert said and all(r.levelname == "WARNING" for r in said)
+
+
+@pytest.mark.parametrize("kind,folder,left", [("variable", "Flags", 0), ("device", "Porch", 0),
+                                              ("device", "Empty", 0), ("variable", "Flags", 1)])
+def test_the_folder_itself_must_be_seen_to_go(house, tmp_path, monkeypatch, caplog, kind, folder,
+                                              left):
+    house.groups.clear()
+    collection = getattr(house, f"{kind}s")
+    inside = [o.id for o in collection if o.folderId == next(
+        f.id for f in collection.folders if f.name == folder)]
+    monkeypatch.setattr(collection.folder, "delete", lambda elem, deleteAllChildren=False:
+                        [house.remove(kind, oid) for oid in inside[left:]])
+    reply = call(tmp_path, "delete_folder", kind=kind, folder=folder, delete_children=True,
+                 confirm=True)
+    assert reply["confirmed"] is False and reply["message"].count("Not confirmed") == 1
+    # What was inside it is the news when some of that is still there as well.
+    assert ("the folder 'F" in reply["message"]) is (kind == "variable" and not left)
+    assert ("the folder" in reply["message"]) is (not left)
+    assert [r.levelname for r in caplog.records if "still lists" in r.getMessage()] == ["WARNING"]
+
+
+def test_a_folder_that_went_without_what_was_in_it_is_not_confirmed(house, tmp_path, monkeypatch):
+    real = house.variables.folder.delete
+    monkeypatch.setattr(house.variables.folder, "delete",
+                        lambda elem, deleteAllChildren=False: real(elem))     # moved to the root
+    reply = call(tmp_path, "delete_folder", kind="variable", folder="Flags",
+                 delete_children=True, confirm=True)
+    assert reply["confirmed"] is False and "still lists them." in reply["message"]
+    assert [f.name for f in house.variables.folders if f.name == "Flags"] == []
+
+
+@pytest.mark.parametrize("kind,folder", [("device", "Porch"), ("device", "Empty"),
+                                         ("variable", "Flags")])
+def test_a_folder_that_went_is_confirmed(house, tmp_path, kind, folder):
+    house.groups.clear()
+    reply = call(tmp_path, "delete_folder", kind=kind, folder=folder, delete_children=True,
+                 confirm=True)
+    assert reply["confirmed"] is True and reply["message"].startswith("Deleted")
 
 
 def test_the_device_itself_gets_a_whole_second_to_go(house, tmp_path, monkeypatch):

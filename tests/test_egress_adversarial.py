@@ -112,7 +112,7 @@ def test_allowlisted_name_resolving_internal_is_refused(monkeypatch):
 
 # ── DNS REBINDING: benign at create, internal at send -> dispatcher drops ───
 
-def test_dns_rebinding_dropped_at_send_time(monkeypatch):
+def test_dns_rebinding_sends_nothing_and_holds_the_message(monkeypatch):
     # At create time the host resolves to a public IP and is allow-listed by name.
     _patch_dns(monkeypatch, {"rebind.example.com": ["93.184.216.34"]})
     allow = Allowlist.from_entries(["rebind.example.com"])
@@ -123,7 +123,9 @@ def test_dns_rebinding_dropped_at_send_time(monkeypatch):
     _patch_dns(monkeypatch, {"rebind.example.com": ["127.0.0.1"]})
     sub = Subscription(webhook_url="https://rebind.example.com/h",
                        entity_type="device", entity_id=1)
-    d = WebhookDispatcher(allowlist_provider=lambda: allow)
+    d = WebhookDispatcher(allowlist_provider=lambda: allow, retry_base_delay=0.01)
+    sent = []
+    monkeypatch.setattr(d, "_post_pinned", lambda *a: sent.append(a))
     d.start()
     try:
         d.dispatch(sub, Event(event_type="device.state_changed", entity={"id": 1}))
@@ -131,7 +133,8 @@ def test_dns_rebinding_dropped_at_send_time(monkeypatch):
         while not sub.stats["consecutive_failures"] and time.monotonic() < deadline:
             time.sleep(0.02)
         assert sub.stats["consecutive_failures"] >= 1
-        assert "egress" in (sub.stats["last_error"] or "")
+        assert "a private or reserved address, so nothing was sent" in (sub.stats["last_error"] or "")
+        assert sub.held == 1 and sent == []
     finally:
         d.stop()
 

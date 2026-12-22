@@ -8,7 +8,7 @@ inferred from enum gaps and have never been observed in a real database —
 they decode with the caveat attached so downstream output stays honest.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # ── Trigger record Class codes (TriggerList) ─────────────────────────────────
 TRIGGER_CLASSES: Dict[int, str] = {
@@ -19,21 +19,33 @@ TRIGGER_CLASSES: Dict[int, str] = {
 }
 
 # ── DeviceStateChange codes (trigger Class 501) ──────────────────────────────
+# indigo.kStateChange, all seven asked of Indigo 2026.1.0 on 22-Dec-2026.
 DEVICE_STATE_CHANGE_CODES: Dict[int, str] = {
     110: "becomes on/true",
     111: "becomes off/false",
     112: "becomes equal to value",
-    113: "becomes not equal to value (unverified)",
-    114: "becomes greater than value (unverified)",
+    113: "becomes not equal to value",
+    114: "becomes greater than value",
     115: "becomes less than value",
     116: "changes (any change)",
 }
 
 # ── VarChange codes (trigger Class 502) ──────────────────────────────────────
+# indigo.kVarChange, asked the same day: the codes above less 110.
 VAR_CHANGE_CODES: Dict[int, str] = {
     0: "becomes true",
     1: "becomes false",
+    2: "becomes equal to value",
+    3: "becomes not equal to value",
+    4: "becomes greater than value",
+    5: "becomes less than value",
+    6: "changes (any change)",
 }
+
+# The codes that compare with a value kept beside them: DeviceStateValue or
+# VarValue. Beside any other code that value is left over and means nothing.
+COMPARING_STATE_CHANGES = frozenset({112, 113, 114, 115})
+COMPARING_VAR_CHANGES = frozenset({2, 3, 4, 5})
 
 # ── Condition dict Type codes (shared by Trigger / TDTrigger / ActionGroup) ──
 CONDITION_TYPES: Dict[int, str] = {
@@ -122,6 +134,20 @@ ACTION_CLASSES: Dict[int, str] = {
     ACTION_CLASS_PLUGIN:     "plugin action",
 }
 
+# Step classes that are named but not decoded, from Indigo's ServerActionClass
+# enum (the table for control pages is in common/control_page.py). A step of
+# one of these is described by its name, and its object is matched, not decoded.
+UNDECODED_ACTION_CLASSES: Dict[int, str] = {
+    2: "sprinkler action", 4: "input/output action", 5: "infrared action",
+    6: "video action", 7: "speed control action", 8: "sensor action",
+    102: "execute scene", 200: "enable or disable", 202: "remove delayed actions",
+    300: "send email", 301: "reset interface connection",
+}
+
+# DeviceAction codes of a device step that names no device and goes to every
+# device of the house that answers it.
+HOUSE_WIDE_ACTIONS: Dict[int, str] = {0: "all_off", 1: "lights_on", 2: "lights_off"}
+
 # DeviceAction codes — verified 23-Jul-2026 against the live runtime enum
 # (indigo.kDeviceAction dump). NB Lock=28/Unlock=29: the earlier 29=lock
 # claim came from misreading LockManager trigger NAMES ("Lock <person>
@@ -195,10 +221,38 @@ TIME_TYPES: Dict[int, str] = {
     3: "repeating interval",       # Countdown = interval in seconds
 }
 
+# Types 3 and 4 are the two monthly kinds in Indigo's kDateType. No schedule
+# of either has been seen in a database file, so what they hold is not decoded.
 DATE_TYPES: Dict[int, str] = {
     0: "every day",
-    2: "specific/start date",
+    1: "days of the week",         # DayFlag, WEEKDAY_FLAGS added together
+    2: "specific/start date",      # DateStartDay, DateStartMonth, DateStartYear
 }
+
+# DayFlag's parts (measured on Indigo 2025.2: Sunday 1 up to Saturday 64).
+WEEKDAY_FLAGS: Dict[int, str] = {
+    2: "Monday", 4: "Tuesday", 8: "Wednesday", 16: "Thursday",
+    32: "Friday", 64: "Saturday", 1: "Sunday",
+}
+
+# What RepeatInterval counts, by date type.
+REPEAT_UNITS: Dict[int, str] = {0: "days", 1: "weeks", 2: "years"}
+
+
+def weekdays(day_flag: Any) -> Optional[List[str]]:
+    """The days in a DayFlag, Monday first, or None when it names none or
+    holds something else as well."""
+    if not isinstance(day_flag, int) or isinstance(day_flag, bool) \
+            or not 0 < day_flag < 128:
+        return None
+    return [day for bit, day in WEEKDAY_FLAGS.items() if day_flag & bit]
+
+
+def action_class_label(code: Any) -> str:
+    """A step class in words, also for one that is named but not decoded."""
+    if isinstance(code, int) and code in UNDECODED_ACTION_CLASSES:
+        return f"{UNDECODED_ACTION_CLASSES[code]} (class {code})"
+    return label(ACTION_CLASSES, code, prefix="class")
 
 
 def label(table: Dict[int, str], code: Any, prefix: str = "code") -> str:

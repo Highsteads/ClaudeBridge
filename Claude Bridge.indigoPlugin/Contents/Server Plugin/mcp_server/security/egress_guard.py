@@ -26,7 +26,7 @@ Original ClaudeBridge implementation, stdlib only (ipaddress, socket, urllib.par
 import ipaddress
 import re
 import socket
-from typing import List, Optional, Sequence, Set
+from typing import List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
 
@@ -110,6 +110,94 @@ class EgressUnresolved(EgressDenied):
     other denial; a delivery may try again."""
 
 
+class EgressMoved(EgressUnresolved):
+    """The receiver's name was allowed when the webhook was made and now leads
+    to an address the firewall blocks, as a router's outage page or a hotel's
+    sign-in page answers for every name. Nothing is sent to that address; the
+    message is held and tried again."""
+
+
+CONFIGURE = "Plugins > Claude Bridge > Configure"
+
+
+def normal_host(host: str) -> str:
+    """The one spelling of a host, for vetting, sending and the allow-list:
+    lower case, no final dot, an address as Python writes it, and a name with
+    letters outside ASCII in the form DNS uses. Raises ValueError for a name
+    that has no such form."""
+    host = str(host).strip().rstrip(".").lower()
+    try:
+        return str(ipaddress.ip_address(host.strip("[]")))
+    except ValueError:
+        return host.encode("idna").decode("ascii").rstrip(".").lower() if host else host
+
+
+_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOST_NAME = re.compile(rf"(?:\*\.)?{_LABEL}(?:\.{_LABEL})*")
+
+
+def read_entry(raw: str) -> Tuple[str, object]:
+    """One allow-list entry as ("range", network), ("address", text) or
+    ("host", name or *.domain). Raises ValueError saying what is wrong with
+    any other and, where it can be told, what to write instead."""
+    text = str(raw).strip()
+    if "/" in text:
+        try:
+            return "range", ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            pass
+    else:
+        wildcard = text.startswith("*.")
+        try:
+            host = normal_host(text[2:] if wildcard else text)
+        except ValueError:                       # UnicodeError is one
+            host = ""
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not wildcard:
+            return "address", str(_unmap(address))
+        name = f"*.{host}" if wildcard else host
+        # A name whose last part is a number is a mistyped address.
+        if (address is None and len(host) <= 253 and _HOST_NAME.fullmatch(name)
+                and not host.rsplit(".", 1)[-1].isdigit()):
+            return "host", name
+    raise ValueError(f"'{_shown_entry(text)}' is not a host name, *.domain, address or range"
+                     + _suggestion(text))
+
+
+def _shown_entry(text: str) -> str:
+    """An entry fit for a log line or a reply: a pasted web address without
+    its login, path or query, since for many receivers those are the credential.
+    What is left out is shown as ***."""
+    if "://" in text:
+        return display_url(text)[:120]
+    place = re.split(r"[/?#]", text, maxsplit=1)[0]
+    mark, rest = text[len(place):len(place) + 1], text[len(place) + 1:]
+    if "@" in rest and ":" in place:             # a password with one of those in it
+        return "***"
+    _, login, host = place.rpartition("@")
+    size = mark == "/" and rest.isdigit() and len(rest) <= 3       # of a range
+    return (f"{'***@' if login else ''}{host[:120]}{mark}"
+            f"{rest if size else '***' if rest else ''}")
+
+
+def _suggestion(text: str) -> str:
+    try:
+        host = urlsplit(text if "://" in text else f"//{text}").hostname or ""
+        kind, value = read_entry(host) if host and host != text else ("", "")
+    except ValueError:
+        kind, value = "", ""
+    if kind == "address":
+        address = ipaddress.ip_address(value)
+        if _ip_is_denied(address):
+            value = f"{value}/{address.max_prefixlen}"
+    if value:
+        return f"; write {value}"
+    return " (such as hooks.example.com, *.example.com, 203.0.113.5 or 192.168.1.50/32)"
+
+
 # Redundant, auditable hard-block list. `is_global`/`is_private` etc. already
 # catch these, but keeping explicit nets means the control is reviewable and
 # does not silently change if a Python release revises is_global's definition.
@@ -132,7 +220,9 @@ class Allowlist:
     Entries are auto-classified: anything that parses as a CIDR goes to
     extra_cidrs, anything that parses as a bare IP goes to ip_literals, and the
     rest are treated as host patterns (exact FQDN or leading-wildcard *.domain).
-    `http_entries` are the subset for which plain (non-TLS) http is permitted.
+    `http_entries` are the subset for which plain (non-TLS) http is permitted,
+    in the same forms; a range there covers only a target given as an address.
+    `rejected` says, one text each, which entries could not be used.
     """
 
     def __init__(
@@ -141,11 +231,19 @@ class Allowlist:
         ip_literals: Set[str],
         extra_cidrs: List[ipaddress._BaseNetwork],
         http_hosts: Set[str],
+        http_cidrs: Sequence[ipaddress._BaseNetwork] = (),
+        rejected: Sequence[str] = (),
     ):
         self.hosts = hosts
         self.ip_literals = ip_literals
         self.extra_cidrs = extra_cidrs
         self.http_hosts = http_hosts
+        self.http_cidrs = list(http_cidrs)
+        self.rejected = list(rejected)
+
+    def usable(self) -> int:
+        """How many entries say where a webhook may send."""
+        return len(self.hosts) + len(self.ip_literals) + len(self.extra_cidrs)
 
     def is_empty(self) -> bool:
         return not (self.hosts or self.ip_literals or self.extra_cidrs)
@@ -156,28 +254,22 @@ class Allowlist:
         entries: Sequence[str],
         http_entries: Optional[Sequence[str]] = None,
     ) -> "Allowlist":
-        hosts: Set[str] = set()
-        ip_literals: Set[str] = set()
-        extra_cidrs: List[ipaddress._BaseNetwork] = []
-        for raw in entries or ():
-            e = (raw or "").strip().lower()
-            if not e:
-                continue
-            if "/" in e:
-                try:
-                    extra_cidrs.append(ipaddress.ip_network(e, strict=False))
+        taken = {"host": [], "address": [], "range": []}
+        http = {"host": [], "address": [], "range": []}
+        rejected: List[str] = []
+        for lists, given in ((taken, entries), (http, http_entries)):
+            for raw in given or ():
+                if raw is None or not str(raw).strip():
                     continue
-                except ValueError:
-                    continue  # ignore a malformed CIDR rather than fail open
-            try:
-                ip = ipaddress.ip_address(e.strip("[]"))
-                ip_literals.add(str(_unmap(ip)))
-                continue
-            except ValueError:
-                pass
-            hosts.add(e.rstrip("."))
-        http_hosts = {(h or "").strip().lower().rstrip(".") for h in (http_entries or ()) if (h or "").strip()}
-        return cls(hosts, ip_literals, extra_cidrs, http_hosts)
+                try:
+                    kind, value = read_entry(raw)
+                except ValueError as exc:        # left out, never guessed at
+                    if str(exc) not in rejected:
+                        rejected.append(str(exc))
+                    continue
+                lists[kind].append(value)
+        return cls(set(taken["host"]), set(taken["address"]), taken["range"],
+                   set(http["host"]) | set(http["address"]), http["range"], rejected)
 
 
 def _unmap(ip: ipaddress._BaseAddress) -> ipaddress._BaseAddress:
@@ -229,6 +321,16 @@ def _host_matches(host: str, patterns: Set[str]) -> bool:
     return False
 
 
+def _http_allowed(host: str, literal_ip: Optional[ipaddress._BaseAddress],
+                  allowlist: Allowlist) -> bool:
+    """Whether plain http may go to this target. A range is matched against an
+    address in the URL only, never against what a name leads to."""
+    if literal_ip is None:
+        return _host_matches(host, allowlist.http_hosts)
+    ip = _unmap(literal_ip)
+    return str(ip) in allowlist.http_hosts or any(ip in net for net in allowlist.http_cidrs)
+
+
 # A DNS lookup has no timeout of its own, and the macOS resolver will work
 # through its full retry cycle against unresponsive nameservers. vet_url runs on
 # the IWS request thread, where every tool call and every device callback in the
@@ -267,12 +369,15 @@ def _resolve_with_deadline(host: str, port: int, timeout: float = RESOLVE_TIMEOU
     return box.get("infos") or []
 
 
-def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddress._BaseAddress]:
+def vet_url(url: str, allowlist: Allowlist, resolve: bool = True,
+            made_before: bool = False) -> List[ipaddress._BaseAddress]:
     """Validate a webhook URL against the allowlist and the SSRF firewall.
 
     Returns the list of vetted, connect-ready resolved IPs (pin the connection to
     one of these). Raises EgressDenied with a caller-safe reason on any problem.
-    Call at create-time AND immediately before every delivery.
+    Call at create-time AND immediately before every delivery, then with
+    made_before: a name that has turned private since it was accepted is
+    EgressMoved, whichever run of the plugin accepted it.
     """
     p = urlsplit(url)
 
@@ -298,28 +403,26 @@ def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddr
     if p.username or p.password:
         raise EgressDenied("credentials embedded in the URL are not permitted")
 
-    host = p.hostname
-    if not host:
+    if not p.hostname:
         raise EgressDenied("URL has no host")
-    host = host.rstrip(".").lower()
-
-    # Is the host an IP literal? (decide before IDNA — literals must not be idna-encoded)
-    is_literal = False
+    # One spelling, so that a punycode or look-alike host cannot dodge an
+    # exact-host allow-list entry. Refuse anything that is not a clean hostname.
     try:
-        literal_ip = ipaddress.ip_address(host.strip("[]"))
-        is_literal = True
+        host = normal_host(p.hostname)
+    except ValueError:
+        host = ""
+    if not host:
+        raise EgressDenied(f"host {p.hostname!r} is not a valid hostname")
+    try:
+        literal_ip = ipaddress.ip_address(host)
     except ValueError:
         literal_ip = None
-        # A DNS name: IDNA-encode so a punycode/homograph host can't dodge an
-        # exact-host allowlist entry. Reject anything that isn't a clean hostname.
-        try:
-            host = host.encode("idna").decode("ascii")
-        except Exception:
-            raise EgressDenied(f"host {host!r} is not a valid hostname")
+    is_literal = literal_ip is not None
 
     # ── scheme policy for plain http ──
-    if p.scheme == "http" and host not in allowlist.http_hosts:
-        raise EgressDenied(f"plain http to {host!r} not permitted; add it to the http allow-list")
+    if p.scheme == "http" and not _http_allowed(host, literal_ip, allowlist):
+        raise EgressDenied(f"plain http to {host!r} is not permitted; use https, or add "
+                           f"{host} to Plain-HTTP allow-list in {CONFIGURE}")
 
     name_allowed = (not is_literal) and _host_matches(host, allowlist.hosts)
 
@@ -346,18 +449,25 @@ def vet_url(url: str, allowlist: Allowlist, resolve: bool = True) -> List[ipaddr
         cidr_allowed = _ip_in_extra_cidrs(ip, allowlist)      # the ONLY hard-block override
         listed = cidr_allowed or _ip_literal_listed(ip, allowlist)
         # Hard SSRF gate first — a non-global address is refused unless the
-        # operator opted its RANGE in via allow_extra_cidrs (not just ip_literals).
+        # operator opted its RANGE in (extra_cidrs, not just ip_literals).
         if _ip_is_denied(ip) and not cidr_allowed:
+            entry = f"{_unmap(ip)}/{_unmap(ip).max_prefixlen}"
+            if made_before and not is_literal:
+                raise EgressMoved(f"{host!r} now leads to {ip}, a private or reserved address, so "
+                                  f"nothing was sent. If that is where it belongs, add {entry} to "
+                                  f"Egress allow-list in {CONFIGURE}")
             raise EgressDenied(
-                f"host {host!r} resolves to {ip} which is non-global/blocked; "
-                f"opt the range in via allow_extra_cidrs to permit it"
-            )
+                f"{'the address' if is_literal else repr(host) + ' leads to'} {ip}"
+                f"{' is' if is_literal else ', which is'} private or reserved; to allow it, "
+                f"add {entry} to Egress allow-list in {CONFIGURE}"
+                + ("" if is_literal else ", and see that its address does not change"))
         # IP-literal targets must be explicitly listed (by IP or CIDR).
         if is_literal and not listed:
-            raise EgressDenied(f"IP-literal target {ip} is not in the IP allow-list")
+            raise EgressDenied(f"the address {ip} is not on the allow-list; add it to Egress "
+                               f"allow-list in {CONFIGURE}")
         # Named targets must match a host pattern OR be an explicitly-listed IP.
         if (not is_literal) and (not name_allowed) and (not listed):
-            raise EgressDenied(f"host {host!r} is not on the allow-list")
+            raise EgressDenied(f"host {host!r} is not on the allow-list; add it to Egress "
+                               f"allow-list in {CONFIGURE}")
         vetted.append(_unmap(ip))
-
     return vetted

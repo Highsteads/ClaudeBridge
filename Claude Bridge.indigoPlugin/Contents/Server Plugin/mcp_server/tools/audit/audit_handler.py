@@ -11,9 +11,10 @@ Provides configuration health checks and housekeeping analysis:
 """
 
 import logging
+import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 try:
     import indigo
@@ -29,7 +30,9 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
 from ...common.device_errors import brief as _brief, could_not_read, errors_among
 from ...common.device_rows import never_changed
 from ...common.battery import LOW_BATTERY_RULE_ALL, ZERO_NOTE, battery_sweep
+from ...common.id_text import hits_in
 from ...common.indigo_plain import deps_to_plain
+from ...common.plugin_prefs import prefs_dir
 from ...common.walk import having, note_counts, note_unreadable, walk
 from ...common.script_refs import (
     LiveIds,
@@ -94,6 +97,7 @@ class AuditHandler(BaseToolHandler):
     ):
         super().__init__(tool_name="audit", logger=logger)
         self.data_provider = data_provider
+        self.structure_store = None      # the automations as saved, set by MCPHandler
 
     def _walk(self, collection, noun: str, *attributes: str):
         """Every object of a collection that gives its id, name and these."""
@@ -405,10 +409,12 @@ class AuditHandler(BaseToolHandler):
           2. its NAME is not found (word-boundary) in any script — variables are
              often used by name, not ID, AND
           3. indigo.variable.getDependencies() returns no triggers / schedules /
-             action groups / control pages / devices / variables referencing it.
+             action groups / control pages / devices / variables referencing it, AND
+          4. its ID is in no automation's messages or embedded scripts, no other
+             variable's value, and no device's or plugin's settings.
 
         This is deliberately a CANDIDATE list, not a safe-to-delete list: a plugin
-        that hard-codes the ID in its own source is invisible to all three checks,
+        that hard-codes the ID in its own source is invisible to all four checks,
         so the caller must still re-check (getDependencies immediately before any
         delete) before acting. Name matching errs toward 'referenced' on purpose —
         a false 'referenced' is safe, a false 'unreferenced' could cost a live
@@ -485,6 +491,11 @@ class AuditHandler(BaseToolHandler):
                         "issue": "empty/null value",
                     })
 
+            gaps = []
+            if unused:
+                held = self._held_elsewhere(variables, {row["id"] for row in unused}, gaps)
+                unused = [row for row in unused if row["id"] not in held]
+
             result = {
                 "success":              True,
                 "total_variables":      total,
@@ -494,17 +505,17 @@ class AuditHandler(BaseToolHandler):
                 "problematic_count":    len(problematic),
                 "note": (
                     "'unreferenced' = no reference found by ID OR name in either "
-                    "script folder (Scripts + Python Scripts) AND no getDependencies "
-                    "link. This is a CANDIDATE list, NOT 'safe to delete' — a plugin "
-                    "that hard-codes the ID in its own source, or holds %%v:ID%% in its "
-                    "settings, cannot be detected here. "
+                    "script folder (Scripts + Python Scripts), no getDependencies "
+                    "link, and its ID in no automation, other variable's value, or "
+                    "device's or plugin's settings. This is a CANDIDATE list, NOT "
+                    "'safe to delete' — a plugin that hard-codes the ID in its own "
+                    "source cannot be detected here. "
                     "Always re-check (e.g. find_automation_references) immediately before deleting."
                 ),
                 "unreferenced": unused,
                 "problematic":  problematic,
             }
             note_unreadable(result, variables.unreadable, "variable")
-            gaps = []
             if failed:
                 gaps.append(f"Indigo could not say what uses {failed} of the {total} "
                             f"variables, so none of those is listed")
@@ -522,6 +533,42 @@ class AuditHandler(BaseToolHandler):
             return result
         except Exception as exc:
             return self.handle_exception(exc, "audit_variables")
+
+    def _held_elsewhere(self, variables, candidates: Set[int], gaps: List[str]) -> Set[int]:
+        """Those of the candidates whose id stands somewhere else that
+        find_automation_references looks: an automation's messages and scripts,
+        another variable's value, a device's or a plugin's settings. A place
+        that cannot be read is named in gaps. A number that only looks like the
+        id errs the safe way: the variable is not listed."""
+        held: Set[int] = set()
+        store = self.structure_store
+        if store is None or not store.freshness().get("available"):
+            gaps.append("the automations' own messages and scripts could not be searched")
+        else:
+            held.update(i for i in candidates if store.find_references("variable", i))
+
+        def note(value, own=None):
+            held.update(hit.id for hit in hits_in(value) if hit.kind != "device" and hit.id != own)
+
+        for var in variables:
+            note(str(var.value), var.id)
+        unread = 0
+        for dev in self._devices():
+            try:
+                note(dev.globalProps)
+            except Exception:
+                unread += 1
+        if unread:
+            gaps.append(f"the settings of {unread} device(s) could not be read")
+        folder = prefs_dir()
+        try:
+            files = [e.path for e in os.scandir(folder) if e.name.endswith(".indiPref")]
+            for path in files:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    note(f.read())
+        except (OSError, TypeError):             # no folder, or one that cannot be opened
+            gaps.append("plugins' settings files could not all be searched")
+        return held & candidates
 
     # ────────────────────────────────────────────────────────────────────────
     # dependency_map

@@ -833,3 +833,22 @@ def test_another_plugins_words_about_this_one_are_not_its_failure(house):
     last = house.call("get_plugin_status", plugin_id=PID)["status"]["last_restart"]
     assert not last.get("crashes") and not last.get("errors") and "yesterday" not in str(last)
     assert "Friday" not in str(last)
+
+
+# ── what is read in the log ──────────────────────────────────────────────────
+
+def test_a_byte_that_is_not_utf8_does_not_lose_the_log(house):
+    def write():
+        house.log(CLEAN)
+        with open(house.log_file, "ab") as fh:
+            fh.write(f"{date.today()} 09:01:00.000\tWidget\tcaf".encode() + b"\xe9\n")
+    house.on_restart = write
+    out = house.call("restart_plugin", plugin_id=PID, wait_seconds=0.6)
+    assert out["success"] is True and out["started"] is True, out
+
+
+def test_only_indigo_says_that_a_plugin_stopped(house):
+    said = ['My Script\tStopping plugin "Widget 1.1" (pid 12)',
+            'My Script\tStopped plugin "Widget 1.1"']
+    out = house.restart(CLEAN + said)
+    assert out["success"] is True and out["started"] is True, out

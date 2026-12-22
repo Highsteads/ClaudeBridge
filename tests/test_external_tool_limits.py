@@ -45,11 +45,14 @@ def test_the_default_cap_is_the_exec_lock_maximum():
     assert inspect.signature(invoke_provider_tool).parameters["max_wait_seconds"].default is None
 
 
-def test_a_call_past_the_cap_reports_running_and_logs_its_late_outcome(caplog):
+def test_a_call_past_the_cap_reports_running_and_logs_its_late_outcome(caplog, monkeypatch):
+    import indigo
+    logged = []                 # the event log itself, whatever the plugin's log level
+    monkeypatch.setattr(indigo.server, "log", lambda text, **kw: logged.append(text), raising=False)
     release = threading.Event()
     plugin = _SlowPlugin(release, json.dumps({"status": "ok", "result": 1}))
     started = time.monotonic()
-    with caplog.at_level(logging.INFO, logger=_LOG.name):
+    with caplog.at_level(logging.WARNING, logger=_LOG.name):
         out = invoke_provider_tool(PID, "mcp_tool_invoke", "slow", "Widgets", {}, 120,
                                    logger=_LOG, get_plugin=lambda pid: plugin,
                                    max_wait_seconds=0.2)
@@ -59,11 +62,12 @@ def test_a_call_past_the_cap_reports_running_and_logs_its_late_outcome(caplog):
         assert "still working" in out["note"]
         release.set()
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and not any(
-                "succeeded" in r.getMessage() for r in caplog.records):
+        while time.monotonic() < deadline and not logged:
             time.sleep(0.02)
-    assert any("after its reply had gone back, and succeeded" in r.getMessage()
-               for r in caplog.records)
+    ends = [text for text in logged if "after its reply had gone back, and succeeded" in text]
+    # The reply's call_id finds both lines in the event log.
+    assert ends and out["call_id"] in ends[0]
+    assert any("still running" in m and out["call_id"] in m for m in caplog.messages)
 
 
 def test_a_declared_deadline_under_the_cap_still_times_out():

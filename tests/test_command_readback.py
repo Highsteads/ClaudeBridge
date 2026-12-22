@@ -8,6 +8,7 @@
 # Date:        22-12-2026
 # Version:     1.0
 
+import copy
 import enum
 import json
 import logging
@@ -384,3 +385,44 @@ def test_a_fan_at_its_top_speed_has_nowhere_to_go(house):  # noqa: F811
     house.holds(_make("speed")).speedIndex = 3               # the top of four
     reply = _run("speed_control", step=1)
     assert reply["requested"] == 3 and "does not prove" in reply["note"]
+
+
+# ── Enabling and renaming: the reply is what the server then holds ───────────
+
+def _admin(tool, **args):
+    return call_tool(SimpleNamespace(logger=LOG, plugin=None, **handlers()), tool,
+                     device_id=DEV_ID, **args)
+
+
+class Copies(dict):
+    """As Indigo's collections do: every look gives a fresh copy."""
+
+    def __getitem__(self, key):
+        return copy.copy(dict.__getitem__(self, key))
+
+
+@pytest.mark.parametrize("tool, args", [("enable_device", {"value": False}),
+                                        ("rename_device", {"new_name": "New Name"})])
+def test_a_change_the_server_did_not_take_is_a_failure(house, monkeypatch,  # noqa: F811
+                                                       tool, args):
+    dev = house.holds(_make("relay"))
+    type(dev).replaceOnServer = lambda self: None       # the server keeps nothing
+    monkeypatch.setattr(house.ind, "devices", Copies({DEV_ID: dev}), raising=False)
+    try:
+        reply = _admin(tool, **args)
+    finally:
+        del type(dev).replaceOnServer
+    assert reply["success"] is False and reply["confirmed"] is False, reply
+    assert dev.name == "Test Thing" and dev.enabled is True
+
+
+@pytest.mark.parametrize("word, wanted", [("false", False), ("off", False), ("0", False),
+                                          ("true", True)])
+def test_enable_reads_a_yes_or_no_given_as_a_word(house, monkeypatch, word, wanted):  # noqa: F811
+    dev = house.holds(_make("relay"))
+    dev.enabled = not wanted
+    monkeypatch.setattr(house.ind.device, "enable",
+                        lambda did, value: setattr(dev, "enabled", value), raising=False)
+    handler = handlers()["extended_tools_handler"]
+    reply = handler.enable_device(DEV_ID, value=word)
+    assert reply["success"] is True and dev.enabled is wanted, reply

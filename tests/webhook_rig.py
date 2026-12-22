@@ -100,7 +100,7 @@ class Rig:
             raise todo
         return todo
 
-    def _vet(self, url, allowlist, resolve=True):
+    def _vet(self, url, allowlist, resolve=True, made_before=False):
         self._next(self.lookups, wd.urlsplit(url).hostname, None)
         return ["192.0.2.1"]
 

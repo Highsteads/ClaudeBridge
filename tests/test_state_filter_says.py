@@ -98,21 +98,21 @@ def test_a_name_spelt_wrongly_brings_the_right_one():
     assert "(names like it there: humidity)" in note
 
 
-def test_at_most_five_likely_names_are_given():
+def test_at_most_fivelikely_names_are_given():
     devices = [{"id": 1, "states": {f"meterReading{i}": i for i in range(9)}}]
     assert filter_report(devices, {"meterReading": 1})["state_filter_note"].count(
         "meterReading") == 6                                    # the one asked for and five
 
 
-def test_likely_names_are_looked_up_for_the_first_five_names_only(monkeypatch):
+def testlikely_names_are_looked_up_for_the_first_five_names_only(monkeypatch):
     """Each look-up goes through every state name there is, and a filter can
     hold hundreds of names."""
-    asked, look_up = [], state_filter_mod._likely_names
+    asked, look_up = [], state_filter_mod.likely_names
 
     def counted(key, devices):
         asked.append(key)
         return look_up(key, devices)
-    monkeypatch.setattr(state_filter_mod, "_likely_names", counted)
+    monkeypatch.setattr(state_filter_mod, "likely_names", counted)
     devices = [{"id": 1, "states": {"humidity": 50}}]
     names = [f"humidity{i}" for i in range(8)]
     reply = filter_report(devices, dict.fromkeys(names, 1))

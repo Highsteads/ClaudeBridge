@@ -55,7 +55,12 @@ def test_webhook_create_refuses_an_unusable_pattern_plainly(tmp_path, monkeypatc
     # replaces every failure text of this sensitive tool with a pointer to
     # the event log, which would hide what the tool said.
     from types import SimpleNamespace
-    reply = call_tool(SimpleNamespace(logger=_LOG), "webhook_create",
+    from mcp_server.security.egress_guard import Allowlist
+    from mcp_server.tools.webhooks.webhook_handler import WebhookHandler
+    handler = WebhookHandler(None, allowlist_provider=lambda: Allowlist.from_entries(["8.8.8.8"]),
+                             enabled_provider=lambda: True, logger=_LOG)
+    reply = call_tool(SimpleNamespace(logger=_LOG, plugin=SimpleNamespace(
+        webhook_handler=handler)), "webhook_create",
                       webhook_url="https://192.168.1.20/hook", entity_type="device",
                       conditions={"name": {"regex": "Kitchen"}})
     assert reply["success"] is False

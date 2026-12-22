@@ -9,6 +9,7 @@
 # Date:        22-12-2026
 # Version:     1.0
 
+import importlib.util
 import json
 import os
 import plistlib
@@ -227,3 +228,41 @@ def test_plugin_status_says_when_the_secure_fields_could_not_be_read(house, monk
     assert "could not be read" in bad["prefs_note"]
     assert "are hidden" in bad["prefs_note"] and "another secret may be showing" in bad["prefs_note"]
     assert json.dumps(bad)
+
+
+# ── When the plugins are looked for and read again ───────────────────────────
+
+def test_the_first_look_is_made_however_lately_the_mac_started(house, monkeypatch):
+    # A clock that counts from the boot reads a few seconds on a Mac just started.
+    spec = importlib.util.spec_from_file_location("device_props_just_loaded", dp.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    monkeypatch.setattr(fresh, "PLUGINS_DIR_OVERRIDE", str(house.enabled))
+    monkeypatch.setattr(fresh, "time", SimpleNamespace(monotonic=lambda: 5.0))
+    house.bundle({"Devices.xml": _xml("word")})
+    assert fresh.secure_fields_read(PLUGIN) == (frozenset({"word"}), True)
+
+
+def test_a_plugin_installed_later_is_found_after_a_while(house, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(dp, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    assert dp.secure_fields_read(PLUGIN) == (frozenset(), False)
+    house.bundle({"Devices.xml": _xml("word")})
+    assert dp.secure_fields_read(PLUGIN) == (frozenset(), False), "not looked for again yet"
+    now[0] += 301
+    assert dp.secure_fields_read(PLUGIN) == (frozenset({"word"}), True)
+
+
+def test_each_plugins_block_of_a_device_is_masked_by_that_plugins_fields(house):
+    house.bundle({"Devices.xml": _xml("phrase")})
+    data = {"globalProps": {PLUGIN: {"phrase": "opensesame", "zone": 2}}}
+    shown = dp.redact_device_data(data, "com.example.owner")
+    assert shown["globalProps"] == {PLUGIN: {"phrase": MASK, "zone": 2}}
+
+
+def test_other_plugins_settings_that_cannot_be_read_are_left_out(house):
+    class Unreadable:
+        def keys(self):
+            raise OSError("gone")
+    data = {"globalProps": Unreadable()}
+    assert dp.redact_device_data(data)["globalProps"] == {}

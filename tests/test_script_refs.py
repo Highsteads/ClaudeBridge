@@ -16,7 +16,7 @@ from mcp_server.common.script_refs import (
     scan_scripts_for_ids,
 )
 
-DEV_ID = 367205956
+DEV_ID = 100000707
 
 
 @pytest.fixture()
@@ -29,9 +29,9 @@ def folders(tmp_path):
 
     (python_scripts / "Kitchen_Lights_Off.py").write_text(
         "DEVICE_IDS = {\n"
-        '    "kitchen_spot_lights"    : 367205956,\n'
+        '    "kitchen_spot_lights"    : 100000707,\n'
         "}\n"
-        "indigo.device.turnOff(367205956)\n",
+        "indigo.device.turnOff(100000707)\n",
         encoding="utf-8",
     )
     (python_scripts / "By_Name.py").write_text(
@@ -41,11 +41,11 @@ def folders(tmp_path):
     )
     (python_scripts / "Unrelated.py").write_text(
         "# a longer number that merely contains the ID\n"
-        "OTHER = 1367205956\n",
+        "OTHER = 1100000707\n",
         encoding="utf-8",
     )
     (scripts / "proxy.py").write_text("x = 1\n", encoding="utf-8")
-    (tmp_path / "Scripts" / "notes.txt").write_text("367205956\n", encoding="utf-8")
+    (tmp_path / "Scripts" / "notes.txt").write_text("100000707\n", encoding="utf-8")
     return [str(scripts), str(python_scripts)]
 
 
@@ -104,7 +104,7 @@ def test_missing_folder_is_tolerated(folders, tmp_path):
 def test_bulk_scan_still_maps_ids_to_scripts(folders):
     id_map = scan_scripts_for_ids(folders)
     assert "Python Scripts/Kitchen_Lights_Off.py" in id_map[DEV_ID]
-    assert 1367205956 in id_map
+    assert 1100000707 in id_map
 
 
 def test_the_deployed_proxy_is_never_read(tmp_path):

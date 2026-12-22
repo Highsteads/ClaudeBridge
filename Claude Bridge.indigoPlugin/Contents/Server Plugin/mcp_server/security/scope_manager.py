@@ -68,6 +68,9 @@ UNCONFIGURED_MESSAGE = (
     "permissions, choose Plugins > Claude Bridge > Create Starter scopes.json."
 )
 
+HOW_TO_STOP = ("To go back to having no scopes.json on purpose, where every key has full access, "
+               "choose Plugins > Claude Bridge > Stop Using scopes.json.")
+
 
 def is_placeholder_key(token) -> bool:
     """True for a key that is a published placeholder rather than a real key:
@@ -114,9 +117,9 @@ def __getattr__(name: str):
 
 # Plugin-provided tools (v2.26.0). They are registered at runtime from other
 # plugins' manifests, so they cannot appear in the static sets above. Each is
-# classified when it is registered — "read" or "write" from its manifest's
-# write flag, never "admin", because the provider decided what it does — and
-# the audit counts them as classified. A name in this map that also appears
+# classified when it is registered — "admin" when its manifest asks for an admin
+# key, else "read" or "write" from the manifest's write flag — and the audit
+# counts them as classified. A name in this map that also appears
 # in a static set is impossible by construction (the manager skips names that
 # collide with built-ins), and the static sets win if it ever happens.
 _DYNAMIC_SCOPES: Dict[str, str] = {}
@@ -220,8 +223,12 @@ class ScopeManager:
         self,
         scopes_file: str,
         logger: Optional[logging.Logger] = None,
+        seen_before: bool = False,
+        note_seen=None,
     ) -> None:
         self.scopes_file = scopes_file
+        self.seen_before = bool(seen_before)   # this house has had one, perhaps before a restart
+        self._note_seen  = note_seen           # told when that changes, to keep it
         self.logger      = logger or logging.getLogger("Plugin")
 
         self._state                  = _ScopeState({}, list(self.DEFAULT_SCOPES), False, False)
@@ -317,8 +324,17 @@ class ScopeManager:
                 self._set_status(
                     "missing_kept",
                     "scopes.json has gone, so the scopes loaded from it earlier still apply. "
-                    "Put the file back and reload. To go back to having no scopes.json on "
-                    "purpose, where every key has full access, restart Claude Bridge.")
+                    f"Put the file back and reload. {HOW_TO_STOP}")
+                self.logger.error(f"\t{self.last_reload['message']} (expected at {path})")
+                return False
+            if self.seen_before:
+                # Gone since an earlier run. The same accident, found later:
+                # what the file said is not known, so nothing but reading.
+                self._state = _ScopeState({}, list(self.SAFE_FALLBACK_SCOPES), True, True)
+                self._set_status(
+                    "missing_read_only",
+                    "This house had a scopes.json and it has gone, so every key has read access "
+                    f"only. Put the file back and reload. {HOW_TO_STOP}")
                 self.logger.error(f"\t{self.last_reload['message']} (expected at {path})")
                 return False
             # No file at all, from the start: the stock unconfigured install.
@@ -329,6 +345,10 @@ class ScopeManager:
             self.logger.warning(f"\t{UNCONFIGURED_MESSAGE}")
             return False
         self._file_seen = True
+        if not self.seen_before:
+            self.seen_before = True
+            if self._note_seen is not None:
+                self._note_seen(True)
         # The file is keyed by full bearer tokens, so re-assert 0600 on every load.
         # A copy restored from a backup, or one created before this was enforced,
         # otherwise sits group/world readable for the life of the install. Same
@@ -376,10 +396,40 @@ class ScopeManager:
                         else "(deny unknown tokens)")
         self._set_status("loaded", f"scopes.json loaded: {len(new_state.tokens)} key(s), "
                                    f"default {default_text}.")
-        self.logger.info(
+        self.logger.debug(
             f"\tScopeManager loaded {len(new_state.tokens)} token(s); default={default_text}"
         )
         return True
+
+    def stop_using_file(self) -> bool:
+        """The owner's way back to having no scopes.json, once they have taken
+        the file away. True when it is now so; False while the file is there."""
+        with self._reload_lock:
+            if self.scopes_file and os.path.lexists(self.scopes_file):
+                return False
+            self._file_seen = self._ever_loaded_ok = self.seen_before = False
+            if self._note_seen is not None:
+                self._note_seen(False)
+            self._reload_locked()
+            return True
+
+    def _warn_half_scopes(self, scopes: List[str], where: str) -> None:
+        """Each scope stands alone, so a key given admin or write and not read
+        can delete or switch and not look. Nobody means that."""
+        have = set(scopes)
+        if "admin" in have and not have & {"read", "write"}:
+            self.logger.warning(
+                f"\tscopes.json: {where} has {_shown(scopes)} and neither read nor write, so it "
+                f"cannot look anything up, switch a device or change a variable. One scope does "
+                f"not bring another with it: add \"read\" and \"write\" and reload.")
+        elif have & {"write", "admin"} and "read" not in have:
+            self.logger.warning(
+                f"\tscopes.json: {where} has {_shown(scopes)} and not read, so it cannot look "
+                f"anything up. One scope does not bring another with it: add \"read\" and reload.")
+        elif "admin" in have and "write" not in have:
+            self.logger.warning(
+                f"\tscopes.json: {where} has admin and not write, so it cannot switch a device "
+                f"or change a variable with the everyday tools. Add \"write\" if it should.")
 
     def _parse(self, data) -> "_ScopeState":
         """Check a whole scopes.json and return the state it describes.
@@ -391,6 +441,8 @@ class ScopeManager:
         default_explicit = default_raw is not None
         default = (self._coerce_scopes(default_raw, "default_scopes")
                    if default_explicit else list(self.DEFAULT_SCOPES))
+        if default_explicit:
+            self._warn_half_scopes(default, "default_scopes")
         tokens_raw = data.get("tokens")
         if tokens_raw is None:
             tokens_raw = {}
@@ -433,6 +485,7 @@ class ScopeManager:
                 scopes: List[str] = []
             else:
                 scopes = self._coerce_scopes(raw_scopes, label)
+                self._warn_half_scopes(scopes, label)
             new_tokens[token] = {"name": name, "scopes": scopes}
         return _ScopeState(new_tokens, default, True, default_explicit)
 
@@ -467,7 +520,7 @@ class ScopeManager:
             self.logger.debug(f"\tScope classification: declared-but-not-registered: {stale}")
         if not unclassified:
             counts = {sc: len(names & registry.names_in_scope(sc)) for sc in ("read", "write", "admin")}
-            self.logger.info(
+            self.logger.debug(
                 f"\tScope classification OK — {len(names)} tools "
                 f"(read={counts['read']}, write={counts['write']}, admin={counts['admin']}"
                 + (f", plugin-provided={len(dynamic)}" if dynamic else "") + ")"

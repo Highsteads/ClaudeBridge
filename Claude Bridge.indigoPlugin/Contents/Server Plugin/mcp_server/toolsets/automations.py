@@ -147,8 +147,9 @@ def get_dependencies(ctx, kind, id):
                    "trigger/schedule action scripts and action-group scripts — by numeric ID and "
                    "by quoted name, and finds IDs quoted in messages, values and variables "
                    "(%%d:ID:state%%, %%v:ID%%; role 'text_reference'); those hits carry "
-                   "confidence 'heuristic'. Other devices' settings, and plugins that "
-                   "hard-code an ID in their own source, remain uncovered. Richer than "
+                   "confidence 'heuristic'. Other devices' and plugins' settings are searched too "
+                   "('setting_reference'); an ID hard-coded in a plugin's own source is not. "
+                   "target.exists says whether the ID is there at all. Richer than "
                    "get_dependencies for automation debugging and safe-delete checks."),
       properties={
           "entity_type": enum(["device", "variable", "action_group"],
@@ -365,7 +366,8 @@ def _note_conditions(ctx, result: Any, kind: str, id_key: str) -> None:
       actuates="automation",
       description=("Fire all Indigo Triggers of type 'Claude Bridge → Claude Event' with a "
                    "structured payload. Use this to drive Indigo automations from a Claude tool "
-                   "call. Inside the user's Trigger actions, the payload is available via "
+                   "call. The reply names each trigger asked to run and any that failed. "
+                   "Inside the user's Trigger actions, the payload is available via "
                    "Indigo's event-data substitution %%e:\"name\"%%, %%e:\"data\"%%, "
                    "%%e:\"source\"%%. Users filter on event name with a Script Condition testing "
                    "event_data.get('name')."),
@@ -382,7 +384,13 @@ def _note_conditions(ctx, result: Any, kind: str, id_key: str) -> None:
 def fire_indigo_event(ctx, name, data=None, source="claude"):
     if not ctx.plugin or not hasattr(ctx.plugin, "fire_claude_event"):
         return {"error": "Plugin reference unavailable — cannot fire events"}
-    return ctx.plugin.fire_claude_event(name, data, source)
+    result = ctx.plugin.fire_claude_event(name, data, source)
+    for trigger in (result.get("triggers") or []) if isinstance(result, dict) else []:
+        if trigger.get("asked"):
+            told = {"success": True, "id": trigger["id"]}
+            _note_conditions(ctx, told, "trigger", "id")
+            trigger["conditions"] = told["conditions"]
+    return result
 
 
 # ── Changing ─────────────────────────────────────────────────────────────────

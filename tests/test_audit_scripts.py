@@ -31,14 +31,14 @@ def test_scan_finds_ids_in_both_folders(tmp_path):
 
     # ID only in the (previously-skipped) Python Scripts folder.
     _write(python_scripts / "garage.py",
-           "indigo.variable.updateValue(783424354, value='on')\n")
+           "indigo.variable.updateValue(100000710, value='on')\n")
     # A different ID only in Scripts.
     _write(scripts / "direct.py",
            "dev = indigo.devices[123456789]\n")
 
     id_map = _scan_scripts_for_ids([str(scripts), str(python_scripts)])
 
-    assert 783424354 in id_map, "ID in Python Scripts was not scanned"
+    assert 100000710 in id_map, "ID in Python Scripts was not scanned"
     assert 123456789 in id_map, "ID in Scripts was not scanned"
 
 

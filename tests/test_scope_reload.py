@@ -171,6 +171,9 @@ class _Said:
     def __init__(self):
         self.lines = []
 
+    def debug(self, msg):
+        pass
+
     def warning(self, msg):
         self.lines.append(("WARNING", msg))
 
@@ -190,13 +193,14 @@ def test_the_reload_menu_says_what_access_now_applies(tmp_path, start_with_file,
     path = tmp_path / "scopes.json"
     if start_with_file:
         _write(path, GOOD)
-    mgr = ScopeManager(str(path), logger=_logger("t-menu"))
-    if start_with_file:
-        path.unlink()
     module = load_plugin_module()
     plugin = object.__new__(module.Plugin)
-    plugin.mcp_handler = SimpleNamespace(scope_manager=mgr)
     plugin.logger = _Said()
+    mgr = ScopeManager(str(path), logger=plugin.logger)      # the plugin's own, as in the plugin
+    if start_with_file:
+        path.unlink()
+    plugin.mcp_handler = SimpleNamespace(scope_manager=mgr)
+    plugin.logger.lines.clear()
     plugin.reload_scopes_menu()
     ((level, line),) = plugin.logger.lines
     assert level == expect_level and expect_text in line

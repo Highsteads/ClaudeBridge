@@ -98,7 +98,9 @@ def test_an_action_past_its_deadline_is_running_then_ended(rig, ok, caplog):
     assert end["job_id"] == out["call_id"] and end["tool"] == "execute_device_action"
     assert end["ok"] is ok and end["seconds"] >= 0.2
     assert (end["error"] is None) if ok else ("valve is stuck" in end["error"])
-    assert any("after its reply" in line for line in rig.logged + caplog.messages)
+    for words in ("after its reply", "still running after"):
+        assert any(words in line and out["call_id"] in line
+                   for line in rig.logged + caplog.messages), words
 
 
 def test_an_action_in_time_has_one_record_and_no_late_end(rig):

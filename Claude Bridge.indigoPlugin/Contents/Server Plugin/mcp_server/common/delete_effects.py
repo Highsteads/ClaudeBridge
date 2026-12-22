@@ -468,19 +468,18 @@ def note_effects(reply: Dict[str, Any], effects: Effects, before: Snapshot) -> N
     """Add to a delete's reply what went with it (also_deleted), what used it
     and is still there (still_there), what refers to it (refers_to_it) and the
     rest of its group (group_kept). All but refers_to_it is read back from
-    Indigo, not assumed; so is the delete, and a reply about something Indigo
-    still lists is turned into a failure. A folder's deleted_children becomes
-    the number that really went."""
+    Indigo, not assumed; so is the delete, and confirmed says whether it was
+    seen to go. One still listed after a second is not a failure: a busy server
+    may be slow to tell its plugins. A folder's deleted_children becomes the
+    number that really went."""
     after = _settled_snapshot(effects)
     unread = before.unread | after.unread
     asked = {(effects.kind, oid) for oid in effects.ids}
     left_over = {oid: after.names[(kind, oid)] for kind, oid in asked
                  if (kind, oid) in after.names}
-    if left_over:
-        reply["success"] = False
-        reply["error"] = (f"Indigo was asked to delete {_named(left_over)} and still lists "
-                          f"{'it' if len(left_over) == 1 else 'them'}.")
-        reply.pop("message", None)
+    if effects.kind in after.unread:
+        _could_not_look(reply)
+    _confirm(reply, left_over)
     if "deleted_children" in reply:
         reply["deleted_children"] = len(asked) - len(left_over)
     nothing_went = len(left_over) == len(asked)
@@ -524,6 +523,40 @@ def note_effects(reply: Dict[str, Any], effects: Effects, before: Snapshot) -> N
         reply["group_kept_count"] = len(kept)
     if effects.unknown:
         reply["could_not_check"] = " ".join(effects.unknown)
+
+
+def _could_not_look(reply: Dict[str, Any]) -> None:
+    """Indigo took the delete, and what is left cannot be read."""
+    reply["confirmed"] = False
+    reply["message"] = ("Not confirmed: Indigo was asked to delete it, and Claude Bridge could "
+                        "not read afterwards what is left. Look before you say that it has gone.")
+
+
+def _confirm(reply: Dict[str, Any], left_over: Dict[int, str], what: str = "") -> None:
+    """Set confirmed, and say what was asked for and is still listed."""
+    reply["confirmed"] = reply.get("confirmed", True) and not left_over
+    if left_over:
+        one = len(left_over) == 1
+        reply["message"] = (
+            f"Not confirmed: Indigo was asked to delete {what}{_named(left_over)} and still lists "
+            f"{'it' if one else 'them'}. It may only be slow, so look again before you say that "
+            f"{'it has' if one else 'they have'} gone or ask for this again.")
+
+
+def note_folder(reply: Dict[str, Any], collection: Any, folder: Any) -> None:
+    """The same for the folder itself, once Indigo has had a moment."""
+    start = time.monotonic()
+    while True:
+        try:
+            left = {f.id: str(f.name) for f in collection.folders if f.id == folder.id}
+        except Exception:
+            return _could_not_look(reply)
+        if not left or time.monotonic() - start >= _GONE_WAIT:
+            break
+        time.sleep(_STEP)
+    if left and reply.get("confirmed", True):
+        _confirm(reply, left, "the folder ")
+    reply["confirmed"] = reply.get("confirmed", True) and not left
 
 
 # ── A copy of a grouped device ───────────────────────────────────────────────

@@ -344,7 +344,7 @@ def test_audit_counts_dynamic_tools_as_classified(tmp_path, caplog):
     mgr = ScopeManager(scopes_file=str(tmp_path / "absent.json"), logger=_LOGGER)
     try:
         sm.register_dynamic_scope("zz_ext", "read")
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.DEBUG):
             report = mgr.audit_classification(["device_control", "zz_ext"])
         assert report["unclassified"] == []
         assert any("plugin-provided=1" in r.message for r in caplog.records)
@@ -409,6 +409,23 @@ def test_a_tool_that_asks_for_an_admin_key_is_for_an_admin_key_alone(tmp_path):
         assert any("[write, admin key" in line for line in h.external_tools.summary())
     finally:
         h.refresh_external_tools(plugin_list=[])
+
+
+def test_provider_tools_are_news_when_they_change_and_not_at_the_start(tmp_path, caplog):
+    h = _handler(tmp_path)
+    bundle = _bundle(tmp_path, PID, _text())
+    said = []
+    h.logger = logging.getLogger("t-provider-news")
+    try:
+        with caplog.at_level(logging.DEBUG, logger="t-provider-news"):
+            for plugins in ([bundle], [bundle], []):
+                caplog.clear()
+                h.refresh_external_tools(plugin_list=plugins)
+                said.append([r.levelno for r in caplog.records
+                             if "Plugin-provided tools" in r.getMessage()])
+    finally:
+        h.refresh_external_tools(plugin_list=[])
+    assert said == [[logging.DEBUG], [logging.INFO], [logging.INFO]]
 
 
 def test_the_action_behind_a_tool_is_known_by_plugin_and_whatever_its_case(tmp_path):

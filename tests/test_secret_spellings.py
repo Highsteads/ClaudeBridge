@@ -142,6 +142,15 @@ def test_the_constants_of_a_setting_that_is_worked_out(line, values):
     assert set(credential_values_from_source("import os\n" + line + "\n")) == values
 
 
+@pytest.mark.parametrize("source", [
+    'API_KEY: str = "one-secret"',
+    'try:\n    import nothing\nexcept ImportError:\n    API_KEY = "one-secret"',
+    'CAMERAS = [{"host": "somewhere", "password": "one-secret"}]',
+])
+def test_a_setting_is_found_however_it_is_written(source):
+    assert set(credential_values_from_source(source + "\n")) == {"one-secret"}
+
+
 def test_a_setting_that_cannot_be_read_is_named_once_and_never_shown(tmp_path, caplog):
     path = tmp_path / "IndigoSecrets.py"
     path.write_text('PLAIN_KEY = "plain-secret"\nHUB_TOKEN = load() or "half-secret"\n'

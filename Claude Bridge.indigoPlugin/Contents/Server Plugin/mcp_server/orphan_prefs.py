@@ -25,8 +25,17 @@ import xml.etree.ElementTree as ET
 from typing import Iterable, List, Optional, Set
 
 # Settings the plugin writes itself, outside any dialog field. Never removed.
-#   timestampEnabled - the "Toggle Timestamps in Log" menu item
-PLUGIN_OWNED_KEYS = frozenset({"timestampEnabled"})
+#   timestampEnabled      - the "Toggle Timestamps in Log" menu item
+#   mcp_json_entry_added  - the ~/.mcp.json entry has been put in once, so one
+#                           that has gone was taken out by its owner
+#   mcp_json_gone_told    - and its owner has been told that it stays out
+#   scopes_file_seen      - this house has had a scopes.json, so one that has
+#                           gone never means "every key may do everything"
+MCP_JSON_ENTRY_ADDED = "mcp_json_entry_added"
+MCP_JSON_GONE_TOLD   = "mcp_json_gone_told"
+SCOPES_FILE_SEEN     = "scopes_file_seen"
+PLUGIN_OWNED_KEYS = frozenset({"timestampEnabled", MCP_JSON_ENTRY_ADDED, MCP_JSON_GONE_TOLD,
+                               SCOPES_FILE_SEEN})
 
 # Fields that have left the Configure dialog. Add a field's id here when it is
 # removed from PluginConfig.xml; tests/test_orphan_prefs_retired.py checks

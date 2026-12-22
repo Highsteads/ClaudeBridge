@@ -360,9 +360,8 @@ def test_a_waiting_webhook_still_watches_and_keeps_its_dwell(rig):
     _switch_off(rig, sub, NO_NAME)
     assert rig.manager.watches("device", 1)
     assert rig.manager._dwell.pending() == 1
-    timer = next(iter(rig.manager._dwell._timers.values()))
-    timer.cancel()
-    timer.function()                          # it runs out while the webhook waits
+    # It runs out while the webhook waits.
+    assert rig.manager._dwell.run_due(time.monotonic() + 601) == 1
     rig.run(0)
     assert sub.held == QUARANTINE_AFTER + 1
     quick = rig.webhook(entity_id=1, conditions={"onState": True})
@@ -662,7 +661,8 @@ def test_the_menu_prints_each_state(rig, monkeypatch):
     logged = []
     monkeypatch.setattr(sys.modules["indigo"], "server",
                         SimpleNamespace(log=lambda text, **k: logged.append(text)))
-    rig.webhook()
+    rig.webhook(conditions={"any_change": True})
+    rig.webhook()                       # with nothing to match, it can never fire
     bad = rig.webhook(OTHER)
     _fault(rig, 404, OTHER)
     for i in range(5):
@@ -671,6 +671,7 @@ def test_the_menu_prints_each_state(rig, monkeypatch):
     p.list_webhooks_menu()
     text = "\n".join(logged)
     assert "      working" in text and "switched off after 5 failed messages" in text
+    assert text.count("      working") == 1 and "cannot fire" in text
 
 
 def test_a_switched_off_webhook_with_unreadable_settings_says_so():

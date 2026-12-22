@@ -130,6 +130,15 @@ def test_the_right_folder_is_written_archived_and_created_in(pa, tmp_path):
     assert (pa / "Python Scripts" / "Lamp.py").exists()
 
 
+@pytest.mark.parametrize("only_scripts, folder", [(False, "Python Scripts"), (True, "Scripts")])
+def test_a_new_script_says_which_folder_it_went_in(pa, tmp_path, only_scripts, folder):
+    if only_scripts:
+        (pa / "Python Scripts").rename(tmp_path / "gone")
+    out = _call(tmp_path, "write_script", name="Fresh", content="f\n", create=True)
+    assert (pa / folder / "Fresh.py").exists()
+    assert f"created in {folder}" in out["message"]
+
+
 @pytest.mark.parametrize("folder", ["_backups", "Python Scripts/_backups",
                                     "{root}/Python Scripts/_backups"])
 def test_a_backup_can_be_read_and_nothing_else(pa, tmp_path, folder):

@@ -8,11 +8,13 @@
 # Date:        10-06-2026
 # Version:     1.0
 
+import json
 import logging
 
 import pytest
 
-from mcp_server.security import RateLimiter, RateLimitExceeded
+import small_house as house
+from mcp_server.security import RateLimiter, RateLimitExceeded, ScopeManager
 
 _LOGGER = logging.getLogger("test-ratelimit")
 
@@ -165,3 +167,30 @@ def test_the_count_is_per_key_not_per_session(tmp_path):
     assert "result" in _call("session-1")
     assert "result" in _call("session-2")
     assert _call("session-3")["error"]["code"] == -32099
+
+
+# ── Through the handler: each key is counted on its own ──────────────────────
+
+@pytest.fixture()
+def desk(monkeypatch, tmp_path):
+    yield from house.whole(monkeypatch, tmp_path)
+
+
+def test_one_keys_calls_do_not_use_up_another_keys_allowance(desk, tmp_path):
+    keys = tmp_path / "two-keys.json"
+    keys.write_text(json.dumps({"tokens": {
+        key: {"name": key, "scopes": ["read"]} for key in ("phone-key", "desk-key")}}),
+        encoding="utf-8")
+    keys.chmod(0o600)
+    desk.h.scope_manager = ScopeManager(scopes_file=str(keys), logger=desk.h.logger)
+    desk.h.rate_limiter = RateLimiter(per_minute=1, per_day=100, admin_multiplier=1.0,
+                                      logger=desk.h.logger)
+
+    def ask(key):
+        return desk.h._handle_tools_call(
+            1, {"name": "list_variables", "arguments": {}},
+            headers={"authorization": f"Bearer {key}"})
+
+    assert ask("phone-key")["result"]["isError"] is False
+    assert "Rate limit exceeded" in ask("phone-key")["error"]["message"]
+    assert ask("desk-key")["result"]["isError"] is False

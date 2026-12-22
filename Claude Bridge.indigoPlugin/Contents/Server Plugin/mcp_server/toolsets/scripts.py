@@ -75,8 +75,8 @@ def read_script(ctx, name):
       description=("Write a Python script. By default it overwrites an EXISTING one ("
                    + _LOOKED_IN[:-1] + "), taking a backup first (the newest five are "
                    "kept, and all from the last 30 days), and refuses a missing one. "
-                   "create=true makes a NEW one in Python Scripts and refuses one that exists. "
-                   "Text the same as the file is not written. A syntax error is reported with "
+                   "create=true makes a NEW one (the reply says where) and refuses one that "
+                   "exists. Unchanged text is not written. A syntax error is reported with "
                    "its line, and the text is still saved."),
       properties={
           "name": string("Script filename (with or without .py)" + _FOLDER_NOTE),

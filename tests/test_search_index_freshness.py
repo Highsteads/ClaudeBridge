@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import small_house as house
 from conftest import load_plugin_module
 from mcp_server.common.entity_index import EntityIndexManager, index_fields_changed
 from mcp_server.tools.search_entities.main import SearchEntitiesHandler
@@ -270,3 +271,21 @@ def test_marking_never_raises_without_a_handler():
     p, _, _ = _plugin()
     p.mcp_handler = None
     p.deviceCreated(SimpleNamespace(id=1, name="x"))    # must not raise
+
+
+# ── A tool that renames something has the index built again ──────────────────
+
+@pytest.fixture()
+def desk(monkeypatch, tmp_path):
+    yield from house.whole(monkeypatch, tmp_path)
+
+
+def test_a_rename_by_a_tool_is_found_by_the_next_search(desk):
+    """Indigo's own notice of the change is not waited for."""
+    def search():
+        reply = desk.call("search_entities", {"query": "zebra crossing"})
+        return reply["result"]["content"][0]["text"]
+    assert "Zebra Crossing" not in search()
+    done = desk.call("rename_device", {"device_id": house.RELAY, "new_name": "Zebra Crossing"})
+    assert done["result"]["isError"] is False, done
+    assert "Zebra Crossing" in search()

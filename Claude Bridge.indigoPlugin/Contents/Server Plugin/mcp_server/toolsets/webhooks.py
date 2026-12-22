@@ -7,7 +7,6 @@
 # Date:        23-09-2026
 # Version:     1.0
 
-from ..common.state_filter import check_conditions
 from ..registry import tool
 from ._schema import boolean, enum, id_or_name, integer, refuse, string
 
@@ -31,7 +30,8 @@ def _webhooks(ctx, method: str, **kwargs):
           "conditions": {"type": "object",
                          "description": ("Match using bare Indigo state names, e.g. "
                                          "{\"onState\": true}, {\"battery\": {\"lt\": 20}}, or "
-                                         "{\"any_change\": true}. Fires on transition INTO "
+                                         "{\"any_change\": true}. A variable's is on "
+                                         "\"value\". Fires on transition INTO "
                                          "match. A regex condition follows the same limits as "
                                          "list_devices' state_filter.")},
           "entity_id": id_or_name("Optional device/variable ID (a number; names are not "
@@ -46,12 +46,6 @@ def _webhooks(ctx, method: str, **kwargs):
       },
       required=["webhook_url", "entity_type", "conditions"])
 def webhook_create(ctx, **kwargs):
-    try:
-        check_conditions(kwargs.get("conditions"))
-    except ValueError as exc:
-        # A refusal of the caller's own argument: the dispatcher lets its
-        # words through (secrets blanked) instead of the generic pointer.
-        return refuse(str(exc), argument_refused=True)
     return _webhooks(ctx, "create_subscription", **kwargs)
 
 

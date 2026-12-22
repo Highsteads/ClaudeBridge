@@ -383,3 +383,30 @@ def test_the_bucket_count_bound_holds_where_the_clocks_move_by_half_an_hour(monk
     finally:
         monkeypatch.undo()
         _time.tzset()
+
+
+def _table(hist, number, declared, rows):
+    """Another device's table: one column, rows of (how long ago, value)."""
+    conn = sqlite3.connect(hist.path)
+    conn.execute(f"CREATE TABLE device_history_{number} (id INTEGER PRIMARY KEY, "
+                 f"ts TIMESTAMP, reading {declared})")
+    conn.executemany(f"INSERT INTO device_history_{number} VALUES (?,?,?)",
+                     [(i, (NOW - ago).isoformat(sep=" "), value)
+                      for i, (ago, value) in enumerate(rows, 1)])
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("word,state", [("false", False), ("0", False), ("true", True)])
+def test_an_on_off_column_stored_as_words_ends_as_the_word_says(hist, word, state):
+    _table(hist, 12, "BOOL", [(timedelta(hours=2), word)])
+    r = hist.device_history(12, hours=6, bucket_minutes=60, columns=["reading"])
+    assert dict(_buckets(r, "reading"))["11:00"]["last"] is state
+
+
+def test_a_reading_not_written_in_the_window_keeps_its_kind_from_before_it(hist):
+    _table(hist, 13, "TEXT", [(timedelta(hours=30), "12.5")])
+    r = hist.device_history(13, hours=6, bucket_minutes=60, columns=["reading"])
+    entry = r["columns"]["reading"]
+    assert entry["kind"] == "number", entry
+    assert dict(_buckets(r, "reading"))["11:00"]["mean"] == 12.5

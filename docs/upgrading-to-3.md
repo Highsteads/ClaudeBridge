@@ -12,7 +12,10 @@ do before has gone except the items listed at the end. Claude reads the new tool
 connects, so in conversation you need do nothing. This page is for anything you have written
 down that names a tool: a saved prompt, a skill, a permission allow-list, a script.
 
-Tools not listed here kept their names and arguments.
+Tools not listed here kept their names and arguments in 3.0. One has gone since: 3.15.0 made
+`investigate_event` part of `explain_device_changes`, which takes a single change in depth with
+`around_time` or `occurrence`. A call to it is refused, and the refusal says so. A call to any
+other name in the left column is refused as an unknown tool.
 
 ## Devices
 
@@ -28,8 +31,8 @@ Tools not listed here kept their names and arguments.
 | `device_control(name, ...)` | `device_control(device, ...)`: `device` takes an id or a name |
 | `set_heat_setpoint`, `set_cool_setpoint`, `increase_/decrease_heat_setpoint`, `increase_/decrease_cool_setpoint`, `set_hvac_mode`, `set_fan_mode` | `thermostat_control(device, heat_setpoint, cool_setpoint, heat_delta, cool_delta, hvac_mode, fan_mode)` |
 | `set_fan_speed`, `speedcontrol_set_index`, `speedcontrol_increase`, `speedcontrol_decrease` | `speed_control(device, level / index / step)` |
-| `sprinkler_run`, `_stop`, `_pause`, `_resume`, `_next_zone`, `_previous_zone`, `_set_zone` | `sprinkler_control(device, action, zone, schedule)`; `run` takes `schedule`, the minutes for each zone, or repeats the last one without it |
-| `lock_device`, `unlock_device` | `lock_control(device, action="lock"/"unlock", code)` |
+| `sprinkler_run`, `_stop`, `_pause`, `_resume`, `_next_zone`, `_previous_zone`, `_set_zone` | `sprinkler_control(device, action, zone, schedule)`. `run` takes `schedule`, the minutes for each zone, or repeats the last one without it |
+| `lock_device`, `unlock_device` | `lock_control(device, action="lock"/"unlock")`. There is no code to give: Indigo's lock and unlock commands take none |
 | `all_lights_on`, `all_lights_off`, `all_devices_off` | `all_devices(action="lights_on"/"lights_off"/"all_off")` |
 | `get_devices_by_type`, `get_devices_by_state` | `list_devices(device_type, state_filter)` |
 | `duplicate_device` | `duplicate(kind="device", id, new_name)` |
@@ -81,7 +84,7 @@ Tools not listed here kept their names and arguments.
 ## Changed behaviour
 
 - **`execute_indigo_python` and `run_script` run as background jobs.** A run that finishes
-  within `wait_seconds` (5 seconds unless you say, 3 in later versions) replies exactly as before. A longer one replies
+  within `wait_seconds` (5 seconds in 3.0, 3 since 3.15.0, unless you say) replies exactly as before. A longer one replies
   `{"status": "running", "job_id": ...}` straight away. Call the same tool again with that
   `job_id` to collect the result. This stops a long run freezing Indigo's web server, and every
   dashboard with it, for as long as it takes.

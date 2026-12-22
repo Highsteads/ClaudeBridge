@@ -127,7 +127,11 @@ import sys
 import json
 import ssl
 import time
+import socket
+import threading
 import http.client
+from collections import deque
+from urllib.parse import quote, quote_plus
 
 # INDIGO_SCHEME, INDIGO_HOST and INDIGO_PORT are patched in by the plugin at
 # start-up, like BEARER_TOKEN below, from its web_address.local_web_server_url():
@@ -149,6 +153,15 @@ INDIGO_MCP_PATH        = "/message/com.clives.indigoplugin.claudebridge/mcp/"
 # chmod 600 by the plugin so the token is not group/world readable.
 BEARER_TOKEN           = "REPLACE_AT_INSTALL"
 INDIGO_PROTOCOL_VER    = "2025-06-18"
+# The Claude Bridge version that wrote this copy, patched in like the lines
+# above. It is sent with every request, so that Plugin Health can name a copy
+# on another Mac that has fallen behind. --version prints it.
+PROXY_VERSION          = "3.16.0"
+PROXY_VERSION_HEADER   = "X-Claude-Bridge-Proxy"
+
+# How long to wait for Indigo to answer: long, because a script or a slow
+# plugin can take minutes. A request that runs out of it is never sent again.
+REPLY_TIMEOUT          = 300
 
 # MCP 2026-07-28: the _meta key that makes a request modern, and the body field
 # each method's Mcp-Name header mirrors (basic/transports/streamable-http).
@@ -217,8 +230,40 @@ class _HttpError(Exception):
             # server's, with a cause this proxy cannot know (U3).
             hint = (" — Claude Bridge is running but its MCP server did not start. "
                     "The Indigo event log says why; reload the plugin once it is fixed.")
-        detail = f": {body.strip()[:200]}" if body.strip() else ""
+        # The key is hidden before the text is cut, or half of it could be left.
+        body   = _hide_key(body.strip())[:200]
+        if 300 <= status < 400:
+            hint = (" — it sent the request to another address, which this script does not "
+                    "follow, so nothing was done. Check the address Indigo's web server uses.")
+        detail = f": {body}" if body else ""
         super().__init__(f"HTTP {status} from Indigo's web server{hint}{detail}")
+
+
+def _key_spellings() -> list:
+    """Every way the access key can turn up in an error's text: as it is, as
+    Python or JSON writes it with its odd characters escaped, and percent-
+    encoded. Longest first, so that one spelling inside another is not left
+    with its ends showing."""
+    found = set()
+    for key in {BEARER_TOKEN, BEARER_TOKEN.strip()}:
+        if not key or key == "REPLACE_AT_INSTALL":
+            continue
+        raw = key.encode("utf-8", errors="replace")
+        for text in (key, repr(key)[1:-1], repr(raw)[2:-1], ascii(key)[1:-1],
+                     json.dumps(key)[1:-1], json.dumps(key, ensure_ascii=False)[1:-1]):
+            found.update((text, text.replace("'", "\\'")))
+        for text in (quote(raw, safe=""), quote(raw), quote_plus(raw)):
+            found.add(text)
+            found.add(re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), text))
+    return sorted(found, key=len, reverse=True)
+
+
+def _hide_key(text) -> str:
+    """The text with the access key blanked out, however it is spelled."""
+    text = str(text)
+    for spelling in _key_spellings():
+        text = text.replace(spelling, "***")
+    return text
 
 
 class _SendFailed(Exception):
@@ -239,7 +284,7 @@ def _is_loopback_host(host: str) -> bool:
 
 def _tls_context() -> ssl.SSLContext:
     """The TLS settings for an HTTPS web server. Over loopback the certificate
-    is not checked: Indigo's certificate names the Mac's network name (or is
+    is not checked: Indigo's certificate most likely names the Mac's network name (or is
     self-signed), never "localhost", and a loopback connection never leaves
     this Mac, so there is nobody in the middle for the check to catch. To any
     other host the certificate is verified as normal."""
@@ -254,13 +299,13 @@ def _get_connection():
     """Return a reusable persistent HTTP connection."""
     global _connection
     if _connection is None:
-        # 300s: long-running tools (vector-store warmup, semantic search, a
-        # sleeping execute_indigo_python) can exceed a 60s ceiling.
         if INDIGO_SCHEME == "https":
-            _connection = http.client.HTTPSConnection(INDIGO_HOST, INDIGO_PORT, timeout=300,
+            _connection = http.client.HTTPSConnection(INDIGO_HOST, INDIGO_PORT,
+                                                      timeout=REPLY_TIMEOUT,
                                                       context=_tls_context())
         else:
-            _connection = http.client.HTTPConnection(INDIGO_HOST, INDIGO_PORT, timeout=300)
+            _connection = http.client.HTTPConnection(INDIGO_HOST, INDIGO_PORT,
+                                                     timeout=REPLY_TIMEOUT)
     return _connection
 
 
@@ -350,6 +395,24 @@ def _may_have_run(method, exc, retry: bool = False) -> "_SendFailed":
         f"'{method}' may have already executed): {exc}")
 
 
+def _timed_out(exc) -> bool:
+    """True when Indigo was reached for and simply did not answer in time.
+    Python 3.9 has socket.timeout apart from TimeoutError."""
+    return isinstance(exc, (TimeoutError, socket.timeout))
+
+
+def _no_answer(exc, sent: bool, repeatable: bool) -> "_SendFailed":
+    """The error for a request nobody answered in time. It is not sent again:
+    the server may still be at work on it, and asking twice only adds to that."""
+    text = (f"Indigo did not answer within {REPLY_TIMEOUT:.0f} seconds"
+            if getattr(exc, "errno", None) is None else
+            "Indigo could not be reached: the connection timed out")
+    if sent and not repeatable:
+        text += (" (not retried: the call may or may not have run, as it may have already "
+                 "executed; check before repeating it)")
+    return _SendFailed(text)
+
+
 def _modern_version(data):
     """The protocol version a MODERN (2026-07-28) message names in its
     params._meta, or None for a legacy one."""
@@ -379,6 +442,7 @@ def _build_headers(data=None) -> dict:
         "Accept":        "application/json, text/event-stream",
         "Authorization": f"Bearer {BEARER_TOKEN}",
         "Connection":    "keep-alive",
+        PROXY_VERSION_HEADER: PROXY_VERSION,
     }
     version = _modern_version(data) if data is not None else None
     if version is not None:
@@ -397,14 +461,37 @@ def _build_headers(data=None) -> dict:
     return headers
 
 
+def _same_id(one, other) -> bool:
+    """Whether two JSON-RPC ids are the same one. By type as well as value:
+    Python holds 1, 1.0 and true to be equal, and a client does not."""
+    return type(one) is type(other) and one == other
+
+
 def _matching_error(messages, req_id):
     """The JSON-RPC error response in an error body that answers this
     request, or None."""
     for m in messages or []:
-        if (isinstance(m, dict) and m.get("jsonrpc") == "2.0"
-                and isinstance(m.get("error"), dict) and m.get("id") == req_id):
+        if (_is_jsonrpc(m) and isinstance(m.get("error"), dict)
+                and _same_id(m.get("id"), req_id)):
             return m
     return None
+
+
+def _reply_lines(messages, req_id):
+    """The lines to pass to the client for one request: whatever came with the
+    answer (a progress note), and exactly one answer, with the request's own
+    id. None when nothing in the reply answers it."""
+    lines, answered = [], False
+    for m in messages:
+        if "method" not in m:
+            if m.get("id") is None and isinstance(m.get("error"), dict):
+                m = {**m, "id": req_id}     # the server could not tell whose it was
+            if answered or not _same_id(m.get("id"), req_id):
+                continue
+            answered = True
+        # One line each, whatever line breaks the web server's text had.
+        lines.append(json.dumps(m) + "\n")
+    return lines if answered else None
 
 
 def _read_response(resp):
@@ -415,11 +502,7 @@ def _read_response(resp):
     its SSE body fully before sending (it is not a live progressive stream), so
     reading it in one go loses nothing.
 
-    Returns (messages, emit_lines):
-      messages   — list of parsed JSON-RPC dicts (for the caller to inspect,
-                   e.g. to detect a -32600 session error)
-      emit_lines — the newline-terminated strings to write to stdout verbatim if
-                   the caller decides to pass this response straight through
+    Returns the list of parsed JSON-RPC messages, empty for an empty body.
     """
     global session_id
     sid = resp.getheader("Mcp-Session-Id")
@@ -428,7 +511,6 @@ def _read_response(resp):
 
     content_type = resp.getheader("Content-Type", "")
     messages = []
-    emit_lines = []
 
     status = resp.status
 
@@ -438,8 +520,8 @@ def _read_response(resp):
             if done:
                 continue          # keep consuming so the response reaches EOF
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if line.startswith("data: "):
-                payload = line[6:]
+            if line.startswith("data:"):
+                payload = line[5:].strip()
                 if payload == "[DONE]":
                     # Do NOT break. An un-drained response leaves the keep-alive
                     # connection mid-message, so the NEXT getresponse() raises
@@ -449,10 +531,8 @@ def _read_response(resp):
                     done = True
                     continue
                 try:
-                    msg = json.loads(payload)
-                    messages.append(msg)
-                    emit_lines.append(json.dumps(msg) + "\n")
-                except json.JSONDecodeError:
+                    messages.append(json.loads(payload))
+                except (ValueError, RecursionError):
                     pass
         try:
             resp.read()           # belt and braces if the server stopped early
@@ -463,8 +543,8 @@ def _read_response(resp):
         if body_str:
             try:
                 parsed = json.loads(body_str)
-            except json.JSONDecodeError:
-                raise _HttpError(status, body_str[:400])
+            except (ValueError, RecursionError):
+                raise _HttpError(status, body_str)
             # "{}" is how a plugin before 3.3.0 acknowledged a notification —
             # nothing to pass on. (3.3.0 answers 202 with no body, which is the
             # empty case above.) Anything else is checked below: only a
@@ -473,15 +553,14 @@ def _read_response(resp):
             # stream AND leaves the pending request id unanswered.
             if not (isinstance(parsed, dict) and not parsed and status < 400):
                 messages.append(parsed)
-                emit_lines.append(body_str + "\n")
 
-    if status >= 400:
+    if status >= 300:
         raise _HttpError(status, _error_text(messages), messages)
     for m in messages:
         if not _is_jsonrpc(m):
-            raise _HttpError(status, json.dumps(m)[:400])
+            raise _HttpError(status, json.dumps(m))
 
-    return messages, emit_lines
+    return messages
 
 
 def _is_jsonrpc(msg) -> bool:
@@ -499,14 +578,15 @@ def _error_text(messages) -> str:
             return str(err["message"])
         if isinstance(err, str) and err:
             return err
-    return json.dumps(messages[0])[:400] if messages else ""
+    # Whole: _HttpError hides the key and only then cuts, or a part could be left.
+    return json.dumps(messages[0]) if messages else ""
 
 
 def _attempt(body: bytes, headers: dict, method, is_notification: bool,
              repeatable=None):
     """
     Send one JSON-RPC request and read the response, transparently recovering
-    from a stale keep-alive drop. Returns (messages, emit_lines). Raises
+    from a stale keep-alive drop. Returns the reply's messages. Raises
     _SendFailed for a deliberately-not-retried failure, or the underlying
     exception if even the safe retry fails. `repeatable` (from _repeatable)
     says whether the request may be sent twice; a tools/call that may not is
@@ -540,6 +620,11 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool,
         return result
     except (http.client.HTTPException, OSError) as e:
         _drop_connection()
+        if _timed_out(e):
+            raise _no_answer(e, sent, repeatable) from e
+        # Nothing there, or something that is not what it was: Indigo's web
+        # server may have moved since this script started.
+        _refresh_address()
         # Safe to retry only when the request did NOT execute server-side:
         #   not sent                       — the write never completed
         #   RemoteDisconnected on a reused — server closed an idle keep-alive
@@ -582,6 +667,8 @@ def _attempt(body: bytes, headers: dict, method, is_notification: bool,
         raise
     except Exception as e:
         _drop_connection()
+        if _timed_out(e):
+            raise _no_answer(e, sent, repeatable) from e
         if sent and not repeatable:
             raise _may_have_run(method, e, retry=True) from e
         raise
@@ -689,32 +776,77 @@ def _rehandshake() -> bool:
     return True
 
 
-def _emit(emit_lines, is_notification: bool):
-    """Write a passed-through response to stdout (nothing for a notification —
-    MCP forbids responding to one)."""
-    if is_notification:
+# Two threads write to the client: the one that reads its messages (a ping, a
+# line that is not JSON) and the one that waits for Indigo.
+_stdout_lock = threading.Lock()
+
+
+def _write_lines(lines):
+    """Write whole lines to the client, never mixed with another thread's."""
+    with _stdout_lock:
+        for line in lines:
+            sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def _answer(data, messages, method, repeatable: bool):
+    """Pass Indigo's reply to a request on to the client. A request is always
+    answered, once and with its own id, or the client waits for ever."""
+    if not messages:
+        _write_error(data.get("id"), _empty_reply(repeatable))
         return
-    for line in emit_lines:
-        sys.stdout.write(line)
-    sys.stdout.flush()
+    lines = _reply_lines(messages, data.get("id"))
+    if lines is None:
+        text = "Indigo's web server sent something that does not answer this request"
+        if not repeatable:
+            text += (" (the call may or may not have run, as it may have already executed; "
+                     "check before repeating it)")
+        _write_error(data.get("id"), text)
+        return
+    if method == "tools/list":
+        _note_tool_list(data, messages)
+    _write_lines(lines)
 
 
-def _token_on_disk():
-    """The BEARER_TOKEN value written in this file now, or None. Claude Bridge
-    rewrites the line when the key changes; a proxy started earlier still holds
-    the old one in memory. The literal is read as Python reads it at start-up
-    (escaped quotes, backslashes and \\u escapes included), so both reads of
-    the same line give the same key (v1.12)."""
+def _on_disk(*names) -> dict:
+    """The values of those settings as they are written in this file now.
+    Claude Bridge rewrites the lines when the key or the web server's address
+    changes; a script started earlier still holds the old ones in memory. Each
+    is read as Python reads it at start-up (escaped quotes, backslashes and
+    \\u escapes included), so both reads of a line agree. A setting that
+    cannot be read is left out."""
+    found = {}
     try:
         with open(os.path.abspath(__file__), "r", encoding="utf-8") as f:
             for line in f:
-                match = re.match(r'\s*BEARER_TOKEN\s*=\s*("(?:[^"\\\n]|\\.)*")', line)
-                if match:
-                    value = ast.literal_eval(match.group(1))
-                    return value if isinstance(value, str) else None
+                match = re.match(r'(\w+)\s*=\s*("(?:[^"\\\n]|\\.)*"|\d+)', line)
+                if match and match.group(1) in names and match.group(1) not in found:
+                    found[match.group(1)] = ast.literal_eval(match.group(2))
     except Exception:
-        return None
-    return None
+        return {}
+    return found
+
+
+def _token_on_disk():
+    """The access key written in this file now, or None."""
+    value = _on_disk("BEARER_TOKEN").get("BEARER_TOKEN")
+    return value if isinstance(value, str) else None
+
+
+_address_written = (INDIGO_SCHEME, INDIGO_HOST, INDIGO_PORT)    # as this file last had it
+
+
+def _refresh_address() -> bool:
+    """Take a web server address rewritten in this file since it was last read.
+    True when there was one."""
+    global INDIGO_SCHEME, INDIGO_HOST, INDIGO_PORT, _address_written
+    now = _on_disk("INDIGO_SCHEME", "INDIGO_HOST", "INDIGO_PORT")
+    scheme, host, port = (now.get(n) for n in ("INDIGO_SCHEME", "INDIGO_HOST", "INDIGO_PORT"))
+    if (scheme not in ("http", "https") or not isinstance(host, str) or not host
+            or not isinstance(port, int) or (scheme, host, port) == _address_written):
+        return False
+    INDIGO_SCHEME, INDIGO_HOST, INDIGO_PORT = _address_written = (scheme, host, port)
+    return True
 
 
 def _refresh_token() -> bool:
@@ -727,11 +859,21 @@ def _refresh_token() -> bool:
     return False
 
 
+def _connection_error(exc, what: str = "Connection error") -> str:
+    """The text for a request that never reached Indigo."""
+    text = f"{what}: {exc}"
+    if _is_not_listening(exc):
+        text += (f" (nothing answered at {INDIGO_HOST}:{INDIGO_PORT}. Is Indigo running? If its "
+                 f"web server has moved to another address or port, restart this client.)")
+    return text
+
+
 def _with_caveat(error: "_HttpError", method) -> str:
-    """The error text, with a warning that the call may have run when the web
-    server failed (5xx) on a method that is not safe to repeat (U3)."""
+    """The error text, with a warning that the call may have run when a method
+    that is not safe to repeat met a failure in the web server (5xx) or was
+    accepted (2xx) and its reply could not be read."""
     text = str(error)
-    if error.status >= 500 and method not in _IDEMPOTENT_METHODS:
+    if (error.status >= 500 or error.status < 300) and method not in _IDEMPOTENT_METHODS:
         text += " (the call may still have run: check before repeating it)"
     return text
 
@@ -776,12 +918,12 @@ def post_message(data):
 
     try:
         try:
-            messages, emit_lines = _send()
+            messages = _send()
         except _HttpError as e:
             # A 401 is refused before anything runs, so sending again with a
             # key that changed on disk is safe (v1.11).
             if e.status == 401 and _refresh_token():
-                messages, emit_lines = _send()
+                messages = _send()
             else:
                 raise
     except _SendFailed as e:
@@ -800,8 +942,7 @@ def post_message(data):
         if modern and not is_notification:
             answer = _matching_error(e.messages, data.get("id"))
             if answer is not None:
-                sys.stdout.write(json.dumps(answer) + "\n")
-                sys.stdout.flush()
+                _write_lines([json.dumps(answer) + "\n"])
                 return
         # Answered, but not with JSON-RPC. Report it against the request id
         # rather than as a connection fault — the connection was fine.
@@ -810,13 +951,11 @@ def post_message(data):
         return
     except Exception as e:
         if not is_notification:
-            _write_error(data.get("id"), f"Connection error: {e}")
+            _write_error(data.get("id"), _connection_error(e))
         return
 
-    if not is_notification and not emit_lines:
-        # A request must always be answered, or the client waits for ever.
-        _write_error(data.get("id"), _empty_reply(repeatable))
-        return
+    if is_notification:
+        return              # MCP forbids answering one
 
     # Transparent session recovery, as a plugin before 3.3.0 reported it: HTTP
     # 200 with JSON-RPC -32600 "Missing or invalid Mcp-Session-Id". Re-handshake
@@ -827,9 +966,7 @@ def post_message(data):
         _replay(data, body, method)
         return
 
-    if method == "tools/list":
-        _note_tool_list(data, messages)
-    _emit(emit_lines, is_notification)
+    _answer(data, messages, method, repeatable)
 
 
 def _replay(data: dict, body: bytes, method):
@@ -837,7 +974,7 @@ def _replay(data: dict, body: bytes, method):
     Once only: a second session error is reported, not chased."""
     repeatable = _repeatable(method, data, False)
     try:
-        messages, emit_lines = _attempt(body, _build_headers(), method, False, repeatable)
+        messages = _attempt(body, _build_headers(), method, False, repeatable)
     except _SendFailed as e:
         _write_error(data.get("id"), str(e))
         return
@@ -845,24 +982,18 @@ def _replay(data: dict, body: bytes, method):
         _write_error(data.get("id"), _with_caveat(e, method))
         return
     except Exception as e:
-        _write_error(data.get("id"), f"Connection error after re-handshake: {e}")
+        _write_error(data.get("id"), _connection_error(e, "Connection error after re-handshake"))
         return
-    if not emit_lines:
-        _write_error(data.get("id"), _empty_reply(repeatable))
-        return
-    if method == "tools/list":
-        _note_tool_list(data, messages)
-    _emit(emit_lines, False)
+    _answer(data, messages, method, repeatable)
 
 
 def _write_error(req_id, message: str, code: int = -32603):
     err = {
         "jsonrpc": "2.0",
         "id":      req_id,
-        "error":   {"code": code, "message": message},
+        "error":   {"code": code, "message": _hide_key(message)},
     }
-    sys.stdout.write(json.dumps(err) + "\n")
-    sys.stdout.flush()
+    _write_lines([json.dumps(err) + "\n"])
 
 
 def print_headers() -> int:
@@ -877,16 +1008,92 @@ def print_headers() -> int:
     return 0
 
 
-def main():
-    if "--headers" in sys.argv[1:]:
-        sys.exit(print_headers())
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+_NOT_JSON = object()      # stands in the queue for a line that could not be read
+
+
+class _Inbox:
+    """The client's messages, read as they come while the one before is still
+    waiting for Indigo. They are sent on one at a time and in order; reading
+    ahead is what lets a request be cancelled before it is sent, and a ping be
+    answered during a slow call."""
+
+    def __init__(self):
+        self._waiting = deque()
+        self._ready   = threading.Condition()
+        self._closed  = False
+
+    def read_from(self, stream):
+        """Take in every line until the client closes the stream."""
+        try:
+            for line in stream:
+                line = line.strip()
+                if line:
+                    self._take_in(line)
+        finally:
+            with self._ready:
+                self._closed = True
+                self._ready.notify()
+
+    def _take_in(self, line: str):
         try:
             data = json.loads(line)
         except (ValueError, RecursionError):
+            data = _NOT_JSON
+        if isinstance(data, dict):
+            method = data.get("method")
+            if method == "ping" and "id" in data and _modern_version(data) is None:
+                # It asks whether this script is alive, and it is.
+                _write_lines([json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": {}}) + "\n"])
+                return
+            if method == "notifications/cancelled" and self._drop_cancelled(data):
+                return
+        with self._ready:
+            self._waiting.append(data)
+            self._ready.notify()
+
+    def _drop_cancelled(self, cancel: dict) -> bool:
+        """Take the named request out of the queue. False when it is not there:
+        it has been sent already, and Indigo is told of the cancel instead. A
+        cancelled request gets no answer, as MCP has it."""
+        params = cancel.get("params")
+        if not (isinstance(params, dict) and params.get("requestId") is not None):
+            return False
+        with self._ready:
+            for place, data in enumerate(self._waiting):
+                if (isinstance(data, dict) and "id" in data and "method" in data
+                        and data["method"] != "initialize"
+                        and _same_id(data["id"], params["requestId"])):
+                    del self._waiting[place]
+                    return True
+        return False
+
+    def __iter__(self):
+        while True:
+            with self._ready:
+                while not self._waiting and not self._closed:
+                    self._ready.wait()
+                if not self._waiting:
+                    return
+                data = self._waiting.popleft()
+            yield data
+
+
+def main():
+    if "--headers" in sys.argv[1:]:
+        sys.exit(print_headers())
+    if "--version" in sys.argv[1:]:
+        print(PROXY_VERSION)
+        return
+    # UTF-8 whatever the client's own language settings are. A byte that is
+    # not becomes a replacement character rather than the end of the script.
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    inbox = _Inbox()
+    # Read as text: a thread left waiting in a binary read of stdin makes
+    # Python stop with a crash report when the script ends.
+    threading.Thread(target=inbox.read_from, args=(sys.stdin,), daemon=True).start()
+    for data in inbox:
+        if data is _NOT_JSON:
             # Answered, with no id to give (v1.11): a client waiting on the
             # request at least sees why.
             _write_error(None, "Parse error: the line is not valid JSON", code=-32700)

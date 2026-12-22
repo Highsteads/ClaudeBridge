@@ -10,6 +10,45 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.16.0 (2026-12-22)
+
+The last part of the error check: the answer to "what switched it?" now reaches through scripts, webhooks tell you when they can never fire, setting up looks after itself, and every page of the guide has been read against the plugin.
+
+**What switched it?**
+- **The automation behind a script.** Many houses switch lights from Python scripts, and the log then names only the script. Claude Bridge now works out which trigger, schedule or button ran it, from when each was due and from the lines the script writes. In a week of one real house it named the right one in 451 of 661 changes, against 124 before. Where several run the same script and nothing tells them apart it lists them and says so.
+- **What another plugin says it did.** A plugin that writes "turned off Porch Lamp" or "Porch Lamp -> 30%" in the log is now named as the cause. One that only passes on the news, such as a notification, is not. A plugin that runs your scripts is named together with the script that wrote the line.
+- **Only looking is not a cause.** A script, or a piece of code Claude Bridge ran, that reads a device and never switches it is no longer blamed.
+- **`who_controls` sees more.** All Off and All Lights steps, tiles on control pages and buttons that work through a script are listed, and one automation is never counted twice.
+- **`find_automation_references`** says when an id does not exist at all, and now searches the settings of other devices and plugins, and the text on control pages.
+- **Schedules in words.** `list_schedules` and `get_automation` say "at sunset, on weekdays" with the days and dates, and a condition shows what its device or variable holds now.
+
+**Webhooks**
+- **One that can never fire is refused**, and the reply names the states the device does have. Those you have already saved are checked as well: `webhook_list`, the menu item that prints them and the start of the plugin say which cannot fire as things are, and why.
+- **A name that turns private is waited for.** While the internet is down a router may answer for every name with its own address. The message is now held until the name is right again, also when the plugin has restarted since the webhook was made.
+- **The allow-list is checked as you save it.** An entry with `https://`, a port or a path in it never matched anything, and Configure now says what to write.
+- **A webhook on any change** is now sent for a rename and for a device's error state as well.
+- **Clear All Event Webhook Subscriptions asks first.**
+- **The example receiver** answers only when it has dealt with a message, so nothing is lost while Pushover cannot be reached. If you run a copy of it, take the new one.
+- **Claude Events.** `fire_indigo_event` names each trigger it asked to run and any that failed (`triggers_matched`, `triggers_asked` and `triggers_failed`, in place of `triggers_fired`). Before Indigo 2025.1 a trigger cannot be told which event was sent, so with more than one Claude Event trigger switched on nothing is run, and the reply says so.
+
+**Setting up**
+- **Restart each Claude client once after this update.** `indigo_mcp_proxy.py`, the small program that joins Claude to Indigo, now carries a version, and `server_info` and the health page name any client still running an old copy, with the step that cures it. A copy you put on another Mac has to be copied again.
+- **`scopes.json` that goes missing** no longer gives every key full access at the next start. Keys can only read until the file is back, or until you choose the new menu item, Stop Using scopes.json.
+- **The example key from the guide is an error in the Event Log.** If your `secrets.json` still holds it, anyone who has read the guide knows it. A Claude that signs in with it already goes on working, and no new one is set up with it. Step 3 of Getting started shows how to make your own.
+- **Your own `.mcp.json` is left as you had it.** Take Claude Bridge's entry out and it stays out. If the whole file has gone, as on a new Mac, the entry is put in again. If you had taken it out before this update it comes back once, at the first start.
+- **A quieter start.** Fewer lines in the Event Log when all is well.
+
+**Smaller things**
+- **A delete says whether it was seen to happen.** `confirmed` is false when Indigo still lists the thing a second later, or when Claude Bridge could not look. The first used to be reported as a failure, though Indigo may only be slow.
+- **Unused variables.** `audit` no longer lists one that a message, another variable's value, or a device's or plugin's settings names.
+- **`control_pages`** gives a button's level as `brightness_percent`, as `get_automation` does.
+- **The guide** was read against the plugin page by page, and says what each Mac needs before Claude can reach Indigo.
+
+**Plugins that give Claude tools**
+- A tool whose arguments hold a rule that nothing could meet is left out, and the Event Log names it and says why. Before, it was offered and every call to it failed. The plugin's other tools are offered as usual.
+
+There are 74 tools: 33 read, 20 write, 21 admin.
+
 ### 3.15.0 (2026-12-22)
 The third part of the error check, and the first new features to come out of it. The rule for commands is now the same everywhere: the reply says what was asked, what the thing read before and after, and whether it was seen to change.
 
@@ -117,7 +156,7 @@ The first part of a full error check: the faults that could do harm in a house, 
 - **A setting that cannot be read is named.** If `IndigoSecrets.py` works out a password when it runs, Claude Bridge cannot know the result, and the event log says once which setting that is.
 
 **Webhooks**
-- **A message survives an outage.** One that could not be delivered was dropped after a few seconds, and a receiver that was away for a while was switched off for good. It is now held and tried again for up to a day, and the webhook comes back by itself within a quarter of an hour, or at the next message. `webhook_list` says in words how each one is doing.
+- **A message survives an outage.** One that could not be delivered was dropped after a few seconds, and a receiver that was away for a while was switched off for good. It is now held and tried again for up to a day, and the webhook comes back by itself within a quarter of an hour, or at the next message. A plugin restart loses what is waiting, and the Event Log says how many. `webhook_list` says in words how each one is doing.
 
 **Setting up**
 - **Claude Code is given this Mac's own address.** With a Reflector set up, the connection was written with the Reflector's address, so Claude went out over the internet to reach the Mac it was running on. An entry you have pointed somewhere else yourself is left alone.

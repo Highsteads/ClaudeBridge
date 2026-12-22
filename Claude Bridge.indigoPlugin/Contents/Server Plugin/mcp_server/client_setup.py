@@ -51,14 +51,17 @@ import os
 import re
 import shlex
 import socket
+import unicodedata
 from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .common.web_address import host_of, is_reflector_host
+from .security.scope_manager import is_placeholder_key
 
 SERVER_KEY = "indigo-mcp"
 PROXY_NAME = "indigo_mcp_proxy.py"
+GUIDE_URL  = "https://highsteads.github.io/ClaudeBridge/getting-started.html"
 MCP_PATH   = "/message/com.clives.indigoplugin.claudebridge/mcp/"
 
 # How Claude Code reaches the plugin: through the proxy script (every Claude
@@ -80,6 +83,19 @@ _TARGET_LINES = {
     "INDIGO_HOST":   re.compile(r'^(INDIGO_HOST\s*=\s*)"[^"\n]*"', re.MULTILINE),
     "INDIGO_PORT":   re.compile(r'^(INDIGO_PORT\s*=\s*)\d+', re.MULTILINE),
 }
+
+
+_VERSION_LINE = re.compile(r'^(PROXY_VERSION\s*=\s*)"[^"\n]*"', re.MULTILINE)
+
+
+def _patch_version(text: str, version: str, logger) -> str:
+    """The proxy source with the version of the plugin that writes it. The copy
+    sends it with every request, so an old one can be named (common/proxy_seen)."""
+    new_text, count = _VERSION_LINE.subn(lambda m: m.group(1) + json.dumps(str(version)), text)
+    if not count:
+        logger.warning("\t⚠️  PROXY_VERSION line not found in the bundled MCP proxy — "
+                       "it cannot say which version it is")
+    return new_text
 
 
 def _is_loopback(host: str) -> bool:
@@ -169,28 +185,100 @@ def scripts_dir_for(install_folder) -> Path:
 KEYS_OFF_MARKER = "do-not-use-api-keys"
 
 
-def read_iws_token(install_folder, logger) -> Optional[str]:
+def _keys_in(data) -> List[Tuple[int, str]]:
+    """(its place in the list, the key) for each piece of text in secrets.json.
+    The place counts every entry, so the number is the one its owner sees."""
+    return [(place, entry.strip()) for place, entry in enumerate(data, start=1)
+            if isinstance(entry, str) and entry.strip()]
+
+
+def read_iws_token(install_folder, logger, refused: Optional[list] = None) -> Optional[str]:
     """The first access key in Indigo's Preferences/secrets.json.
 
     "" when there is none, None when the file is there but could not be read,
     and KEYS_OFF_MARKER when that marker is all the list holds, which means
     Indigo accepts no key at all. The shape is checked before anything in it is
-    trusted, so junk falls through to the IndigoSecrets.py key rather than
-    being written into the proxy."""
+    trusted: a file that is not a list counts as one that could not be read. A
+    key that cannot be used is passed over, and said; its place goes in
+    `refused`. An example key further down the list is said as well: Indigo
+    accepts every key in it."""
     secrets_path = Path(install_folder) / "Preferences" / "secrets.json"
     if not secrets_path.exists():
         return ""
     try:
         data = json.loads(secrets_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        logger.warning(f"\tIWS secrets.json read failed: {exc}")
+    except OSError as exc:
+        logger.warning(f"\tIndigo's secrets.json could not be read: {exc.strerror} "
+                       f"({secrets_path})")
         return None
-    entries = [e.strip() for e in data if isinstance(e, str) and e.strip()] \
-        if isinstance(data, list) else []
-    keys = [e for e in entries if e != KEYS_OFF_MARKER]
-    if keys:
-        return keys[0]
-    return KEYS_OFF_MARKER if entries else ""
+    except ValueError:
+        # Not the error's own text: it can quote the file, which holds keys.
+        logger.warning(f"\tIndigo's secrets.json is not valid JSON ({secrets_path}). "
+                       f"{SECRETS_SHAPE}")
+        return None
+    if not isinstance(data, list):
+        logger.warning(f"\tIndigo's secrets.json is not a list of keys ({secrets_path}). "
+                       f"{SECRETS_SHAPE}")
+        return None
+    entries = _keys_in(data)
+    if entries and all(e == KEYS_OFF_MARKER for _, e in entries):
+        return KEYS_OFF_MARKER
+    found = ""
+    for place, entry in entries:
+        if entry == KEYS_OFF_MARKER or (found and not _is_published(entry)):
+            continue
+        if usable_key(entry, _KEY_AT.format(place), logger):
+            found = entry
+        elif refused is not None:
+            refused.append(place)
+    return found
+
+
+def warn_of_example_keys(install_folder, logger) -> None:
+    """Say so when Indigo's secrets.json holds a published example key, on a
+    Mac whose owner sets Claude Code up by hand: Indigo accepts it there too.
+    Nothing else about the file is Claude Bridge's business then."""
+    path = Path(install_folder) / "Preferences" / "secrets.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return
+    for place, entry in _keys_in(data) if isinstance(data, list) else []:
+        if _is_published(entry):
+            usable_key(entry, _KEY_AT.format(place), logger)
+
+
+_KEY_AT = "Key {} in Indigo's secrets.json"
+
+
+SECRETS_SHAPE = 'It should hold a list with a key in it, like ["REPLACE_WITH_A_LONG_RANDOM_KEY"].'
+
+# Printed in this guide as an example key until 3.15.0, so anyone may know it.
+_PUBLISHED_KEYS = frozenset({"a-long-random-phrase-of-your-own"})
+
+
+def _is_published(key: str) -> bool:
+    return is_placeholder_key(key) or key in _PUBLISHED_KEYS
+
+
+def usable_key(key: str, where: str, logger) -> bool:
+    """Whether a key can go into the proxy. One that cannot is an ERROR that
+    says where it is and never what it is."""
+    if _is_published(key):
+        logger.error(
+            f"[Config] {where} is an example from the guide or a starter file, not a key of "
+            f"your own. Indigo's web server accepts it all the same, from anyone who has read "
+            f"the example: take it out, put a random key in its place and restart the Indigo "
+            f"Server. Step 3 of {GUIDE_URL} shows how. Until then a Claude that signs in with it "
+            f"already goes on doing so, and Claude Bridge sets no new one up with it.")
+        return False
+    if any(unicodedata.category(ch) == "Cc" for ch in key):
+        logger.error(
+            f"[Config] {where} has a line break or another control character inside it, which "
+            f"cannot be sent to a web server, so Claude cannot sign in with it. Take the "
+            f"character out and restart the plugin.")
+        return False
+    return True
 
 
 def _patch_source(text: str, token: str, logger) -> Optional[str]:
@@ -251,10 +339,11 @@ def patch_bearer_token(proxy_path: Path, token: str, logger) -> bool:
 PLACEHOLDER_TOKEN = "REPLACE_AT_INSTALL"
 
 
-def _deployed_token(dest_proxy: Path) -> str:
+def _deployed_token(dest_proxy: Path, example_too: bool = False) -> str:
     """The real access key already in a deployed proxy, or "" if there is no
     file, no token line, or only the placeholder (or Indigo's keys-off marker,
-    which an earlier version could write there)."""
+    which an earlier version could write there). An example key counts only
+    with example_too: it works while it stands in secrets.json."""
     try:
         match = _TOKEN_LINE.search(Path(dest_proxy).read_text(encoding="utf-8"))
         if not match:
@@ -262,8 +351,10 @@ def _deployed_token(dest_proxy: Path) -> str:
         token = json.loads(match.group(0)[len(match.group(1)):])
     except (OSError, ValueError, UnicodeDecodeError):
         return ""
-    if not isinstance(token, str) or not token.strip() \
-            or token in (PLACEHOLDER_TOKEN, KEYS_OFF_MARKER):
+    token = token.strip() if isinstance(token, str) else ""
+    if (not token or token in (KEYS_OFF_MARKER, PLACEHOLDER_TOKEN)
+            or (_is_published(token) and not example_too)
+            or any(unicodedata.category(ch) == "Cc" for ch in token)):
         return ""
     return token
 
@@ -280,7 +371,8 @@ def _same_private_file(path: Path, text: str) -> bool:
 
 
 def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
-                 web_server_url: Optional[str] = None) -> Optional[bool]:
+                 web_server_url: Optional[str] = None,
+                 plugin_version: str = "") -> Optional[bool]:
     """Copy the bundled proxy into Indigo's Scripts folder and patch the token
     and the web server's address.
 
@@ -291,11 +383,12 @@ def deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     ``web_server_url`` (web_address.local_web_server_url()), falling back to
     http://localhost:8176."""
     return _deploy_proxy(bundle_dir, install_folder, fallback_token, logger,
-                         web_server_url)[0]
+                         web_server_url, plugin_version)[0]
 
 
 def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
-                  web_server_url: Optional[str] = None) -> Tuple[Optional[bool], bool]:
+                  web_server_url: Optional[str] = None,
+                  plugin_version: str = "") -> Tuple[Optional[bool], bool]:
     """deploy_proxy's work. Returns (carries a token, the file changed)."""
     bundle_proxy = Path(bundle_dir) / PROXY_NAME
     if not bundle_proxy.exists():
@@ -307,10 +400,17 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     source = bundle_proxy.read_text(encoding="utf-8")
     target = web_server_target(web_server_url)
     source = _patch_target(source, target, logger)
+    if plugin_version:
+        source = _patch_version(source, plugin_version, logger)
     if target != DEFAULT_TARGET:
         logger.debug(f"\tMCP proxy points at {target[0]}://{target[1]}:{target[2]}")
 
-    token = read_iws_token(install_folder, logger)
+    fallback_token = str(fallback_token or "").strip()
+    if fallback_token and not usable_key(
+            fallback_token, "CLAUDEBRIDGE_BEARER_TOKEN in IndigoSecrets.py", logger):
+        fallback_token = ""
+    refused: list = []
+    token = read_iws_token(install_folder, logger, refused)
     keys_off = token == KEYS_OFF_MARKER
     unreadable = token is None
     kept = ""
@@ -321,14 +421,15 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
     elif unreadable:
         # The key already in the proxy came from this file, so it is a better
         # guess than IndigoSecrets.py's, which may be a different or older one.
-        kept = _deployed_token(dest_proxy)
+        kept = _deployed_token(dest_proxy, example_too=True)
         token = kept or fallback_token or ""
     elif not token:
         token = fallback_token or ""
     if not token and not keys_off:
         # A start that cannot read a key (secrets.json mid-edit, say) must not
-        # take a working key away from a proxy that already has one.
-        kept = _deployed_token(dest_proxy)
+        # take a working key away from a proxy that already has one, and nor
+        # must one that finds the guide's example: that has had its own ERROR.
+        kept = _deployed_token(dest_proxy, example_too=bool(refused))
         token = kept
     patched = False
     if keys_off:
@@ -337,16 +438,18 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
             "tells Indigo to accept no access key at all, so Claude Code cannot sign in. "
             "Add a key of your own to that list, restart the Indigo Server and Claude "
             "Bridge will use it.")
-    elif not token:
+    elif not token and not refused:
+        # A key that was refused has had its own ERROR, with what to do.
+        secrets_path = Path(install_folder) / "Preferences" / "secrets.json"
+        example = '["REPLACE_WITH_A_LONG_RANDOM_KEY"]'
+        todo = (f"{secrets_path} is there but gives no key. Put {example} in it"
+                if secrets_path.exists() else
+                f"Make a plain text file at {secrets_path} with one line in it, {example}")
         logger.error(
-            "[Config] No bearer token available to patch into the MCP proxy. "
-            "Indigo IWS Preferences/secrets.json is empty AND "
-            "CLAUDEBRIDGE_BEARER_TOKEN is not set in IndigoSecrets.py. "
-            "Claude Code will not be able to authenticate. "
-            "Generate an IWS bearer token in Indigo (Server -> Web Server -> "
-            "Manage Authentication) or add CLAUDEBRIDGE_BEARER_TOKEN to "
-            "/Library/Application Support/Perceptive Automation/IndigoSecrets.py."
-        )
+            f"[Config] No bearer token available: Claude cannot sign in to Indigo until there "
+            f"is an access key. {todo}, with a random key of your own in place of those words, "
+            f"and restart the Indigo Server. Step 3 of {GUIDE_URL} shows how to make a key, and "
+            f"the other way, with a key from your Indigo account.")
     if token:
         new_source = _patch_source(source, token, logger)
         if new_source is not None:
@@ -355,7 +458,7 @@ def _deploy_proxy(bundle_dir, install_folder, fallback_token: str, logger,
             # The bundle's token line is missing: keep the working proxy
             # rather than replace it with one that cannot authenticate.
             return True, False
-    if kept and patched:
+    if kept and patched and not refused:
         why = ("Indigo's secrets.json could not be read" if unreadable else
                "No access key could be read from Indigo's secrets.json or IndigoSecrets.py")
         logger.error(
@@ -404,7 +507,7 @@ def mcp_entry(proxy_path: Path, transport: str = TRANSPORT_SCRIPT,
     if normalise_transport(transport) == TRANSPORT_HTTP:
         scheme, host, port = web_server_target(web_server_url)
         if scheme == "https":
-            # Claude Code checks the certificate itself, and Indigo's names
+            # Claude Code checks the certificate itself, and Indigo's most likely names
             # the Mac's network name, never "localhost": keep the URL's host.
             try:
                 host = urlsplit(str(web_server_url or "")).hostname or host
@@ -479,33 +582,155 @@ def points_elsewhere(existing, web_server_url: Optional[str] = None,
     return not is_this_machine(host)
 
 
+class Once:
+    """Whether the plugin has put its entry in a file, kept by `keep(done, told)`
+    where a restart does not lose it. An entry that has gone since from a file
+    that is otherwise in order was taken out on purpose, and stays out. `told`
+    is whether its owner has been told so."""
+
+    def __init__(self, was_done: bool = False, keep=None, told: bool = False):
+        self.was_done, self.told = bool(was_done), bool(told)
+        self._keep = keep
+
+    def _set(self, done: bool, told: bool) -> None:
+        if (done, told) != (self.was_done, self.told):
+            self.was_done, self.told = done, told
+            if self._keep is not None:
+                self._keep(done, told)
+
+    def note(self) -> None:
+        """The entry is there."""
+        self._set(True, False)
+
+    def forget(self) -> None:
+        """What was put in is lost with the file, so put it in again."""
+        self._set(False, False)
+
+    def first_telling(self) -> bool:
+        """True the first time since the entry went."""
+        first = not self.told
+        self._set(self.was_done, True)
+        return first
+
+
+def _load_dotfile(path: Path, shown: str, field: str, kind: type, logger,
+                  once: Once) -> Optional[dict]:
+    """One of Claude Code's settings files as a dict whose `field`, if it has
+    one, is of `kind`. {} when there is no file. None, after a warning that
+    says what was expected, for a file that is anything else: it is somebody's
+    own, so it is never replaced on a guess. With no file, or one that holds
+    nothing of use, our entry was not taken out: it went with the rest (or this
+    is a new Mac), so `once` forgets it and it is put in when there is a file."""
+    expected = (f'{{"{field}": {{}}}}' if kind is dict else f'{{"{field}": []}}')
+    try:
+        if not path.exists():
+            once.forget()
+            return {}
+        text = path.read_text(encoding="utf-8-sig")
+        if not text.strip():
+            problem = "it is empty"
+        else:
+            data = json.loads(text)
+            if isinstance(data, dict) and isinstance(data.get(field, kind()), kind):
+                return data
+            problem = (f'its "{field}" is not {"an object" if kind is dict else "a list"}'
+                       if isinstance(data, dict) else "it does not hold a JSON object")
+    except (ValueError, RecursionError) as exc:
+        line = f" (see line {exc.lineno})" if isinstance(exc, json.JSONDecodeError) else ""
+        problem = f"it is not valid JSON{line}"
+    except OSError as exc:
+        problem = f"it could not be read ({exc.strerror})"
+        expected = ""
+    if expected:
+        once.forget()           # the file could be read, and our entry is not in it
+    logger.warning(
+        f"\t⚠️  Could not update {shown}: {problem}, so it is left as it is and Claude Code is "
+        f"not set up there."
+        + (f" Claude Code expects something like {expected}. Put the file right, or delete it "
+           f"if you do not need it, and reload the plugin." if expected else
+           " Fix that and reload the plugin."))
+    return None
+
+
+# The fields of an entry that belong to one way of connecting and mean nothing,
+# or the wrong thing, in the other. Every other field is the owner's to keep.
+_SCRIPT_FIELDS = ("command", "args")
+_HTTP_FIELDS   = ("url", "headersHelper")
+
+
+def _own_command(existing: dict, proxy_path: Path) -> Optional[dict]:
+    """The owner's own command and args when they still run our proxy script (a
+    python3 of their choosing, an option before the script), with the script's
+    path brought up to date. None when they do not."""
+    command, args = existing.get("command"), existing.get("args")
+    if not (isinstance(command, str) and command and isinstance(args, list)
+            and any(os.path.basename(str(a)) == PROXY_NAME for a in args)):
+        return None
+    return {"command": command,
+            "args": [str(proxy_path) if os.path.basename(str(a)) == PROXY_NAME else a
+                     for a in args]}
+
+
+def merged_entry(existing, entry: dict, proxy_path: Path) -> dict:
+    """The entry to write over the one that is there: ours in the fields that
+    are ours, and whatever else its owner has added (env, a timeout) kept."""
+    if not isinstance(existing, dict):
+        return dict(entry)
+    over_http = "url" in entry
+    dropped = _SCRIPT_FIELDS if over_http else _HTTP_FIELDS
+    merged = {k: v for k, v in existing.items() if k not in dropped}
+    if not over_http:
+        if merged.get("type") != "stdio":
+            merged.pop("type", None)
+        return {**merged, **(_own_command(existing, proxy_path) or entry)}
+    merged.update(entry)
+    helper = str(existing.get("headersHelper") or "")
+    if str(proxy_path) in helper and "--headers" in helper:
+        merged["headersHelper"] = existing["headersHelper"]
+    return merged
+
+
 def update_mcp_json(home, proxy_path: Path, logger, entry: Optional[dict] = None,
                     web_server_url: Optional[str] = None,
-                    reflector_url: Optional[str] = None) -> bool:
+                    reflector_url: Optional[str] = None,
+                    once: Optional[Once] = None) -> str:
     """Point the indigo-mcp entry in ~/.mcp.json at the deployed proxy, or at
-    the web server over HTTP. True when the file changed; other servers in it
-    are left alone, and so is an indigo-mcp entry its owner has pointed
-    somewhere else."""
+    the web server over HTTP. "added" or "updated" when the file changed, else
+    "". Other servers in it are left alone, and so are the fields the owner
+    has added to ours, an entry they have pointed somewhere else, and one they
+    have taken out (`once`)."""
     mcp_json_path = Path(home) / ".mcp.json"
     if entry is None:
         entry = mcp_entry(proxy_path)
+    once = once or Once()
+    data = _load_dotfile(mcp_json_path, "~/.mcp.json", "mcpServers", dict, logger, once)
+    if data is None:
+        return ""
     try:
-        data = (json.loads(mcp_json_path.read_text(encoding="utf-8"))
-                if mcp_json_path.exists() else {})
         existing = data.get("mcpServers", {}).get(SERVER_KEY)
-        if existing == entry:
-            return False
+        if existing is None and once.was_done:
+            say = logger.info if once.first_telling() else logger.debug
+            say(f"\tThe {SERVER_KEY} entry has been taken out of ~/.mcp.json, so Claude Bridge "
+                f"leaves it out. To have it back, untick Auto-configure Claude Code under "
+                f"Configure and save, then tick it and save again.")
+            return ""
         if points_elsewhere(existing, web_server_url, reflector_url):
-            logger.info(f"\tThe {SERVER_KEY} entry in ~/.mcp.json goes somewhere of your own "
+            logger.debug(f"\tThe {SERVER_KEY} entry in ~/.mcp.json goes somewhere of your own "
                         f"choosing, so it is left as it is. To have the plugin look after it, "
-                        f"take the entry out and reload the plugin.")
-            return False
-        data.setdefault("mcpServers", {})[SERVER_KEY] = entry
+                        f"untick Auto-configure Claude Code under Configure and save, take the "
+                        f"entry out, then tick the box and save again.")
+            return ""
+        wanted = merged_entry(existing, entry, proxy_path)
+        if existing == wanted:
+            once.note()
+            return ""
+        data.setdefault("mcpServers", {})[SERVER_KEY] = wanted
         write_keeping_mode(mcp_json_path, json.dumps(data, indent=2) + "\n")
-        return True
+        once.note()
+        return "added" if existing is None else "updated"
     except Exception as exc:
         logger.warning(f"\t⚠️  Could not update ~/.mcp.json: {exc}")
-        return False
+        return ""
 
 
 SETTINGS_MARKER = "claude-settings-entry-added"
@@ -519,35 +744,47 @@ def update_claude_settings(home, logger, marker: Optional[Path] = None) -> bool:
     the next start. True when the file changed; every other setting is left
     as it was."""
     settings_path = Path(home) / ".claude" / "settings.json"
+    once = _once_by_marker(marker)
+    data = _load_dotfile(settings_path, "~/.claude/settings.json", "enabledMcpjsonServers",
+                         list, logger, once)
+    if data is None:
+        return False
     try:
-        data = (json.loads(settings_path.read_text(encoding="utf-8"))
-                if settings_path.exists() else {})
         enabled = data.get("enabledMcpjsonServers", [])
         if SERVER_KEY in enabled:
-            _touch(marker)
+            once.note()
             return False
-        if marker is not None and Path(marker).exists():
+        if once.was_done:
             logger.debug(f"\t{SERVER_KEY} was taken out of enabledMcpjsonServers; left out")
             return False
         enabled.append(SERVER_KEY)
         data["enabledMcpjsonServers"] = enabled
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         write_keeping_mode(settings_path, json.dumps(data, indent=2) + "\n")
-        _touch(marker)
+        once.note()
         return True
     except Exception as exc:
         logger.warning(f"\t⚠️  Could not update ~/.claude/settings.json: {exc}")
         return False
 
 
-def _touch(marker: Optional[Path]) -> None:
+def _once_by_marker(marker: Optional[Path]) -> Once:
+    """A Once kept as an empty file that is there when the entry was put in."""
     if marker is None:
-        return
-    try:
-        Path(marker).parent.mkdir(parents=True, exist_ok=True)
-        Path(marker).touch()
-    except OSError:
-        pass
+        return Once()
+    marker = Path(marker)
+
+    def _keep(done: bool, _told: bool) -> None:
+        try:
+            if done:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+            else:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return Once(marker.exists(), _keep)
 
 
 def settings_marker_for(install_folder) -> Path:
@@ -560,31 +797,55 @@ def setup_claude_code_integration(logger, *, bundle_dir, install_folder, home,
                                   fallback_token: str = "",
                                   web_server_url: Optional[str] = None,
                                   transport: str = TRANSPORT_SCRIPT,
-                                  reflector_url: Optional[str] = None) -> List[str]:
+                                  reflector_url: Optional[str] = None,
+                                  plugin_version: str = "",
+                                  mcp_json_once: Optional[Once] = None,
+                                  start_afresh: bool = False) -> List[str]:
     """Everything Claude Code needs to connect, with no Terminal steps: the
     proxy in Indigo's Scripts folder with the token and the web server's
-    address in it, and the two dotfile entries. Returns the list of things it
-    changed."""
+    address in it, and the two dotfile entries. Each entry is put in once and
+    a removal is respected (a file that has gone altogether is not one), unless `start_afresh` (the owner has just turned
+    the setting back on). Returns the list of things it changed."""
     changed = []
+    done = []           # the same, in words for the log
+    marker = settings_marker_for(install_folder)
+    if start_afresh:
+        if mcp_json_once is not None:
+            mcp_json_once.forget()
+        _once_by_marker(marker).forget()
     # Only claim the proxy was configured when the token actually went in -
     # reporting success on the no-token and patch-failed paths is how a broken
     # deployment looks healthy.
     patched, proxy_changed = _deploy_proxy(bundle_dir, install_folder, fallback_token,
-                                           logger, web_server_url=web_server_url)
+                                           logger, web_server_url=web_server_url,
+                                           plugin_version=plugin_version)
     if patched and proxy_changed:
         changed.append("proxy script")
+        done.append("the go-between script written")
     # The proxy is deployed for either transport: over HTTP it is what hands
     # Claude Code the access key.
     proxy_path = scripts_dir_for(install_folder) / PROXY_NAME
     entry = mcp_entry(proxy_path, transport, web_server_url)
-    if update_mcp_json(home, proxy_path, logger, entry, web_server_url, reflector_url):
+    outcome = update_mcp_json(home, proxy_path, logger, entry, web_server_url, reflector_url,
+                              once=mcp_json_once)
+    if outcome:
         changed.append("~/.mcp.json")
-    if update_claude_settings(home, logger, marker=settings_marker_for(install_folder)):
+        done.append(f"entry {outcome} in ~/.mcp.json")
+        if (normalise_transport(transport) == TRANSPORT_HTTP
+                and web_server_target(web_server_url)[:2] == ("https", "localhost")):
+            logger.warning(
+                "\t⚠️  Claude Code is set to connect straight to Indigo over https. It checks the "
+                "web server's certificate itself, and refuses one this Mac does not trust, which "
+                "Indigo's own may be. If indigo-mcp shows as failed, choose 'Through the "
+                "go-between script' under Configure > Connect Claude Code.")
+    if update_claude_settings(home, logger, marker=marker):
         changed.append("~/.claude/settings.json")
+        done.append("entry added in ~/.claude/settings.json")
 
     if changed:
-        logger.info(f"\t✅ Claude Code integration configured: {', '.join(changed)}")
-        logger.info("\t   Restart Claude Code to activate the indigo-mcp tools")
+        logger.info(f"\t✅ Claude Code integration configured: {', '.join(done)}. Restart Claude "
+                    f"Code to use it. The Claude desktop app needs one entry added by hand: "
+                    f"{GUIDE_URL}#using-the-claude-desktop-app-instead")
     else:
         logger.debug("\tClaude Code integration already up to date")
     return changed

@@ -27,8 +27,10 @@ the queue and delivers each event with this discipline:
     turns, so one receiver that does not answer costs the others one attempt.
   * PASSING FAULTS ARE RETRIED, REFUSALS ARE NOT. No name lookup, no
     connection, a timeout, a certificate that does not verify, 408, 429 and 5xx
-    may clear by themselves. Another 4xx, a redirect or an address the firewall
-    blocks will not, and a blocked address is never tried again. A message that
+    may clear by themselves. So may a name that led to a public address before
+    and now leads to a blocked one, as a router's outage page answers: nothing
+    is sent there. Another 4xx, a redirect or any other address the firewall
+    blocks will not, and such an address is never tried again. A message that
     never got there is kept for a day; one the receiver may have acted on (no
     answer, or a 500) is sent a few times and then let go.
   * A FAULT OF ONE MESSAGE OR OF OURS IS NOT THE RECEIVER'S. A message that is
@@ -68,10 +70,11 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence
 from urllib.parse import urlsplit
 
 from ..common.json_encoder import finite_only
-from ..security.egress_guard import (EgressDenied, EgressUnresolved, display_url, scrub_url,
-                                     vet_url)
+from ..security.egress_guard import (EgressDenied, EgressMoved, EgressUnresolved, display_url,
+                                     normal_host, scrub_url, vet_url)
 from .blanking import blank
 from .delivery_line import DeliveryLine, Message
+from .subscription_model import MAX_MAX_BODY_BYTES
 
 # How much of a receiver's response body to read before hanging up. Only the
 # status code matters to us, so this is purely about not letting a receiver
@@ -81,6 +84,9 @@ _RESPONSE_READ_CAP = 64 * 1024
 # Dropped events (queue full, rate cap) are reported once when dropping starts,
 # then at most once a minute with a count, never once per event.
 _DROP_REPORT_SECONDS = 60
+
+# How much is sent before the time left is looked at again: one TLS record.
+_SEND_PIECE = 16 * 1024
 
 # How long the rest of a reply is listened to once its status is known.
 _DRAIN_SECONDS = 1.0
@@ -164,8 +170,12 @@ class _TimedSocket:
         self._time_left = time_left
 
     def sendall(self, data) -> None:
-        self._sock.settimeout(self._time_left())
-        self._sock.sendall(data)
+        # A piece at a time: over TLS sendall gives each record it writes the
+        # whole timeout, so a receiver that reads slowly was never late.
+        view = memoryview(data)
+        for start in range(0, len(view), _SEND_PIECE):
+            self._sock.settimeout(self._time_left())
+            self._sock.sendall(view[start:start + _SEND_PIECE])
 
     def makefile(self, *_args, **_kwargs):
         return io.BufferedReader(_TimedReader(self._sock, self._time_left))
@@ -181,7 +191,7 @@ def host_header(url: str) -> str:
     and some receivers and proxies route on the exact string. The port is named
     only when it is not the scheme's default."""
     p = urlsplit(url)
-    host = p.hostname or ""
+    host = normal_host(p.hostname or "")
     out = f"[{host}]" if ":" in host else host
     if p.port and p.port != (443 if p.scheme == "https" else 80):
         out += f":{p.port}"
@@ -451,7 +461,7 @@ class WebhookDispatcher:
                                       f"being let go", dropped=count)
 
     def _rate_ok(self) -> bool:
-        now = self._wall()
+        now = self._clock()           # not the time of day: that can be put back
         with self._rate_lock:
             self._recent = [t for t in self._recent if now - t < 86400]
             if len(self._recent) >= self._per_day:
@@ -463,7 +473,7 @@ class WebhookDispatcher:
 
     def _rate_room_in(self) -> float:
         """Seconds until the rate cap has room, a minute at most."""
-        now = self._wall()
+        now = self._clock()
         with self._rate_lock:
             waits = [0.5]
             for cap, window in ((self._per_minute, 60), (self._per_day, 86400)):
@@ -497,7 +507,7 @@ class WebhookDispatcher:
             line.finished_with(message, now)
             if outcome.kind == UNSENDABLE:
                 error = scrub_url(outcome.error, sub.webhook_url)
-                sub.record_dropped(error)
+                sub.record_unsendable(error)
                 self._report_drop(f"unsendable {sub.subscription_id}",
                                   f"Webhook '{self._name(sub)}': a message was not sent, because "
                                   f"of a fault that trying again cannot mend: {error}")
@@ -568,7 +578,9 @@ class WebhookDispatcher:
         # 1. SEND-TIME firewall re-check (rebinding defence), before every attempt.
         try:
             allowlist = self._allowlist_provider()
-            vetted = vet_url(sub.webhook_url, allowlist, resolve=True)
+            vetted = vet_url(sub.webhook_url, allowlist, resolve=True, made_before=True)
+        except EgressMoved as e:
+            return Outcome(PASSING, str(e))
         except EgressUnresolved as e:
             return Outcome(PASSING, f"the receiver's name could not be looked up: {e}")
         except EgressDenied as e:
@@ -584,7 +596,10 @@ class WebhookDispatcher:
             return Outcome(UNCHECKED, f"it could not be checked for credentials "
                                       f"({type(e).__name__})", own=True)
         if len(body) > sub.max_body_bytes:
-            return Outcome(UNSENDABLE, f"payload {len(body)}B exceeds cap {sub.max_body_bytes}B")
+            return Outcome(UNSENDABLE, f"it is {len(body):,} bytes and the limit is "
+                                       f"{sub.max_body_bytes:,}. Delete this one and create it "
+                                       f"again with a larger max_body_bytes (at most "
+                                       f"{MAX_MAX_BODY_BYTES:,})")
 
         # 3. GLOBAL rate cap — checked LAST of the pre-send gates so a token is
         # only spent on a request actually about to go on the wire (a request
@@ -750,7 +765,7 @@ class WebhookDispatcher:
         if isinstance(ips, str):
             ips = [ips]
         p = urlsplit(url)
-        host = p.hostname
+        host = normal_host(p.hostname or "")
         port = p.port or (443 if p.scheme == "https" else 80)
         path = p.path or "/"
         if p.query:

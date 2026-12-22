@@ -159,7 +159,7 @@ class EntityIndexManager:
                 if self.update_interval > 0:
                     self._start_background_updates()
                 self._running = True
-                self.logger.info("\t📊 Entity index: initial warmup complete")
+                self.logger.debug("\t📊 Entity index: initial warmup complete")
             except Exception as exc:
                 self.logger.error(f"\t❌ Entity index warmup failed: {exc}")
                 # Do NOT give up here. Without this, one failed rebuild left

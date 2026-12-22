@@ -115,7 +115,7 @@ def test_oversized_payload_is_dropped_not_sent(capture_server):
                     entity={"id": 3, "name": "Big", "blob": "x" * 5000})
         d.dispatch(sub, big)
         assert not _wait_for(lambda: "body" in captured, timeout=1.0)
-        assert "exceeds cap" in (sub.stats["last_error"] or "")
+        assert "limit is" in (sub.stats["last_error"] or "")
     finally:
         d.stop()
 
@@ -133,7 +133,7 @@ def test_a_dead_first_address_falls_through_to_the_next(capture_server, monkeypa
     import socket
     from mcp_server.webhooks import webhook_dispatcher as wd
     captured, port = capture_server
-    monkeypatch.setattr(wd, "vet_url", lambda url, allow, resolve=True:
+    monkeypatch.setattr(wd, "vet_url", lambda url, allow, resolve=True, made_before=False:
                         _addresses("192.0.2.1", "127.0.0.1"))
     tried = []
     real = socket.create_connection

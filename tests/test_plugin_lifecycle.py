@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from conftest import SERVER_PLUGIN, load_plugin_module
+from mcp_server import runtime_config
 
 _LOG = logging.getLogger("test-plugin-lifecycle")
 
@@ -329,3 +330,155 @@ def test_a_webhook_is_never_about_an_object_it_does_not_name(monkeypatch, asked,
     monkeypatch.setattr(sys.modules["indigo"], "variables", things)
     for kind in ("device", "variable"):
         assert mod.Plugin._webhook_entity(kind, asked) == ({"id": 5} if found else None)
+
+
+# ── A setting is in force from the start, and from the moment it is saved ─────
+
+# Each safety setting, other than as a plugin with nothing saved would have it.
+CHOSEN = {"allow_destructive_delete": True, "confirm_step_enabled": False,
+          "confirm_devices": "111222333"}
+
+
+@pytest.fixture
+def config(monkeypatch):
+    """What the rest of the plugin reads its settings from, empty to begin with."""
+    monkeypatch.setattr(runtime_config, "_config", {})
+    return runtime_config
+
+
+def _saving(p):
+    """A Plugin as it stands when a Configure dialog is closed."""
+    p.indigo_log_handler, p.plugin_file_handler = MagicMock(), MagicMock()
+    p._store_remembered = MagicMock()
+    p._configure_claude_code = MagicMock()
+    p._reconfigure_webhooks = MagicMock()
+    return p
+
+
+@pytest.mark.parametrize("key", sorted(CHOSEN))
+def test_a_setting_is_passed_on_at_start(started, config, key):
+    setattr(started.plugin, key, CHOSEN[key])
+    started.plugin.startup()
+    assert config.get(key) == CHOSEN[key]
+
+
+@pytest.mark.parametrize("key, typed", [("allow_destructive_delete", "true"),
+                                        ("confirm_step_enabled", "false"),
+                                        ("confirm_devices", "111222333")])
+def test_a_setting_is_passed_on_when_saved(config, monkeypatch, key, typed):
+    monkeypatch.setattr(sys.modules["indigo"], "devices", {})
+    p = _saving(_bare(load_plugin_module()))
+    p.closedPrefsConfigUi({key: typed}, False)
+    assert config.get(key) == CHOSEN[key]
+
+
+@pytest.mark.parametrize("key, held", [("allow_destructive_delete", False),
+                                       ("confirm_step_enabled", True),
+                                       ("external_tools_allow_writes", True)])
+def test_a_plugin_with_nothing_saved_is_on_the_safe_side(monkeypatch, key, held):
+    mod = load_plugin_module()
+    monkeypatch.setattr(mod, "install_timestamp_filter", None)
+    monkeypatch.setattr(mod, "install_log_text_filter", lambda *a: None)
+    monkeypatch.setattr(mod.Plugin, "indigo_log_handler", MagicMock(), raising=False)
+    monkeypatch.setattr(mod.Plugin, "plugin_file_handler", MagicMock(), raising=False)
+    monkeypatch.setattr(mod.Plugin, "logger", _LOG, raising=False)
+    p = mod.Plugin("com.clives.indigoplugin.claudebridge", "Claude Bridge", "1", {})
+    assert getattr(p, key) is held
+
+
+@pytest.mark.parametrize("key, typed, held", [("allow_destructive_delete", "false", False),
+                                              ("confirm_step_enabled", "false", False),
+                                              ("external_tools_allow_writes", "false", False)])
+def test_a_box_unticked_and_saved_as_a_word_is_off(config, key, typed, held):
+    p = _saving(_bare(load_plugin_module()))
+    setattr(p, key, not held)
+    p.closedPrefsConfigUi({key: typed}, False)
+    assert getattr(p, key) is held
+
+
+def test_new_limits_reach_the_running_server_at_once(config):
+    from mcp_server.common.tool_cache import ToolCache
+    from mcp_server.security.rate_limiter import RateLimiter
+    p = _saving(_bare(load_plugin_module()))
+    p.mcp_handler = SimpleNamespace(rate_limiter=RateLimiter(logger=_LOG),
+                                    tool_cache=ToolCache(default_ttl=60, logger=_LOG))
+    p.closedPrefsConfigUi({"rate_limit_per_minute": "7", "cache_ttl_seconds": "5"}, False)
+    assert p.mcp_handler.rate_limiter.per_minute == 7
+    assert p.mcp_handler.tool_cache.default_ttl == 5
+
+
+@pytest.mark.parametrize("typed", ["999", "the porch light"])
+def test_a_confirm_list_naming_no_device_is_not_saved(monkeypatch, typed):
+    monkeypatch.setattr(sys.modules["indigo"], "devices", {111: object()})
+    p = _bare(load_plugin_module())
+    ok, _, errors = p.validatePrefsConfigUi({"confirm_devices": typed})[:3]
+    assert ok is False and "confirm_devices" in errors
+
+
+def test_a_confirm_list_typed_by_an_older_version_becomes_a_list(started, config, monkeypatch):
+    monkeypatch.setattr(sys.modules["indigo"], "List", list)
+    started.plugin.pluginPrefs = {"confirm_devices": "111, 222"}
+    started.plugin.startup()
+    assert started.plugin.pluginPrefs["confirm_devices"] == ["111", "222"]
+
+
+def test_start_up_listens_for_action_groups_and_names_where_things_are_kept(
+        started, config, monkeypatch):
+    monkeypatch.setattr(started.mod, "CLAUDEBRIDGE_BEARER_TOKEN", "made-up-token-0123456789")
+    started.plugin.startup()
+    ind = sys.modules["indigo"]
+    ind.actionGroups.subscribeToChanges.assert_called_once()
+    given = started.mod.MCPHandler.call_args.kwargs
+    folder = os.path.join(ind.server.getInstallFolderPath(), "Preferences", "Plugins",
+                          "com.clives.indigoplugin.claudebridge")
+    assert given["scopes_file"] == os.path.join(folder, "scopes.json")
+    assert given["change_log_dir"] == os.path.join(folder, "change-log")
+    assert started.setup.call_args.kwargs["fallback_token"] == "made-up-token-0123456789"
+
+
+def test_stopping_saves_the_webhooks_and_stops_the_server():
+    p = _bare(load_plugin_module())
+    p.webhook_manager, p.mcp_handler = MagicMock(), MagicMock()
+    handler = p.mcp_handler
+    p.shutdown()
+    p.webhook_manager.save.assert_called_once()
+    handler.stop.assert_called_once()
+
+
+@pytest.mark.parametrize("typed, on", [("false", False), ("true", True)])
+def test_the_webhooks_box_is_read_as_saved_and_applied_at_once(monkeypatch, tmp_path, typed, on):
+    monkeypatch.setattr(sys.modules["indigo"], "server", SimpleNamespace(
+        getInstallFolderPath=lambda: str(tmp_path)))
+    p = _saving(_bare(load_plugin_module()))
+    del p._reconfigure_webhooks                     # the real one, this time
+    p.webhook_dispatcher, p.webhook_manager = MagicMock(), MagicMock()
+    p._report_allowlist = MagicMock()
+    p.webhooks_enabled = not on
+    p.pluginPrefs = {"webhooks_enabled": typed}     # Indigo stores it before this is called
+    p.closedPrefsConfigUi(dict(p.pluginPrefs), False)
+    assert p.webhooks_enabled is on
+    assert p.webhook_dispatcher.start.called is on
+    assert p.webhook_dispatcher.stop.called is not on
+
+
+# ── Claude Event triggers ────────────────────────────────────────────────────
+
+def test_only_switched_on_claude_triggers_are_fired_with_what_was_sent(monkeypatch):
+    ind, fired = sys.modules["indigo"], []
+    monkeypatch.setattr(ind, "server", SimpleNamespace(apiVersion="3.7"))
+    monkeypatch.setattr(ind, "trigger", SimpleNamespace(
+        execute=lambda t, **kw: fired.append((t.id, kw))), raising=False)
+    p = _bare(load_plugin_module())
+    p.event_triggers = {}
+    ours = SimpleNamespace(id=1, pluginTypeId="claudeEvent", name="Told")
+    other = SimpleNamespace(id=2, pluginTypeId="somethingElse", name="Not this")
+    p.triggerStartProcessing(ours)
+    p.triggerStartProcessing(other)
+    reply = p.fire_claude_event("door", data={"open": True})
+    assert reply["success"] is True
+    assert fired == [(1, {"trigger_data": {"name": "door", "data": '{"open": true}',
+                                           "source": "claude"}})]
+    p.triggerStopProcessing(ours)                    # switched off or deleted
+    del fired[:]
+    p.fire_claude_event("door")
+    assert fired == []

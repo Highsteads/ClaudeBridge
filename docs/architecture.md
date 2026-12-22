@@ -12,18 +12,23 @@ Claude Code speaks MCP over stdio to the go-between script, `indigo_mcp_proxy.py
 turns each request into a web request to Indigo's own web server, at
 `/message/com.clives.indigoplugin.claudebridge/mcp/`, with your Indigo access key as a Bearer
 token, and the plugin answers there. The script uses the address Indigo reports for its web
-server, so HTTPS and a port other than 8176 work too. So there is no port of its own, no second door: Indigo's web
+server, so HTTPS and a port other than 8176 work too. The plugin opens no port of its own. Indigo's web
 server authenticates every request before the plugin sees it, and the Reflector carries the same
 endpoint for remote use. Every reply is a single JSON body.
 
-Claude Code and Indigo's web server expect slightly different things of each other, so a small script sits between them and translates. It answers Claude Code in the form it expects, attaches your Indigo access key to every request so you never have to think about it, holds the connection open and rebuilds it quietly if Indigo restarts, and irons out the formatting differences between the two sides. It is installed and configured for you, and you only open it if you [set Claude Code up by hand](getting-started.md#setting-claude-code-up-by-hand).
+The script is there because Claude Code and Indigo's web server expect different things of each
+other. Besides attaching the key and changing the form of each message, it:
 
----
+- reconnects after an idle gap or an Indigo restart, in place of failing the next request
+- does the session handshake again when the plugin has forgotten the session
+- waits up to 45 seconds at start for the web server, because after a reboot Claude Code can be
+  running before Indigo is
+- sends each tool call that changes something once only, and says when it
+  [may or may not have run](troubleshooting.md#connecting)
+- sends its own version with each request, so that Claude Bridge can say when a copy is out of date.
 
-Three things the script does that you would otherwise meet as errors: it reconnects quietly
-after an idle gap or an Indigo restart rather than surfacing a broken pipe, it re-does the
-session handshake when the web server has forgotten the session, and at boot it waits up to 45
-seconds for the web server to start listening, because after a reboot Claude Code can be up seconds before Indigo is.
+The plugin installs it and sets it up ([below](#setting-up-claude-code)). You open it only if you
+[set Claude Code up by hand](getting-started.md#setting-claude-code-up-by-hand).
 
 ## Two versions of the protocol
 
@@ -95,7 +100,7 @@ Claude Bridge.indigoPlugin/
         └── mcp_server/
             ├── mcp_handler.py              # MCP protocol and dispatch
             ├── protocol_era.py             # the rules of MCP 2026-07-28 beside 2025-06-18
-            ├── registry.py                 # the @tool decorator; all tool metadata
+            ├── registry.py                 # the @tool decorator and all tool metadata
             ├── toolsets/                   # every built-in tool (74 tools), by domain
             ├── tools/                      # handler classes the tools call
             ├── client_setup.py             # sets Claude Code up at plugin start
@@ -108,8 +113,6 @@ Claude Bridge.indigoPlugin/
             └── handlers/                   # list and resource helpers
 ```
 
----
-
 `mcp_server/` is the whole of the server. Each tool is one decorated function in `toolsets/`, and
 `registry.py` holds what the decorator declares — the schema, the scope, what the tool caches and
 what it invalidates, whether it is a gated delete, how its failures are scrubbed — so every other
@@ -118,7 +121,7 @@ from the registry and dispatches calls. `tools/` holds the handler classes that 
 `security/` is the scope manager, the rate limiter, the delete gate, the webhook egress guard,
 the secret redactor and the change log. `external_tools/` reads other plugins' manifests.
 `adapters/` reads Indigo's own database file for the trigger and action-group detail the API does
-not expose. `handlers/`, `common/` and `webhooks/` are the plumbing.
+not expose. `webhooks/` sends the event webhooks, and `common/` and `handlers/` hold what the rest shares.
 
 ## Keeping search current
 
@@ -129,7 +132,7 @@ The next search rebuilds it before answering. A plain state change, such as a la
 does not count, and that is most of what Indigo reports. Indigo says nothing when a device folder is
 renamed, so the folders' names are compared before each search. The tools that delete, rename or duplicate
 things mark it too, so each change costs one rebuild, and the whole index is rebuilt once an hour in case
-anything slipped past. The index only decides what matches: the states and values a search result
+a change was missed. The index only decides what matches: the states and values a search result
 shows, and those a state filter judges, are read from Indigo as it answers.
 
 A search compares whole words. A plural finds its singular, small words such as "the" and "in" are

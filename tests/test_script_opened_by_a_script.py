@@ -18,6 +18,7 @@ from mcp_server.tools.automation_detail.detail_renderer import files_run_by
 FILE = "Lamp_Follow.py"
 WITH_FOLDER = f'exec(open("/x/Python Scripts/{FILE}", encoding="utf-8").read(), globals())\n'
 NO_FOLDER = f'import subprocess\nsubprocess.run(["python3", os.path.join(FOLDER, "{FILE}")])\n'
+HANDS_IT_ON = f"import lamps\nlamps.look_after({mh.LAMP})\n"      # what that does is not known
 READS_IT = f"import indigo\nlit = indigo.devices[{mh.LAMP}].onState\n"
 
 
@@ -107,7 +108,7 @@ def test_a_house_with_one_script_folder_is_followed_too(step, tmp_path, monkeypa
 # ── Long before ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("ago, source, blamed", [
-    (9.5, READS_IT, True), (10.5, READS_IT, False),
+    (9.5, HANDS_IT_ON, True), (10.5, HANDS_IT_ON, False),
     (30, mh.EITHER_WAY, False), (30, mh.ONLY_OFF, True)])
 def test_a_script_that_only_names_the_device_is_not_blamed_long_after(ago, source, blamed,
                                                                       tmp_path, monkeypatch):
@@ -127,9 +128,17 @@ def test_a_plugins_own_step_may_still_come_long_before(tmp_path, monkeypatch):
     assert _named(out) == "Lamp Job"
 
 
+def test_a_script_that_only_reads_the_device_is_no_cause(tmp_path, monkeypatch):
+    for hidden, log in ((False, [(-0.4, "Trigger", "Porch Job")]), (True, [])):
+        job = mh.auto("trigger", "Porch Job", ("code", {"source": READS_IT}), hidden=hidden)
+        out = _asked(tmp_path, monkeypatch, [job], [*log, mh.lamp("off")])
+        assert out["likely_cause"] is None and "possible_causes" not in out
+        assert out["hidden_from_event_log"] == []
+
+
 def test_a_run_long_before_is_not_given_as_the_runner_of_a_scripts_line(tmp_path, monkeypatch):
     out = _asked(tmp_path, monkeypatch,
-                 [mh.auto("trigger", "Porch Job", ("code", {"source": READS_IT})),
+                 [mh.auto("trigger", "Porch Job", ("code", {"source": HANDS_IT_ON})),
                   mh.auto("trigger", "Night Job", ("code", {"source": mh.EITHER_WAY}), hidden=True)],
                  [(-30, "Trigger", "Porch Job"), (-0.2, "Script", "Reading Lamp turned off"),
                   mh.lamp("off")])
@@ -138,7 +147,7 @@ def test_a_run_long_before_is_not_given_as_the_runner_of_a_scripts_line(tmp_path
 
 def test_the_summary_tells_a_hidden_one_from_one_that_ran_long_before(tmp_path, monkeypatch):
     house = mh.House("both kinds", None, [(-30, "Trigger", "Porch Job"), mh.lamp("off")],
-                     [mh.auto("trigger", "Porch Job", ("code", {"source": READS_IT})),
+                     [mh.auto("trigger", "Porch Job", ("code", {"source": HANDS_IT_ON})),
                       mh.auto("trigger", "Night Job", ("off",), hidden=True)])
     out = mh.ask(house, "explain_device_changes", tmp_path, monkeypatch)
     [group] = out["by_cause"]

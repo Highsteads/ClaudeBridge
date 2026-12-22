@@ -574,7 +574,8 @@ def test_a_watched_device_not_read_to_the_end_is_marked(slow, rig):  # noqa: F81
     for looks, found in ((2, 5), (0, 0)):
         inquiry = DeviceInquiry(cmap, DEV_LAMP, "Test Lamp", datetime.now() - timedelta(days=1))
         slow.after(looks)
-        times = inquiry._watched_times({"device_id": 9, "device": "Device 9", "column": "n",
+        times = inquiry._watched_times({"kind": "device", "id": 9, "device": "Device 9",
+                                        "column": "n", "crossing": False,
                                         "accept": lambda value: True})
         assert len(times) == found and inquiry._unread_histories == {"Device 9"}
         assert not inquiry._short_histories

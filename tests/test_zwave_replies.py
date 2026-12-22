@@ -385,3 +385,46 @@ def test_start_optimize_reads_a_whole_float_id_as_that_id(zw):
     assert list(z.calls) == calls_int
     assert by_float.get("success") == by_int.get("success")
     assert "device_id must be" not in str(by_float)
+
+
+# ── what each Z-Wave tool sends ──────────────────────────────────────────────
+
+def _zwave(ext, **args):
+    return call_tool(SimpleNamespace(logger=LOG, extended_tools_handler=ext), "zwave", **args)
+
+
+def test_an_optimise_of_one_device_names_its_node(zw):
+    ext, z = zw(reply=None)
+    assert _zwave(ext, action="start_optimize", device_id=9)["success"] is True
+    assert z.calls == [("startNetworkOptimize", (), {"nodeId": 12})]
+
+
+@pytest.mark.parametrize("address", ["+12", "１２", "1_2", "zone 3"])
+def test_an_address_that_is_no_node_number_optimises_nothing(zw, address):
+    import indigo
+    ext, z = zw(reply=None)
+    indigo.devices[9].address = address
+    out = _zwave(ext, action="start_optimize", device_id=9)
+    assert out["success"] is False and "not a Z-Wave node id" in out["error"]
+    assert z.calls == []
+
+
+@pytest.mark.parametrize("args, command, values", [
+    ({"action": "enter_inclusion"}, "enterInclusionMode", {"useEncryption": False}),
+    ({"action": "enter_inclusion", "use_encryption": True}, "enterInclusionMode",
+     {"useEncryption": True}),
+    ({"action": "enter_exclusion"}, "enterExclusionMode", {}),
+])
+def test_the_controller_is_put_in_the_mode_asked_for(zw, args, command, values):
+    ext, z = zw(reply=None)
+    assert _zwave(ext, **args)["success"] is True
+    assert z.calls == [(command, (), values)]
+
+
+def test_a_config_parameter_goes_out_as_given(zw):
+    ext, z = zw(reply=None)
+    _zwave(ext, action="set_config_parameter", device_id=9, param_index=7, param_size=2,
+           param_value=300)
+    ((name, _, sent),) = z.calls
+    assert name == "sendConfigParm"
+    assert (sent["paramIndex"], sent["paramSize"], sent["paramValue"]) == (7, 2, 300)

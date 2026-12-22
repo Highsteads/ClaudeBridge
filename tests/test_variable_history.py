@@ -19,7 +19,7 @@ import pytest
 
 from conftest import call_tool
 
-VID = 760364002
+VID = 100000709
 
 
 def _utc(dt):
@@ -179,9 +179,9 @@ def test_found_by_exact_name_then_ignoring_case():
 
 def test_an_id_is_used_even_for_a_deleted_variable():
     ctx = _ctx([(1, "heating_on")])
-    call_tool(ctx, "variable_history", variable=437369347)
-    call_tool(ctx, "variable_history", variable="-437369347")
-    assert [c[0] for c in ctx.plugin_dev_tools_handler.calls] == [437369347, -437369347]
+    call_tool(ctx, "variable_history", variable=100000708)
+    call_tool(ctx, "variable_history", variable="-100000708")
+    assert [c[0] for c in ctx.plugin_dev_tools_handler.calls] == [100000708, -100000708]
     assert ctx.plugin_dev_tools_handler.calls[0][1]["name"] is None
 
 

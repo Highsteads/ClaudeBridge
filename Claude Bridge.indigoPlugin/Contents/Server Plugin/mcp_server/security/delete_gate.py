@@ -176,5 +176,6 @@ def check(tool_name: str, tool_args: Dict[str, Any]) -> None:
     raise DeleteDenied(
         f"'{tool_name}' refused: " + "; and ".join(reasons) +
         ". This is deliberate: an admin token alone is not enough to destroy "
-        "something that cannot be recovered."
+        "something that cannot be recovered. Do not delete it another way, such as "
+        "with Python or a script, unless the owner asks for exactly that."
     )

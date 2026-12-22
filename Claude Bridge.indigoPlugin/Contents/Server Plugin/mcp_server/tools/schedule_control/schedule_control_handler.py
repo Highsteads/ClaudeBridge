@@ -143,9 +143,12 @@ class ScheduleControlHandler(BaseToolHandler):
         self,
         data_provider: "IndigoDataProvider",
         logger: Optional[logging.Logger] = None,
+        structure_store=None,
     ):
         super().__init__(tool_name="schedule_control", logger=logger)
         self.data_provider = data_provider
+        # Reads the timing from the database file; None when nothing gave one.
+        self.structure_store = structure_store
 
     def _set_enabled(self, kind: str, id_or_name: Union[int, str], enable: bool,
                      delay_seconds: Any, duration_seconds: Any) -> Dict[str, Any]:
@@ -256,18 +259,40 @@ class ScheduleControlHandler(BaseToolHandler):
     # Schedules
     # ────────────────────────────────────────────────────────────────────────
 
+    def _add_timing(self, schedules: List[Dict[str, Any]]) -> Optional[str]:
+        """Put `when` in each row: its timing in words, as get_automation says
+        it. Returns what has to be said about the database file, or None."""
+        from ...adapters.indidb.store import unread_warning
+        from ..automation_detail.detail_renderer import schedule_timing, schedule_when
+        try:
+            state = self.structure_store.freshness()
+            records = self.structure_store.get_all_structures("schedule") or {}
+        except Exception:                                      # noqa: BLE001
+            state, records = {}, {}
+        if not state.get("available"):
+            return ("Indigo's database file could not be read, so when each schedule runs is "
+                    "not given beyond its next run.")
+        for row in schedules:
+            record = records.get(row["id"])
+            row["when"] = ("not in the database file yet" if record is None
+                           else schedule_when(schedule_timing(record)))
+        return unread_warning(state)
+
     def list_schedules(self) -> Dict[str, Any]:
         """Return all Indigo schedules."""
         self.log_incoming_request("list_schedules", {})
         try:
             schedules = walk(indigo.schedules, _schedule_to_dict, "schedule", self.logger)
             schedules.sort(key=lambda x: x["name"].lower())
+            note = self._add_timing(schedules)
             result = {
                 "success": True,
                 "count":   len(schedules),
                 "schedules": schedules,
             }
             note_unreadable(result, schedules.unreadable, "schedule")
+            if note:
+                result["note"] = " ".join(n for n in (result.get("note"), note) if n)
             self.log_tool_outcome("list_schedules", True,
                                   f"{len(schedules)} schedules")
             return result

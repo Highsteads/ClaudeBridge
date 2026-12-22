@@ -6,21 +6,24 @@
 #              sends, VERIFIES the HMAC-SHA256 signature against your subscription's
 #              signing key, and prints each event. Use it to see the feature working
 #              end to end, or as the starting point for your own handler.
-# Author:      CliveS & Claude Opus 4.8
-# Date:        09-06-2026
-# Version:     1.0
+# Author:      CliveS & Claude Opus 5.6
+# Date:        22-12-2026
+# Version:     1.1
 #
 # Usage:
 #   python3 webhook_receiver.py --port 9000 --signing-key <KEY-FROM-webhook_create>
 #
 # Then register a subscription pointed at this machine, e.g. (via Claude):
-#   webhook_create(webhook_url="https://your-host:9000/hook", entity_type="device",
-#                  conditions={"onState": true})
+#   webhook_create(webhook_url="http://127.0.0.1:9000/hook", entity_type="device",
+#                  entity_id=123456789, conditions={"onState": true})
 # The signing key is shown ONCE in the webhook_create result — paste it above.
 #
-# This example serves PLAIN HTTP for simplicity. ClaudeBridge sends over https by
-# default (and only allows http to hosts on its plain-HTTP allow-list), so for a
-# real deployment put this behind a TLS-terminating reverse proxy, or extend it
+# This example serves PLAIN HTTP, so its address needs two entries in Plugins >
+# Claude Bridge > Configure. For a receiver on the Indigo Mac itself:
+#   Egress allow-list:      127.0.0.1/32
+#   Plain-HTTP allow-list:  127.0.0.1
+# and for one elsewhere at home its own address in both, such as 192.168.1.50/32.
+# For a real deployment put this behind a TLS-terminating reverse proxy, or extend it
 # with ssl.SSLContext.wrap_socket. Verifying the HMAC is what actually proves the
 # request came from your plugin — TLS protects it in transit.
 
@@ -33,17 +36,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # How old a signed timestamp may be before we reject it (replay protection).
 MAX_SKEW_SECONDS = 300
+MAX_BODY_BYTES = 1024 * 1024
 
 
 def make_handler(signing_key: bytes):
-    seen_event_ids = set()   # delivery is at-least-once — dedupe on event_id
+    seen_event_ids = {}      # finished with — the same event can arrive again
 
     class WebhookReceiver(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass  # quiet the default access log
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", 0))
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                length = -1
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self._answer(400, b"no usable Content-Length")
+                return
             body = self.rfile.read(length)
 
             ts = self.headers.get("X-ClaudeBridge-Timestamp", "")
@@ -51,39 +61,53 @@ def make_handler(signing_key: bytes):
 
             ok, reason = self._verify(ts, sig, body)
             if not ok:
-                print(f"[REJECTED] {reason}")
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b"signature rejected")
+                print(f"[REJECTED] {reason}", flush=True)
+                self._answer(401, b"signature rejected")
                 return
 
             try:
                 event = json.loads(body)
             except ValueError:
+                event = None
+            if not isinstance(event, dict):
                 event = {"_raw": body.decode("utf-8", "replace")}
 
-            # Dedupe: a retried delivery resends the same event_id. Ack it but
-            # don't act on it twice. (Crude unbounded-guard for the example.)
+            # A message sent again has the same event_id: say it has arrived, but
+            # don't act on it twice.
             eid = event.get("event_id")
             if eid and eid in seen_event_ids:
-                print(f"[DUP] event_id={eid} already seen — skipping")
-                self.send_response(200); self.end_headers(); self.wfile.write(b"ok (dup)")
+                print(f"[DUP] event_id={eid} already seen — skipping", flush=True)
+                self._answer(200, b"ok (dup)")
+                return
+
+            # Your own work goes in _act. Answer 200 only once it is done: with
+            # any other answer Claude Bridge keeps the message and sends it again
+            # (503: nothing was done, 500: something may have been).
+            try:
+                self._act(event)
+            except Exception as exc:
+                print(f"[FAILED] {type(exc).__name__}: {exc}", flush=True)
+                self._answer(500, b"failed")
                 return
             if eid:
+                seen_event_ids[eid] = True
                 if len(seen_event_ids) > 10000:
-                    seen_event_ids.clear()
-                seen_event_ids.add(eid)
+                    seen_event_ids.pop(next(iter(seen_event_ids)), None)
+            self._answer(200, b"ok")
 
-            human = event.get("human", {})
+        def _act(self, event):
+            human = event.get("human") or {}
             print(f"[OK] {event.get('event_type', '?')} | "
                   f"{human.get('summary') or human.get('title') or ''} | "
                   f"event_id={event.get('event_id', '?')}")
             print(json.dumps(event, indent=2))
-            print("-" * 60)
+            print("-" * 60, flush=True)
 
-            self.send_response(200)
+        def _answer(self, code: int, text: bytes):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(text)))
             self.end_headers()
-            self.wfile.write(b"ok")
+            self.wfile.write(text)
 
         def _verify(self, ts: str, sig: str, body: bytes):
             if not ts or not sig:
@@ -98,7 +122,7 @@ def make_handler(signing_key: bytes):
                 signing_key, ts.encode() + b"." + body, hashlib.sha256
             ).hexdigest()
             # constant-time compare
-            if not hmac.compare_digest(sig, expected):
+            if not hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode()):
                 return False, "HMAC mismatch (wrong signing key?)"
             return True, ""
 
@@ -116,7 +140,7 @@ def main():
     handler = make_handler(args.signing_key.encode("utf-8"))
     server = ThreadingHTTPServer((args.host, args.port), handler)
     print(f"Listening for ClaudeBridge webhooks on http://{args.host}:{args.port}/  "
-          f"(Ctrl-C to stop)")
+          f"(Ctrl-C to stop)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

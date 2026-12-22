@@ -96,9 +96,11 @@ _PROBE = "CB_HOUSE_GUARD_PROBE"
 # A name that does not exist: the probe asks for it, so the guard sees the
 # attempt, but nothing of the house is read.
 _MISSING = "cb-house-guard-probe-does-not-exist"
+# Indigo's own web server, and an address kept for documents that nobody has.
+_FAR = {"web server": ("127.0.0.1", 8176), "other machine": ("192.0.2.7", 50000)}
 
 
-@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite", "sqlite address"])
+@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite", "sqlite address", "web server", "other machine"])
 def test_house_guard_probe(how):
     """Run only inside the child pytest below, where it must FAIL."""
     if os.environ.get(_PROBE) != how:
@@ -116,6 +118,9 @@ def test_house_guard_probe(how):
         elif how == "sqlite":
             import sqlite3
             sqlite3.connect(f"file:{target}?mode=ro", uri=True).close()
+        elif how in _FAR:
+            import socket
+            socket.create_connection(_FAR[how], timeout=0.1).close()
         else:
             import pathlib
             import sqlite3
@@ -124,7 +129,7 @@ def test_house_guard_probe(how):
         pass
 
 
-@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite", "sqlite address"])
+@pytest.mark.parametrize("how", ["open", "listdir", "glob", "sqlite", "sqlite address", "web server", "other machine"])
 def test_a_test_that_reads_the_house_fails(how):
     env = _env_without_switch()
     env[_PROBE] = how
@@ -135,7 +140,7 @@ def test_a_test_that_reads_the_house_fails(how):
         encoding="utf-8", errors="replace", timeout=120)
     assert out.returncode != 0, out.stdout + out.stderr
     assert "without CLAUDEBRIDGE_LIVE_TESTS=1" in out.stdout, out.stdout
-    assert _MISSING in out.stdout
+    assert ("connect {} {}".format(*_FAR[how]) if how in _FAR else _MISSING) in out.stdout
 
 
 def test_the_live_database_test_is_gated(monkeypatch):

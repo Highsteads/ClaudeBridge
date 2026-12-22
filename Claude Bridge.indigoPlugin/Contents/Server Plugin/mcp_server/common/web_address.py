@@ -126,7 +126,7 @@ def local_web_server() -> Tuple[str, str]:
     if port is None:
         return DEFAULT_URL, ASSUMED
     if settings.get(_HTTPS_KEY, "").lower() == "true":
-        # Indigo's certificate names the Mac, never "localhost".
+        # Indigo's certificate most likely names the Mac, not "localhost".
         return f"https://{network_name() or 'localhost'}:{port}", FROM_SETTINGS
     return f"http://localhost:{port}", FROM_SETTINGS
 

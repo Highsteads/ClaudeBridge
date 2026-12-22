@@ -12,6 +12,7 @@
 # Date:        19-10-2026
 # Version:     1.0
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -112,7 +113,8 @@ def _same(via_sqlite, via_pg):
     for key in _ADDED:
         via_sqlite.pop(key, None)
         via_pg.pop(key, None)
-    assert via_pg == via_sqlite
+    # As a caller reads them: to Python 1 and true are equal, to a caller not.
+    assert json.dumps(via_pg, sort_keys=True) == json.dumps(via_sqlite, sort_keys=True)
 
 
 @pytest.mark.parametrize("bent", [9.9, True, "9_0", "+9", "9.0", float("inf"), None])
@@ -140,6 +142,8 @@ def test_every_way_of_writing_an_id_reads_the_same_history(world, form):
     lambda h: h.device_history(9, summary=True, columns=["watts"]),
     lambda h: h.device_history(9, hours=100000),
     lambda h: h.device_history(9, columns=["nope"]),
+    lambda h: h.device_history(10, hours=48),         # on/off, held as 1/0 on one side
+    lambda h: h.device_history(10, hours=48, summary=True),
     lambda h: h.device_history(404),
     lambda h: h.device_history("abc"),
     lambda h: h.variable_history(5),

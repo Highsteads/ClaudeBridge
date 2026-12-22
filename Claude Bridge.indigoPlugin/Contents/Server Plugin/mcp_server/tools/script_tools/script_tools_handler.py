@@ -588,7 +588,7 @@ class ScriptToolsHandler(BaseToolHandler):
 
     def create_script(self, name: str, content: str) -> Dict[str, Any]:
         """
-        Create a new Python script in the Indigo Scripts folder.
+        Create a new Python script, in the folder _resolve gives, and say which.
         Fails if a script with that name already exists.
         """
         self.log_incoming_request("create_script", {"name": name})
@@ -628,7 +628,8 @@ class ScriptToolsHandler(BaseToolHandler):
                 "name":    os.path.basename(path),
                 "path":    path,
                 "lines":   lines,
-                "message": f"Script '{name}' created ({lines} lines)",
+                "message": (f"Script '{os.path.basename(path)}' created in "
+                            f"{os.path.basename(os.path.dirname(path))} ({lines} lines)"),
                 **_python_problem(content, path),
             }
             self.log_tool_outcome("create_script", True, result["message"])

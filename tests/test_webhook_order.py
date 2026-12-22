@@ -363,7 +363,7 @@ def test_the_list_says_when_messages_are_not_being_sent(rig):
         rig.fire(sub, f"e{i}")
     rig.run(1)
     assert sub.enabled and rig.sent == []
-    assert "not sent" in sub.to_dict()["state"] and "exceeds cap" in sub.to_dict()["state"]
+    assert "not sending: none of the last" in sub.to_dict()["state"] and "limit is" in sub.to_dict()["state"]
     assert len(rig.rec.at("WARNING")) == 1, "a storm of them is one line a minute"
     sub.max_body_bytes = 65536
     rig.fire(sub, "small")

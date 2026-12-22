@@ -30,6 +30,11 @@
         <CallbackMethod>reload_scopes_menu</CallbackMethod>
     </MenuItem>
 
+    <MenuItem id="stop_using_scopes">
+        <Name>Stop Using scopes.json (every key gets full access)</Name>
+        <CallbackMethod>stop_using_scopes_menu</CallbackMethod>
+    </MenuItem>
+
     <MenuItem id="show_changes">
         <Name>Print Recent Changes</Name>
         <CallbackMethod>show_changes_menu</CallbackMethod>
@@ -53,8 +58,14 @@
     </MenuItem>
 
     <MenuItem id="clear_webhooks">
-        <Name>Clear All Event Webhook Subscriptions</Name>
+        <Name>Clear All Event Webhook Subscriptions...</Name>
         <CallbackMethod>clear_webhooks_menu</CallbackMethod>
+        <ButtonTitle>Delete</ButtonTitle>
+        <ConfigUI>
+            <Field id="clear_webhooks_warning" type="label">
+                <Label>This deletes every event webhook and cannot be undone: each would have to be created again, with a new signing key.</Label>
+            </Field>
+        </ConfigUI>
     </MenuItem>
 
     <MenuItem id="sep_external_tools" isSeparator="true"/>

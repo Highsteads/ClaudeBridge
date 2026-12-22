@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.6
 # Date:        22-12-2026
-# Version:     3.15.0
+# Version:     3.16.0
 
 try:
     import indigo
@@ -80,6 +80,8 @@ from mcp_server.common.json_encoder import finite_only
 from mcp_server.common.names import whole_id
 from mcp_server.common.text_safety import install_log_text_filter, server_log, short_label
 from mcp_server.mcp_handler import MCPHandler
+from mcp_server.security import confirm_gate
+from mcp_server.security.egress_guard import Allowlist
 from mcp_server.security.secret_redactor import SecretRedactor
 from mcp_server.webhooks import SubscriptionStore, SubscriptionManager, WebhookDispatcher
 from mcp_server.webhooks.allowlist_loader import load_allowlist
@@ -92,6 +94,22 @@ _PRIVATE_NETWORK_RANGE = ipaddress.ip_network("100.64.0.0/10")
 
 
 ################################################################################
+
+def _entries(value) -> list:
+    """The entries of an allow-list field, by comma or by line."""
+    return [e.strip() for e in str(value or "").replace("\n", ",").split(",") if e.strip()]
+
+
+def _takes_trigger_data() -> bool:
+    """Whether this Indigo's trigger.execute takes trigger_data (API 3.7, that is
+    Indigo 2025.1, and later). The parts are compared as numbers: 3.10 is later
+    than 3.7. A version that cannot be read is taken to be a new one."""
+    try:
+        parts = str(indigo.server.apiVersion).split(".")
+        return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0) >= (3, 7)
+    except Exception:
+        return True
+
 
 def confirm_ids_text(value) -> str:
     """The confirm list as "id, id, ...", whatever form the pref is in.
@@ -244,6 +262,32 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"Removed {len(removed)} stored setting(s) left over from "
                              f"Configure fields that no longer exist: {', '.join(removed)}")
 
+    def _remembered(self) -> dict:
+        """What the plugin has to remember about this house. Kept here as
+        well as in pluginPrefs, because saving a Configure dialog that was
+        already open puts back the settings as they were when it opened."""
+        if not hasattr(self, "_facts"):
+            self._facts = {key: as_bool(self.pluginPrefs.get(key), False) for key in
+                           (orphan_prefs.MCP_JSON_ENTRY_ADDED, orphan_prefs.MCP_JSON_GONE_TOLD,
+                            orphan_prefs.SCOPES_FILE_SEEN)}
+        return self._facts
+
+    def _remember(self, facts: dict) -> None:
+        """Keep some of those facts, on disk at once."""
+        self._remembered().update({key: bool(value) for key, value in facts.items()})
+        self._store_remembered()
+
+    def _store_remembered(self) -> None:
+        try:
+            changed = [k for k, v in self._remembered().items()
+                       if as_bool(self.pluginPrefs.get(k), False) != v]
+            for key in changed:
+                self.pluginPrefs[key] = self._remembered()[key]
+            if changed:
+                self.savePluginPrefs()
+        except Exception as exc:
+            self.logger.warning(f"\tCould not save a setting: {exc}")
+
     def _get_mcp_client_urls(self) -> list:
         """
         Every address an MCP client can reach the plugin at, the one for this
@@ -260,7 +304,7 @@ class Plugin(indigo.PluginBase):
                    "when": "for another machine on your home network"}
         if scheme == "https" and name:
             # Over https a program checks the name against the certificate,
-            # and Indigo's is made for the Mac, not for "localhost".
+            # and Indigo's is most likely made for the Mac, not for "localhost".
             urls = [{**by_name, "when": "for a program on this Mac, or on another machine on "
                                         "your home network"}]
         else:
@@ -364,6 +408,8 @@ class Plugin(indigo.PluginBase):
                 cache_ttl_seconds=self.cache_ttl_seconds,
                 scopes_file=scopes_file,
                 change_log_dir=os.path.join(self._webhook_prefs_dir(), "change-log"),
+                scopes_seen_before=self._remembered()[orphan_prefs.SCOPES_FILE_SEEN],
+                note_scopes_seen=lambda seen: self._remember({orphan_prefs.SCOPES_FILE_SEEN: seen}),
             )
 
             self.mcp_handler.find_own_names()
@@ -378,14 +424,17 @@ class Plugin(indigo.PluginBase):
             try:
                 existing = [d for d in indigo.devices.iter("self") if d.deviceTypeId == "mcpServer"]
                 if not existing:
+                    name = self._free_device_name("Claude Bridge")
                     indigo.device.create(
                         protocol=indigo.kProtocol.Plugin,
-                        name="Claude Bridge",
+                        name=name,
                         deviceTypeId="mcpServer",
                         pluginId=self.pluginId,
                         props={"serverName": "Claude Bridge"}
                     )
-                    self.logger.info("\t✅ Claude Bridge device auto-created")
+                    taken = ("" if name == "Claude Bridge" else
+                             " (another device is already called 'Claude Bridge')")
+                    self.logger.info(f"\t✅ Claude Bridge device created: '{name}'{taken}")
             except Exception as _dev_e:
                 self.logger.warning(f"\t⚠️  Could not auto-create device: {_dev_e}")
 
@@ -405,6 +454,11 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug("Subscribed to device, variable and action group change events")
             except Exception as _sub_e:
                 self.logger.warning(f"\t⚠️  Could not subscribe to changes: {_sub_e}")
+            self._warn_missing_confirm_devices()
+
+            # After subscribing, so a deletion in between is not missed.
+            if getattr(self, "webhook_manager", None) is not None:
+                self.webhook_manager.switch_off_orphans()
 
         except Exception as e:
             self.logger.error(f"\t❌ MCP handler initialization failed: {e}")
@@ -427,6 +481,33 @@ class Plugin(indigo.PluginBase):
         self.logger.info(f"Claude Bridge v{self.pluginVersion} is serving {tools} tools at "
                          f"{self._get_mcp_client_urls()[0]['url']}")
 
+    @staticmethod
+    def _free_device_name(wanted: str) -> str:
+        """`wanted`, or the first of "wanted 2", "wanted 3" that no device has."""
+        taken = {d.name for d in indigo.devices}
+        name, n = wanted, 1
+        while name in taken:
+            n += 1
+            name = f"{wanted} {n}"
+        return name
+
+    def _warn_missing_confirm_devices(self) -> None:
+        """Say so when a device on the confirm list is no longer in Indigo: one
+        put in its place has a new id, and is not on the list."""
+        try:
+            gone = sorted(i for i in confirm_gate.listed_device_ids() if i not in indigo.devices)
+        except Exception as exc:
+            self.logger.debug(f"Could not check the confirm list: {exc}")
+            return
+        if gone:
+            one = len(gone) == 1
+            self.logger.warning(
+                f"{'A device' if one else f'{len(gone)} devices'} on the list of devices to "
+                f"confirm {'is' if one else 'are'} no longer in Indigo "
+                f"({', '.join(str(i) for i in gone)}). If you have put another in its place, "
+                f"choose it under Configure > Also confirm these devices, or commands to it are "
+                f"not held.")
+
     def _configure_claude_code(self, prefs=None) -> None:
         """Deploy the proxy and register it with Claude Code, if the user has
         not turned that off. A failure is a WARNING: the MCP server itself is
@@ -436,13 +517,21 @@ class Plugin(indigo.PluginBase):
         # What this call applies, so closedPrefsConfigUi can tell a change
         # without relying on whether Indigo has already saved the dialog into
         # pluginPrefs when it calls that method (undocumented).
+        before = getattr(self, "_applied_claude_code", None)
         self._applied_claude_code = self._claude_code_setting(prefs)
+        # Ticked again after being off: the owner is asking for the entries.
+        start_afresh = (before is not None and not before[0] and self._applied_claude_code[0])
         # as_bool, not raw truthiness: a saved dialog stores this as the string
         # "false", which is truthy — so a user who unticked it would still get
         # their ~/.mcp.json / settings.json rewritten on every startup.
         if not as_bool(prefs.get("auto_configure_claude_code"), True):
-            self.logger.info("Claude Code auto-configure disabled in PluginConfig — skipping "
-                             "~/.mcp.json and ~/.claude/settings.json updates")
+            self.logger.debug("Claude Code auto-configure is off: ~/.mcp.json and "
+                              "~/.claude/settings.json are left alone")
+            try:
+                client_setup.warn_of_example_keys(indigo.server.getInstallFolderPath(),
+                                                  self.logger)
+            except Exception as exc:
+                self.logger.debug(f"Could not look for example keys: {exc}")
             return
         try:
             client_setup.setup_claude_code_integration(
@@ -455,11 +544,24 @@ class Plugin(indigo.PluginBase):
                 reflector_url  = self._reflector_url(),
                 transport      = client_setup.normalise_transport(
                     prefs.get("claude_code_transport")),
+                plugin_version = self.pluginVersion,
+                mcp_json_once  = client_setup.Once(
+                    self._remembered()[orphan_prefs.MCP_JSON_ENTRY_ADDED],
+                    lambda done, told: self._remember({
+                        orphan_prefs.MCP_JSON_ENTRY_ADDED: done,
+                        orphan_prefs.MCP_JSON_GONE_TOLD: told}),
+                    told=self._remembered()[orphan_prefs.MCP_JSON_GONE_TOLD]),
+                start_afresh   = start_afresh,
             )
         except Exception as exc:
             self.logger.warning(f"\t⚠️  Claude Code auto-configure failed ({type(exc).__name__}: "
                                 f"{exc}). The MCP server is running; set Claude Code up by hand "
                                 f"or fix the permissions and restart the plugin.")
+
+    def writes_go_between(self) -> bool:
+        """Whether the plugin puts the go-between script on this Mac itself."""
+        applied = getattr(self, "_applied_claude_code", None)
+        return (applied or self._claude_code_setting(self.pluginPrefs))[0]
 
     @staticmethod
     def _claude_code_setting(prefs) -> tuple:
@@ -503,13 +605,10 @@ class Plugin(indigo.PluginBase):
         # checkbox as the string "false", and bool("false") is True — which would
         # silently turn this dark-by-default egress feature ON.
         self.webhooks_enabled = as_bool(self.pluginPrefs.get("webhooks_enabled"), False)
-        static = list(WEBHOOK_ALLOWLIST) if isinstance(WEBHOOK_ALLOWLIST, (list, tuple)) else []
-        cfg = self.pluginPrefs.get("webhook_allowlist", "") or ""
-        static += [h.strip() for h in str(cfg).replace("\n", ",").split(",") if h.strip()]
-        http_cfg = self.pluginPrefs.get("webhook_http_allowlist", "") or ""
-        http = [h.strip() for h in str(http_cfg).replace("\n", ",").split(",") if h.strip()]
-        self._webhook_static_hosts = static
-        self._webhook_static_http_hosts = http
+        static = (list(WEBHOOK_ALLOWLIST) if isinstance(WEBHOOK_ALLOWLIST, (list, tuple))
+                  else _entries(WEBHOOK_ALLOWLIST))
+        self._webhook_static_hosts = static + _entries(self.pluginPrefs.get("webhook_allowlist"))
+        self._webhook_static_http_hosts = _entries(self.pluginPrefs.get("webhook_http_allowlist"))
         self._webhook_allowlist_path = os.path.join(self._webhook_prefs_dir(), "webhook_allowlist.json")
 
     def _webhook_allowlist_provider(self):
@@ -529,7 +628,8 @@ class Plugin(indigo.PluginBase):
             # wire the dwell dispatch callback back — avoids a construction cycle.
             self.webhook_manager = SubscriptionManager(
                 logger=self.logger, store=self.webhook_store,
-                entity_reader=self._webhook_entity)
+                entity_reader=self._webhook_entity, entity_gone=self._webhook_entity_gone,
+                every_device=self._webhook_every_device)
             self.webhook_dispatcher = WebhookDispatcher(
                 allowlist_provider=self._webhook_allowlist_provider,
                 logger=self.logger,
@@ -544,14 +644,16 @@ class Plugin(indigo.PluginBase):
                 self._webhook_allowlist_provider,
                 enabled_provider=lambda: self.webhooks_enabled,
                 logger=self.logger,
-                entity_exists=lambda kind, eid: self._webhook_entity(kind, eid) is not None,
+                entity_reader=self._webhook_entity,
+                every_device=self._webhook_every_device,
             )
             loaded = self.webhook_manager.load_from_store()
+            usable = self._report_allowlist()
             if self.webhooks_enabled:
                 self.webhook_dispatcher.start()
-                self.logger.info(
+                self.logger.debug(
                     f"\t✅ Event Webhooks ENABLED ({loaded} subscription(s), "
-                    f"{len(self._webhook_static_hosts)} allow-list entr(ies))")
+                    f"{usable} usable allow-list entr{'y' if usable == 1 else 'ies'})")
             else:
                 self.logger.debug("Event Webhooks disabled (enable in plugin config to use)")
         except Exception as e:
@@ -566,6 +668,35 @@ class Plugin(indigo.PluginBase):
         if entity_id is None or entity_id not in collection:
             return None
         return dict(collection[entity_id])
+
+    @staticmethod
+    def _webhook_entity_gone(entity_type: str, entity_id) -> bool:
+        """True only when Indigo answers and does not have it. A collection
+        that is empty may be one that is not ready, so that is not an answer."""
+        collection = indigo.devices if entity_type == "device" else indigo.variables
+        return len(collection) > 0 and entity_id not in collection
+
+    def _webhook_every_device(self):
+        """Every device a webhook could be sent about, as a dict, and None for
+        one that could not be read."""
+        for dev in indigo.devices:
+            try:
+                device = None if dev.pluginId == self.pluginId else dict(dev)
+            except Exception:
+                yield None
+                continue
+            if device is not None:
+                yield device
+
+    def _report_allowlist(self) -> int:
+        """Name in the log each allow-list entry that cannot be used, and say
+        how many can. The settings dialog refuses a bad one, but never sees
+        those in IndigoSecrets.py and webhook_allowlist.json."""
+        allowlist = self._webhook_allowlist_provider()
+        if self.webhooks_enabled:
+            for why in allowlist.rejected:
+                self.logger.warning(f"Event Webhooks: an allow-list entry is not used: {why}")
+        return allowlist.usable()
 
     def _webhook_redact(self, payload):
         """A webhook body with every known secret value blanked, as a tool
@@ -585,6 +716,7 @@ class Plugin(indigo.PluginBase):
         self._read_webhook_config()
         if self.webhooks_enabled and not was_enabled:
             self.webhook_dispatcher.start()
+            self._report_allowlist()
             self.logger.info("\t✅ Event Webhooks enabled")
         elif was_enabled and not self.webhooks_enabled:
             # Cancel pending dwell timers too, or a disable->re-enable within the
@@ -640,12 +772,14 @@ class Plugin(indigo.PluginBase):
         subs = self.webhook_manager.list_all()
         server_log(f"Event Webhook subscriptions: {len(subs)} (feature enabled={self.webhooks_enabled})")
         for s in subs:
-            d = s.to_dict(include_secrets=False)
+            d = self.webhook_manager.describe(s)
             tail = "" if d["entity_id"] is None else f":{d['entity_id']}"
             server_log(
                 f"  {d['subscription_id']}  {d['entity_type']}{tail} -> {d['webhook_url']}  "
                 f"{d['stats']['fires']} message(s) so far")
             server_log(f"      {d['state']}")
+            if d.get("conditions_problem"):
+                server_log(f"      {d['conditions_problem']}")
 
     def reenable_webhooks_menu(self) -> None:
         """Plugins menu: switch back on every subscription the failure count
@@ -661,15 +795,29 @@ class Plugin(indigo.PluginBase):
         else:
             server_log("No webhook subscription is quarantined")
 
-    def clear_webhooks_menu(self) -> None:
-        """Plugins menu: delete ALL webhook subscriptions (idempotent)."""
+    def clear_webhooks_menu(self, valuesDict=None, typeId=None) -> bool:
+        """The Delete button of Clear All Event Webhook Subscriptions: delete
+        them all, naming each in the log, since nothing can bring one back.
+        True closes the dialog."""
         if not self.webhook_manager:
             server_log("Webhook subsystem not initialised")
-            return
-        subs = self.webhook_manager.list_all()
-        for s in subs:
-            self.webhook_manager.delete(s.subscription_id)
-        server_log(f"Cleared {len(subs)} webhook subscription(s)")
+            return True
+        gone, unsaved = 0, False
+        for sub in self.webhook_manager.list_all():
+            found, saved = self.webhook_manager.remove(sub.subscription_id)
+            if not found:
+                continue
+            gone += 1
+            unsaved = not saved                 # a later save finishes an earlier one
+            which = f"every {sub.entity_type}" if sub.entity_id is None \
+                else f"{sub.entity_type} {sub.entity_id}"
+            server_log(f"Deleted webhook {sub.subscription_id}, which watched {which}")
+        server_log(f"Cleared {gone} webhook subscription(s)")
+        if unsaved:
+            self.logger.error("Not all of that could be saved, so some of these webhooks may come "
+                              "back after a restart. Put right what the error above names, then "
+                              "restart the plugin and choose the menu item again.")
+        return True
 
     def shutdown(self) -> None:
         """
@@ -978,8 +1126,10 @@ class Plugin(indigo.PluginBase):
                 server_log(f"Claude Bridge: could not chmod scopes.json to 0600: {_e}",
                            isError=True)
             server_log(f"Claude Bridge: Wrote starter scopes.json to: {scopes_path}")
-            server_log("Claude Bridge: Edit the token strings to match your IWS bearer "
-                       "tokens, then use 'Reload scopes.json' to apply.")
+            server_log("Claude Bridge: Nothing changes until you choose Reload scopes.json or "
+                       "the plugin restarts. From then on any key that is not in the file can "
+                       "only read, so put your real keys in it first. If you do not want it "
+                       "after all, delete the file before then.")
         except Exception as e:
             server_log(f"Claude Bridge: Could not create scopes.json: {e}", isError=True)
 
@@ -989,22 +1139,29 @@ class Plugin(indigo.PluginBase):
             server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
         manager = self.mcp_handler.scope_manager
-        ok = manager.reload()
-        if ok:
+        # When it cannot be loaded, reload() itself logs what access now
+        # applies: no file at all is every key admin (WARNING); a vanished or
+        # broken file keeps what was in force, or falls to read-only (ERROR).
+        if manager.reload():
             summary = manager.summary()
             server_log(
                 f"Claude Bridge: scopes.json reloaded — {summary['tokens_configured']} token(s), "
                 f"default={summary['default_scopes']}"
             )
+
+    def stop_using_scopes_menu(self) -> None:
+        """Go back to having no scopes.json, on purpose."""
+        if not self.mcp_handler:
+            server_log("Claude Bridge: MCP handler not initialized", isError=True)
             return
-        # Say exactly what access now applies: no file at all is every key
-        # admin (WARNING); a vanished or broken file keeps what was in force,
-        # or falls to read-only (ERROR). Never "using defaults".
-        line = f"Claude Bridge: {manager.status_line()}"
-        if manager.last_reload.get("result") == "unconfigured":
-            self.logger.warning(line)
-        else:
-            self.logger.error(line)
+        manager = self.mcp_handler.scope_manager
+        if not manager.stop_using_file():
+            server_log(f"Claude Bridge: Nothing has changed, because the file is still there. "
+                       f"Move it away first, then choose this again: {manager.scopes_file}",
+                       isError=True)
+            return
+        # What access that leaves has been logged by the manager.
+        server_log("Claude Bridge no longer uses scopes.json.")
 
     # ── Plugin-provided MCP tools (v2.26.0) ─────────────────────────────
 
@@ -1246,8 +1403,8 @@ class Plugin(indigo.PluginBase):
             "",
             f"💻 CLAUDE CODE ON THIS MAC: set to connect {how}.",
             "   Change it under Plugins > Claude Bridge > Configure > Connect Claude Code.",
-            "   The plugin keeps ~/.mcp.json to match. Claude Code's user-level entry, which every",
-            "   folder but your home folder uses, is Claude Code's own file, so set it in Terminal:",
+            "   The plugin keeps ~/.mcp.json to match. Claude Code reads that in your home folder and",
+            "   any folder inside it. For a folder anywhere else, use its own list: in Terminal, type",
             "",
             f"   claude mcp remove -s user {client_setup.SERVER_KEY}",
             f"   {client_setup.user_scope_command(entry)}",
@@ -1300,6 +1457,16 @@ class Plugin(indigo.PluginBase):
             errors_dict["confirm_devices"] = ("No longer a device: " + ", ".join(bad[:5])
                                               + ". Pick the devices again.")
 
+        # Where webhooks may send. An entry nothing can match was dropped without
+        # a word, and the list then looked empty to whoever created a webhook.
+        # Only while they are switched on, so that an old mistake in a feature
+        # that is off does not stop another setting being saved.
+        if as_bool(values_dict.get("webhooks_enabled"), False):
+            for field in ("webhook_allowlist", "webhook_http_allowlist"):
+                unused = Allowlist.from_entries(_entries(values_dict.get(field))).rejected
+                if unused:
+                    errors_dict[field] = ". ".join(unused[:5]) + "."
+
         # Sensors that read "on" when shut: a wrong id here would leave a door
         # reported the wrong way round.
         problem = reversed_contacts_problem(values_dict.get("contacts_on_when_shut"),
@@ -1341,7 +1508,13 @@ class Plugin(indigo.PluginBase):
         Per-trigger filtering is done via Trigger Conditions checking those
         substitutions (Indigo's standard mechanism — no custom code needed).
 
-        Returns a small dict the MCP tool serialises back to Claude.
+        Indigo passes the payload from API 3.7 (Indigo 2025.1). Before that the
+        trigger is fired without it, and the reply says so. With more than one
+        trigger none is fired: they could not tell whose event it was.
+
+        Returns a small dict the MCP tool serialises back to Claude. Indigo does
+        not say whether a trigger's conditions let its actions run, so a trigger
+        is "asked", never "ran".
         """
         # data: serialise dicts/lists; preserve falsy non-None scalars (0, False)
         if isinstance(data, (dict, list)):
@@ -1357,28 +1530,59 @@ class Plugin(indigo.PluginBase):
             "source": source or "claude",
         }
 
-        fired = 0
-        for trigger in self.event_triggers.values():
-            if trigger.pluginTypeId == "claudeEvent":
-                try:
-                    # Pass the payload as trigger_data so it reaches condition/
-                    # embedded scripts (event_data) and the %%e:"name"%% /
-                    # %%e:"data"%% / %%e:"source"%% substitutions. Without this the
-                    # payload is silently dropped and name-filtered triggers can't
-                    # discriminate. (Signature confirmed live: execute(trigger,
-                    # ignoreConditions=False, trigger_data=None).)
-                    indigo.trigger.execute(trigger, trigger_data=payload)
-                    fired += 1
-                except Exception as e:
-                    self.logger.error(f"[Trigger] execute failed for claudeEvent (id={trigger.id}): {e}")
+        with_data = _takes_trigger_data()
+        # trigger_data reaches condition and embedded scripts (event_data) and
+        # the %%e:"name"%% substitutions.
+        extra = {"trigger_data": payload} if with_data else {}
+        ours = [t for t in list(self.event_triggers.values()) if t.pluginTypeId == "claudeEvent"]
+        if len(ours) > 1 and not with_data:
+            names = ", ".join(f"'{getattr(t, 'name', '')}' ({t.id})" for t in ours[:5])
+            return {"success": False, "event": event_name, "payload": payload,
+                    "triggers_matched": len(ours), "triggers_asked": 0, "triggers_failed": 0,
+                    "triggers": [],
+                    "error": (f"Nothing was run. Before Indigo 2025.1 a trigger cannot be told which "
+                              f"event was sent, so all {len(ours)} Claude Event triggers that are "
+                              f"switched on would run: {names}. Use fire_trigger with the one you "
+                              f"mean, or leave only one switched on.")}
+        triggers = []
+        for trigger in ours:
+            entry = {"id": trigger.id, "name": str(getattr(trigger, "name", "")), "asked": True}
+            try:
+                indigo.trigger.execute(trigger, **extra)
+            except Exception as e:
+                entry.update(asked=False, error=str(e) or type(e).__name__)
+                self.logger.error(f"[Trigger] execute failed for claudeEvent (id={trigger.id}): {e}")
+            triggers.append(entry)
+
+        failed = [t for t in triggers if not t["asked"]]
+        asked = len(triggers) - len(failed)
+        reply = {"success": not failed, "event": event_name, "payload": payload,
+                 "triggers_matched": len(triggers), "triggers_asked": asked,
+                 "triggers_failed": len(failed), "triggers": triggers}
+        if failed:
+            reply["error"] = (f"{len(failed)} of {len(triggers)} Claude Event trigger(s) could not "
+                              f"be run: " + "; ".join(f"'{t['name']}' ({t['id']}): {t['error']}"
+                                                     for t in failed[:5])
+                              + (f". The other {asked} were asked, so do not simply send it again"
+                                 if asked else ""))
+        elif asked:
+            reply["note"] = ("Each trigger was asked to run. One with conditions ran its actions "
+                             "only if they passed, which Indigo does not report.")
+        else:
+            reply["note"] = "No enabled trigger of type Claude Event exists, so nothing was run."
+        if triggers and not with_data:
+            reply["data_passed"] = False
+            reply["warning"] = ("This Indigo is older than 2025.1 and cannot pass the name and "
+                                "data to a trigger, so the trigger was run without them.")
 
         shown = short_label(event_name)
-        if fired:
-            self.logger.info(f"fire_claude_event '{shown}' fired {fired} trigger(s) "
+        if triggers:
+            self.logger.info(f"fire_claude_event '{shown}' asked {asked} trigger(s) to run"
+                             f"{f', {len(failed)} failed' if failed else ''} "
                              f"(source={short_label(source)})")
         else:
             self.logger.info(f"fire_claude_event '{shown}' — no Indigo triggers configured for claudeEvent")
-        return {"event": event_name, "payload": payload, "triggers_fired": fired}
+        return reply
 
     ########################################
     # Device Management
@@ -1389,7 +1593,7 @@ class Plugin(indigo.PluginBase):
         Called when a device should start communication.
         """
         if device.deviceTypeId == "mcpServer":
-            self.logger.info(f"MCP Server device started: {device.name}")
+            self.logger.debug(f"MCP Server device started: {device.name}")
             # Store reference to device
             self.mcp_server_device = device
 
@@ -1403,9 +1607,7 @@ class Plugin(indigo.PluginBase):
                 updates.append({"key": "serverStatus", "value": status})
             if device.states.get("accessMode") != "IWS":
                 updates.append({"key": "accessMode", "value": "IWS"})
-            new_activity = str(indigo.server.getTime())
-            if device.states.get("lastActivity") != new_activity:
-                updates.append({"key": "lastActivity", "value": new_activity})
+            # lastActivity is left alone: only a client's request is activity.
             if updates:
                 device.updateStatesOnServer(updates)
 
@@ -1414,7 +1616,7 @@ class Plugin(indigo.PluginBase):
         Called when a device should stop communication.
         """
         if device.deviceTypeId == "mcpServer":
-            self.logger.info(f"MCP Server device stopped: {device.name}")
+            self.logger.debug(f"MCP Server device stopped: {device.name}")
             # Update device state only if changed
             if device.states.get("serverStatus") != "Stopped":
                 device.updateStateOnServer(key="serverStatus", value="Stopped")
@@ -1470,6 +1672,11 @@ class Plugin(indigo.PluginBase):
         self._mark_index_dirty()
         self._note_cache_change("device")
         self._webhook_entity_deleted("device", dev)
+        if dev.id in confirm_gate.listed_device_ids():
+            self.logger.warning(
+                f"'{dev.name}' ({dev.id}) has been deleted, and it was on the list of devices to "
+                f"confirm. If you put another in its place, choose it under Configure > Also "
+                f"confirm these devices, or commands to it are not held.")
 
     def variableCreated(self, var: indigo.Variable) -> None:
         super().variableCreated(var)
@@ -1744,6 +1951,8 @@ class Plugin(indigo.PluginBase):
         except Exception as _e:
             self.logger.warning(f"\t⚠️  Could not apply Phase 2 settings to the "
                                 f"running handler: {_e}")
+
+        self._store_remembered()
 
         # Claude Code's connection (3.8.0): rewrite ~/.mcp.json at once when
         # the transport or the auto-configure box changed, rather than at

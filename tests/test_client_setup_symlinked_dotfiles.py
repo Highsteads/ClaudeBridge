@@ -59,7 +59,7 @@ def test_a_symlinked_settings_file_stays_a_link(tmp_path, hops):
 def test_a_symlinked_mcp_json_stays_a_link(tmp_path, hops):
     home, link, real = _linked(tmp_path, ".mcp.json", hops)
     real.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}), encoding="utf-8")
-    assert client_setup.update_mcp_json(home, tmp_path / "proxy.py", _LOG) is True
+    assert client_setup.update_mcp_json(home, tmp_path / "proxy.py", _LOG) == "added"
     assert link.is_symlink()
     data = json.loads(real.read_text(encoding="utf-8"))
     assert set(data["mcpServers"]) == {"other", client_setup.SERVER_KEY}

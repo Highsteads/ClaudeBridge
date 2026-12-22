@@ -121,7 +121,7 @@ def test_a_tools_list_whose_retry_fails_is_a_plain_connection_error(conns, capsy
     queue += [_Conn("request"), _Conn("getresponse")]
     proxy.post_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     reply = _out(capsys)[0]
-    assert "Connection error" in reply["error"]["message"]
+    assert "did not answer" in reply["error"]["message"]
     assert "may have already executed" not in reply["error"]["message"]
 
 
@@ -221,7 +221,7 @@ def test_a_401_picks_up_a_key_changed_on_disk(conns, capsys, monkeypatch, tmp_pa
     monkeypatch.setattr(proxy, "__file__", str(copy))
     monkeypatch.setattr(proxy, "BEARER_TOKEN", "old-key-for-tests")
     queue.append(_Conn(reply=[_Resp(401, raw=b"Unauthorized", content_type="text/plain")]))
-    proxy.post_message({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+    proxy.post_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert _out(capsys)[0]["result"] == {"ok": True}
     assert used[-1].sent[-1]["Authorization"] == "Bearer new-key-for-tests"
 
