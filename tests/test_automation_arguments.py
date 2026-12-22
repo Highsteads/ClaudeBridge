@@ -56,10 +56,10 @@ def test_null_checks_keep_their_default_of_on():
     assert ctx.automation_detail_handler.calls[1][2] == {"include_scripts": True}
 
 
-def test_investigate_event_nulls_take_the_defaults():
+def test_nulls_take_the_defaults_when_one_change_is_asked_for():
     ctx = _ctx()
-    call_tool(ctx, "investigate_event", device_id=5, occurrence=None, lookback_seconds=None,
-              lookahead_seconds=None, search_days=None)
+    call_tool(ctx, "explain_device_changes", device=5, occurrence=None, around_time="07:00",
+              lookback_seconds=None, lookahead_seconds=None, days=None)
     kwargs = ctx.automation_detail_handler.calls[0][2]
     assert (kwargs["occurrence"], kwargs["lookback_seconds"], kwargs["lookahead_seconds"],
             kwargs["search_days"]) == (1, 60, 5, 2)
@@ -84,25 +84,18 @@ def test_set_enabled_accepts_a_whole_float():
 
 # ── action groups by name ────────────────────────────────────────────────────
 
-def test_an_action_group_name_is_resolved(monkeypatch):
-    from mcp_server.toolsets import automations
-    monkeypatch.setattr(automations, "_resolve_action_group",
-                        lambda n: SimpleNamespace(id=42) if n == "Bedtime" else None)
+@pytest.mark.parametrize("asked", ["Bedtime", "17", 42])
+def test_an_action_group_goes_to_the_handler_as_it_was_given(asked):
     ctx = _ctx()
-    call_tool(ctx, "action_execute_group", action_group_id="Bedtime")
-    assert ctx.action_control_handler.calls == [("execute", (42, None), {})]
-    ctx = _ctx()
-    out = call_tool(ctx, "action_execute_group", action_group_id="Nothing Here")
-    assert out["success"] is False and "No action group" in out["error"]
-    _nothing_called(ctx)
-    ctx = _ctx()
-    call_tool(ctx, "action_execute_group", action_group_id="17")
-    assert ctx.action_control_handler.calls == [("execute", ("17", None), {})]
+    call_tool(ctx, "action_execute_group", action_group_id=asked)
+    assert ctx.action_control_handler.calls == [("execute", (asked,), {})]
 
 
 # ── webhook ids ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("value,expected", [(True, "error"), (2.7, "error"), ("hall", "error"),
+                                            ("1_2", "error"), ("+12", "error"),
+                                            (float("inf"), "error"),
                                             (5.0, 5), ("12", 12), (None, None)])
 def test_webhook_opt_int(value, expected):
     from mcp_server.tools.webhooks.webhook_handler import WebhookHandler

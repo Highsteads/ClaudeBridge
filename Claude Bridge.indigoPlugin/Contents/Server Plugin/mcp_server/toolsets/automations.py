@@ -9,16 +9,14 @@
 
 from typing import Any
 
-from ..common.names import as_id
+from ..common.command_check import NO_GROUP_DELAY
+from ..common.outcome import succeeded
 from ..common.paging import paged_reply, paging_args
 from ..registry import tool
+from ..tools.action_control import group_steps
 from ._schema import (AUTOMATION_ID, AUTOMATION_KIND, AUTOMATION_KINDS, DEVICE, bad_choice, boolean,
                       coerce_bool, enum, id_or_name, integer, number, refuse, string)
 from ..common.arg_coercion import SECONDS_RULE, whole_seconds
-from ..tools.base_handler import CallerError
-from ..tools.schedule_control.schedule_control_handler import (_resolve_action_group,
-                                                                _resolve_schedule,
-                                                                _resolve_trigger)
 from .devices import resolve_device
 
 
@@ -46,7 +44,7 @@ def _page_listing(result, key, offset, limit):
     """Page a handler's {"success", "count", key: [...]} reply; pass a
     failure through untouched."""
     if not isinstance(result, dict) or not isinstance(result.get(key), list) \
-            or result.get("success") is False:
+            or not succeeded(result):
         return result
     return paged_reply(result[key], key, offset, limit, base=result)
 
@@ -131,7 +129,7 @@ def get_dependencies(ctx, kind, id):
     if refusal:
         return refusal
     result = ctx.extended_tools_handler.get_dependencies(kind, id)
-    if kind in ("device", "variable") and isinstance(result, dict) and result.get("success"):
+    if kind in ("device", "variable") and isinstance(result, dict) and succeeded(result):
         result["see_also"] = ("find_automation_references gives role-tagged references, "
                               "action-group chains and script mentions for this "
                               f"{kind}; the server's graph above has none of those")
@@ -155,7 +153,7 @@ def get_dependencies(ctx, kind, id):
       properties={
           "entity_type": enum(["device", "variable", "action_group"],
                               "Kind of entity to find references to"),
-          "entity_id": number("Numeric entity ID"),
+          "entity_id": integer("Numeric entity ID"),
           "include_server_check": boolean("Also merge indigo getDependencies results "
                                           "(default true)"),
           "include_scripts": boolean("Also scan the Scripts and Python Scripts folders for the "
@@ -168,40 +166,6 @@ def find_automation_references(ctx, entity_type, entity_id, include_server_check
         entity_type, entity_id,
         include_server_check=coerce_bool(include_server_check, default=True),
         include_scripts=coerce_bool(include_scripts, default=True))
-
-
-@tool("investigate_event", scope="read", redact_output=True,
-      description=("Answer 'what caused this device change?' for one change, in depth: its "
-                   "likely cause with the evidence, everything that ran near it and why each "
-                   "was ruled in or out, and what is hidden from the event log. Found in the "
-                   "event log, or in stored history when the log has no line for it. A "
-                   "likelihood, never a certainty; no cause is named when none can be shown. "
-                   "explain_device_changes covers every change over days."),
-      properties={
-          "device_id": number("Device whose change to investigate (or use search_text)"),
-          "search_text": string("Log-line fragment to locate the target event instead of "
-                                "device_id; links to a device are then not checked"),
-          "around_time": string("Investigate the change nearest this time, within 5 minutes "
-                                "(HH:MM[:SS], the last time it was that, or full "
-                                "YYYY-MM-DD HH:MM:SS for any day)"),
-          "occurrence": number("1 = most recent change, 2 = one before, ... (default 1)"),
-          "lookback_seconds": number("Candidate window before the event (default 60)"),
-          "lookahead_seconds": number("Candidate window after the event (default 5)"),
-          "search_days": number("How many days to search when around_time is not given "
-                                "(default 2, max 14)"),
-      })
-def investigate_event(ctx, device_id=None, search_text=None, around_time=None, occurrence=None,
-                      lookback_seconds=None, lookahead_seconds=None, search_days=None):
-    # A null means "not given" and takes the documented default. Some clients
-    # send every property, and int(None) used to fail the whole call.
-    occurrence = 1 if occurrence is None else occurrence
-    lookback_seconds = 60 if lookback_seconds is None else lookback_seconds
-    lookahead_seconds = 5 if lookahead_seconds is None else lookahead_seconds
-    search_days = 2 if search_days is None else search_days
-    return ctx.automation_detail_handler.investigate_event(
-        device_id=device_id, search_text=search_text, around_time=around_time,
-        occurrence=occurrence, lookback_seconds=lookback_seconds,
-        lookahead_seconds=lookahead_seconds, search_days=search_days)
 
 
 @tool("who_controls", scope="read", redact_output=True,
@@ -241,41 +205,69 @@ def who_controls(ctx, device, include_scripts=True, include_plugins=True,
 
 
 @tool("explain_device_changes", scope="read", redact_output=True,
-      description=("What changed one device, every time, over the last days: each change "
-                   "with its day, what happened and the most likely cause (a trigger, schedule "
-                   "or action group that ran just before and does that to it, or Claude Bridge "
-                   "itself), plus a summary by cause with the times it happened. Where no "
-                   "cause can be shown it says so, and names automations hidden from the event "
-                   "log as possible. Narrow it "
-                   "with between ('19:30-20:30', may cross midnight) and contains ('on', "
-                   "'off', 'brightness'). Use it for 'what turned this on at 8pm last week?' "
-                   "or 'why does this keep coming on?'; investigate_event looks at one change "
-                   "in more depth."),
+      description=("What changed a device, and what most likely caused it. Every change over the "
+                   "last days, each with its day, what happened and the likely cause (a trigger, "
+                   "schedule or action group that ran just before and does that to it, Claude "
+                   "Bridge, or the device's own switch), and a summary by cause. Narrow it with "
+                   "between ('19:30-20:30', may cross midnight) and contains ('on', 'off', "
+                   "'brightness'). With around_time or occurrence it takes one change in depth: "
+                   "all that ran near it, and why each was ruled in or out. Where no cause can "
+                   "be shown it says so, and names automations hidden from the event log as "
+                   "possible. For 'what turned this on at 8pm?' and 'why does this keep coming "
+                   "on?'."),
       properties={
           "device": DEVICE,
-          "days": number("How many days back to look (default 7, most 14)"),
+          "days": number("How many days back to look (default 7, or 2 for one change; most 14)"),
           "between": string("Only changes in this time of day, e.g. '19:30-20:30'"),
           "contains": string("Only changes whose text has this word, e.g. 'on'"),
-          "limit": number("Most changes to list, newest first (default 50, most 200)"),
-          "lookback_seconds": number("How long before a change to look for its cause "
-                                     "(default 60, most 3600); raise it for long delays"),
-      },
-      required=["device"])
-def explain_device_changes(ctx, device, days=None, between=None, contains=None, limit=None,
-                           lookback_seconds=None):
-    device_id, match, refusal = resolve_device(ctx, device)
+          "limit": integer("Most changes to list, newest first (default 50, most 200)"),
+          "around_time": string("One change: the nearest to this time, within 5 minutes "
+                                "(HH:MM[:SS], the last time it was that, or full "
+                                "YYYY-MM-DD HH:MM:SS for any day)"),
+          "occurrence": integer("One change: 1 = the most recent, 2 = the one before, ..."),
+          "search_text": string("One change, by a piece of its log line, in place of a device; "
+                                "links to a device are then not checked"),
+          "lookback_seconds": integer("How long before a change to look for its cause "
+                                      "(default 60, most 3600); raise it for long delays"),
+          "lookahead_seconds": integer("One change: how long after it to look (default 5)"),
+      })
+def explain_device_changes(ctx, device=None, days=None, between=None, contains=None, limit=None,
+                           around_time=None, occurrence=None, search_text=None,
+                           lookback_seconds=None, lookahead_seconds=None):
+    # A null means "not given": some clients send every property.
+    if device is None and not search_text:
+        return refuse("explain_device_changes: give a device, or search_text for a piece of a "
+                      "log line")
+    if device is not None and search_text:
+        return refuse("explain_device_changes: give a device or search_text, not both. With a "
+                      "device, contains picks changes by their words")
+    device_id, match, refusal = (None, None, None) if device is None \
+        else resolve_device(ctx, device)
     if refusal:
         return refusal
-    for name, value in (("days", days), ("limit", limit),
-                        ("lookback_seconds", lookback_seconds)):
+    for name, value in (("days", days), ("limit", limit), ("occurrence", occurrence),
+                        ("lookback_seconds", lookback_seconds),
+                        ("lookahead_seconds", lookahead_seconds)):
         if value is not None and (isinstance(value, bool) or not _is_number(value)):
             return refuse(f"explain_device_changes: {name} must be a number, got {value!r}")
-    result = ctx.device_control_map.explain_device_changes(
-        device_id,
-        days=7 if days is None else days,
-        between=between, contains=contains,
-        limit=50 if limit is None else limit,
-        lookback_seconds=60 if lookback_seconds is None else lookback_seconds)
+    if occurrence is not None and float(occurrence) < 1:
+        return refuse(f"explain_device_changes: occurrence counts back from the most recent "
+                      f"change, which is 1, got {occurrence!r}")
+    if occurrence is not None and float(occurrence) > 1 and around_time:
+        return refuse("explain_device_changes: give around_time or occurrence, not both. "
+                      "around_time takes the change nearest to that time.")
+    lookback_seconds = 60 if lookback_seconds is None else lookback_seconds
+    if around_time or occurrence is not None or search_text:
+        result = ctx.automation_detail_handler.explain_one_change(
+            device_id=device_id, search_text=search_text, around_time=around_time,
+            occurrence=1 if occurrence is None else occurrence,
+            between=between, contains=contains, lookback_seconds=lookback_seconds,
+            lookahead_seconds=5 if lookahead_seconds is None else lookahead_seconds,
+            search_days=2 if days is None else days)
+    else:
+        result = ctx.device_control_map.explain_device_changes(
+            device_id, days=7 if days is None else days, between=between, contains=contains,
+            limit=50 if limit is None else limit, lookback_seconds=lookback_seconds)
     if isinstance(result, dict) and match:
         result.update(match)
     return result
@@ -293,25 +285,17 @@ def _is_number(value):
 
 @tool("action_execute_group", scope="write", actuates="automation",
       invalidates={"action_group", "device", "variable"},
-      description="Execute an action group, by ID or exact name",
+      description=("Run an action group now, by ID or exact name. The reply lists what its own "
+                   "steps act on, but not whether they worked: read the devices for that."),
       properties={"action_group_id": id_or_name("The action group's ID, or its exact name "
-                                                "(case-insensitive)"),
-                  "delay": integer("Leave out: Indigo cannot delay an action group, so any "
-                                   "wait is refused and nothing runs")},
-      required=["action_group_id"])
-def action_execute_group(ctx, action_group_id, delay=None):
-    # The handler takes an integer id only, so a name used to come back as
-    # "action_group_id must be an integer". Resolve it here, by exact name.
-    if isinstance(action_group_id, str) and as_id(action_group_id, signed=True) is None:
-        try:
-            group = _resolve_action_group(action_group_id)
-        except CallerError as exc:
-            return refuse(str(exc))
-        if group is None:
-            return refuse(f"No action group is called '{action_group_id}'. Give its ID "
-                          f"(list_action_groups) or its exact name.")
-        action_group_id = group.id
-    return ctx.action_control_handler.execute(action_group_id, delay)
+                                                "(case-insensitive)")},
+      required=["action_group_id"], retired={"delay": NO_GROUP_DELAY})
+def action_execute_group(ctx, action_group_id):
+    result = ctx.action_control_handler.execute(action_group_id)
+    if isinstance(result, dict) and succeeded(result):
+        result.update(group_steps.describe(getattr(ctx, "indidb_store", None),
+                                           result.get("action_group_id")))
+    return result
 
 
 @tool("execute_schedule_now", scope="write", invalidates={"schedule", "device", "variable"},
@@ -323,17 +307,6 @@ def action_execute_group(ctx, action_group_id, delay=None):
                                                "false)")},
       required=["schedule_id"])
 def execute_schedule_now(ctx, schedule_id, ignore_conditions=None):
-    # The handler takes a numeric id only, so a name (which the schema and the
-    # confirm step both accept) failed after the token was spent (finding 126).
-    if isinstance(schedule_id, str) and as_id(schedule_id, signed=True) is None:
-        try:
-            sched = _resolve_schedule(schedule_id)
-        except CallerError as exc:
-            return refuse(str(exc))
-        if sched is None:
-            return refuse(f"No schedule is called '{schedule_id}'. Give its ID "
-                          f"(list_schedules) or its exact name.")
-        schedule_id = sched.id
     ignore = coerce_bool(ignore_conditions, default=False)
     result = ctx.extended_tools_handler.execute_schedule_now(schedule_id,
                                                              ignore_conditions=ignore)
@@ -360,7 +333,7 @@ def _note_conditions(ctx, result: Any, kind: str, id_key: str) -> None:
     its actions only if they pass, and this reply cannot tell whether they
     did (finding 119). Read from the structure database; when that cannot be
     read, say so rather than imply the actions ran."""
-    if not isinstance(result, dict) or result.get("success") is not True:
+    if not isinstance(result, dict) or not succeeded(result):
         return
     from ..adapters.indidb.schema import CONDITION_TYPES
     record = None
@@ -419,7 +392,7 @@ def fire_indigo_event(ctx, name, data=None, source="claude"):
                    "the change (delay_seconds) and/or switch it back after duration_seconds — "
                    "e.g. silence a motion trigger for 30 minutes. A duration on something "
                    "already in the state asked for is refused: Indigo would switch it to the "
-                   "opposite at the end."),
+                   "opposite at the end. The reply gives the state read back."),
       properties={
           "kind": enum(["trigger", "schedule"], "trigger or schedule"),
           "id": AUTOMATION_ID,
@@ -454,9 +427,9 @@ def set_enabled(ctx, kind, id, enabled, delay_seconds=None, duration_seconds=Non
                    "and description. A trigger watching a device state or a variable can also "
                    "have its event re-pointed: device_id, state_selector, state_change_type, "
                    "state_value, variable_id, variable_change_type, variable_value (change types "
-                   "accept e.g. 'becomes_true', 'becomes_false', 'changes'). Schedule timing, "
-                   "action steps and conditions cannot be edited through the API (Indigo UI "
-                   "only)."),
+                   "accept e.g. 'becomes_true', 'becomes_false', 'changes'). A state the device "
+                   "does not have is refused; capitals do not matter. Schedule timing, action "
+                   "steps and conditions cannot be edited through the API (Indigo UI only)."),
       properties={
           "kind": AUTOMATION_KIND,
           "id": AUTOMATION_ID,
@@ -477,7 +450,7 @@ def update_automation(ctx, kind, id, fields):
                    "use it (a trigger that runs a deleted action group) go too, or lose a "
                    "step: the refusal that asks for confirm=true names them, and the reply "
                    "lists in also_deleted what went."),
-      properties={"kind": AUTOMATION_KIND, "id": id_or_name("Numeric id")},
+      properties={"kind": AUTOMATION_KIND, "id": AUTOMATION_ID},
       required=["kind", "id"])
 def delete_automation(ctx, kind, id):
     refusal = _check_kind(kind)
@@ -516,13 +489,6 @@ def remove_delayed_actions(ctx, kind, id=None):
         if isinstance(result, dict):
             result.update(match)
         return result
-    resolver = _resolve_schedule if kind == "schedule" else _resolve_trigger
-    try:
-        elem = resolver(id)
-    except CallerError as exc:
-        return refuse(str(exc))
-    if elem is None:
-        return refuse(f"No {kind} matches '{id}' — give its ID or its exact name")
     if kind == "schedule":
-        return ext.schedule_remove_delayed_actions(elem.id)
-    return ext.trigger_remove_delayed_actions(elem.id)
+        return ext.schedule_remove_delayed_actions(id)
+    return ext.trigger_remove_delayed_actions(id)

@@ -34,29 +34,29 @@ Scope: ADMIN.
 import logging
 import os
 import subprocess
-import traceback
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 try:
     import indigo
 except ImportError:
     pass
 
+from ...common import exec_lock, run_host
 from ...common.output_clip import clip_into
+from ...common.text_safety import exception_text, short_label
 from ..base_handler import BaseToolHandler
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 
-# Ceiling for execute_plugin_menu_item's caller-supplied timeout. Dispatch is
-# single-threaded, so this subprocess.run blocks EVERY other tool call and every
-# device callback for its whole duration — an uncapped caller value (timeout=3600)
-# was a one-hour freeze of the entire plugin. The AppleScript also activates the
-# Indigo GUI, so a modal dialog or a permissions prompt holds it for the full
-# budget rather than erroring.
-_MENU_ITEM_TIMEOUT_MAX     = 60
-_MENU_ITEM_TIMEOUT_DEFAULT = 15
+# How long the two menu tools wait for osascript. Dispatch is single-threaded, so
+# this subprocess.run blocks EVERY other tool call and every device callback for
+# its whole duration, and the most is the same as for any other wait. The
+# AppleScript also activates the Indigo GUI, so a modal dialog or a permissions
+# prompt holds it for the full budget rather than erroring.
+MENU_WAIT_MAX     = exec_lock.MAX_WAIT_SECONDS
+MENU_WAIT_DEFAULT = 8
 
 # Absolute path — the plugin host's PATH is not the shell's, so a bare binary
 # name can raise FileNotFoundError. Fall back to the bare name only if the
@@ -102,6 +102,16 @@ _INDIGO_MENU_REFUSALS = (
     (("stop", "start", "restart", "shut down"), _SERVER_REASON),
     (("connect", "disconnect", "close connection"), _CONNECTION_REASON),
 )
+
+
+def menu_path(path: Any) -> List[str]:
+    """A caller's menu path as the client tool uses it: each name trimmed, the
+    blank ones left out. The hold on what cannot be undone reads it this way
+    too, so that it judges the very path that would be clicked."""
+    if isinstance(path, str):
+        path = [path]
+    names = [str(name).strip() for name in path] if isinstance(path, (list, tuple)) else []
+    return [name for name in names if name]
 
 
 def _forbidden_reason(path) -> Optional[str]:
@@ -151,6 +161,15 @@ def _indigo_app_name() -> str:
         return "Indigo"
 
 
+def _menu_wait(timeout: Any) -> int:
+    """A caller's timeout in whole seconds, from 1 to MENU_WAIT_MAX."""
+    try:
+        seconds = int(timeout)
+    except (TypeError, ValueError, OverflowError):
+        seconds = MENU_WAIT_DEFAULT
+    return max(1, min(seconds, MENU_WAIT_MAX))
+
+
 class ScriptingShellHandler(BaseToolHandler):
     """Arbitrary-Python and plugin-menu-item execution."""
 
@@ -184,8 +203,6 @@ class ScriptingShellHandler(BaseToolHandler):
         The run waits up to wait_seconds; one still going after that returns a
         job_id to collect it with (see common/exec_lock.py).
         """
-        from ...common import exec_lock
-
         self.log_incoming_request(
             "execute_indigo_python",
             {"code_len": len(code or ""), "mode": mode, "job_id": job_id},
@@ -201,59 +218,56 @@ class ScriptingShellHandler(BaseToolHandler):
             return {"success": False,
                     "error": f"mode must be 'exec' or 'eval', got {mode!r}"}
 
-        def _work() -> Dict[str, Any]:
-            ns: Dict[str, Any] = {"__name__": "__mcp_exec__", "indigo": indigo}
-            error_msg = tb_text = value_repr = None
-            # What this worker thread prints is captured; other threads of
-            # the plugin host print as normal (exec_lock.captured_output).
-            with exec_lock.captured_output() as (captured_out, captured_err):
-                try:
-                    if mode == "eval":
-                        value = eval(compile(code, "<mcp_exec>", "eval"), ns)  # noqa: S307
-                        try:
-                            value_repr = repr(value)
-                        except Exception as repr_exc:
-                            value_repr = f"<repr failed: {repr_exc}>"
-                    else:
-                        exec(compile(code, "<mcp_exec>", "exec"), ns)  # noqa: S102
-                except SystemExit as exc:
-                    # sys.exit() / sys.exit(0) is a clean finish; sys.exit(1)
-                    # or sys.exit("message") is the code saying it failed.
-                    if exc.code is not None and exc.code != 0:
-                        error_msg = f"SystemExit: {exc.code}"
-                except Exception as exc:
-                    error_msg = f"{type(exc).__name__}: {exc}"
-                    tb_text = traceback.format_exc()
+        def _body(ns: Dict[str, Any]) -> Optional[str]:
+            if mode != "eval":
+                exec(compile(code, "<mcp_exec>", "exec", dont_inherit=True), ns)  # noqa: S102
+                return None
+            value = eval(compile(code, "<mcp_exec>", "eval", dont_inherit=True), ns)  # noqa: S307
+            try:
+                return repr(value)
+            except BaseException as exc:        # noqa: BLE001 - the expression itself worked
+                return f"<repr failed: {exception_text(exc)}>"
 
-            failed = error_msg is not None
-            result: Dict[str, Any] = {"success": not failed, "mode": mode}
-            clip_into(result, "stdout", captured_out.getvalue(), 8000,
-                      failed=failed, total=captured_out.total)
-            clip_into(result, "stderr", captured_err.getvalue(), 4000,
-                      failed=failed, total=captured_err.total)
-            if mode == "eval" and value_repr is not None:
-                clip_into(result, "value", value_repr, 4000, failed=failed)
-            if error_msg:
-                result["error"] = error_msg
-                # Keep the TAIL: the exception itself is the last line, and a deep
-                # traceback cut from the front used to lose exactly that line.
-                clip_into(result, "traceback", tb_text, 4000, keep="tail", failed=True)
+        def _work() -> Dict[str, Any]:
+            outcome = run_host.run("__mcp_exec__", _body, indigo=indigo)
+            result: Dict[str, Any] = {"success": False, "mode": mode}
+            outcome.add_to(result, 8000, 4000)
+            if outcome.value is not None:
+                clip_into(result, "value", outcome.value, 4000)
+            elif result["success"] and outcome.printed_nothing:
+                result["note"] = (run_host.NOTHING_PRINTED + " To see a value use print(), or "
+                                  "mode='eval' for a single expression.")
             # A failure here is the CALLER's code, returned in the reply — not a
             # fault in Claude Bridge — so it logs at DEBUG. At WARNING/ERROR it
             # filled the event log (and Log_Error_Watch) with red lines.
             self.log_tool_outcome(
                 "execute_indigo_python", result["success"],
-                f"mode={mode}" + (f" — ERROR: {error_msg}" if error_msg else ""),
+                f"mode={mode}" + (f" — ERROR: {result['error']}" if "error" in result else ""),
                 level=logging.DEBUG)
             return result
 
-        job, busy = exec_lock.start("execute_indigo_python", f"mode={mode}", _work)
+        job, busy = exec_lock.start("execute_indigo_python", f"mode={mode}", _work,
+                                    code=code)
         if busy:
             self.log_tool_outcome("execute_indigo_python", False,
                                   f"refused — job {busy['running_job_id']} holds the capture",
                                   level=logging.DEBUG)
             return busy
         return exec_lock.wait(job, wait_seconds)
+
+    def _no_answer(self, tool: str, seconds: int, what: str,
+                   clicked: bool = True) -> Dict[str, Any]:
+        """The reply when osascript ran out of time. The click comes before the
+        wait for the item's work to end, so it may well have happened."""
+        result: Dict[str, Any] = {
+            "success": False, "timed_out": True,
+            "error": f"No answer from the Indigo client within {seconds} s."}
+        if clicked:
+            result["error"] += (" The click may have been carried out; look before trying "
+                                "again.")
+            result["may_have_run"] = True
+        self.log_tool_outcome(tool, False, f"{what} — {result['error']}")
+        return result
 
     # ────────────────────────────────────────────────────────────────────────
     # execute_plugin_menu_item
@@ -263,7 +277,7 @@ class ScriptingShellHandler(BaseToolHandler):
         self,
         plugin_name: str,
         menu_item_name: str,
-        timeout: int = 15,
+        timeout: int = MENU_WAIT_DEFAULT,
     ) -> Dict[str, Any]:
         """
         Click a plugin's menu item under the Indigo client's Plugins menu.
@@ -303,12 +317,7 @@ class ScriptingShellHandler(BaseToolHandler):
                 ),
             }
 
-        # Clamp the caller's timeout: this call blocks the whole plugin.
-        try:
-            timeout = int(timeout)
-        except (TypeError, ValueError):
-            timeout = _MENU_ITEM_TIMEOUT_DEFAULT
-        timeout = max(1, min(timeout, _MENU_ITEM_TIMEOUT_MAX))
+        timeout = _menu_wait(timeout)       # this call blocks the whole plugin
 
         app = _indigo_app_name()
 
@@ -338,8 +347,8 @@ class ScriptingShellHandler(BaseToolHandler):
                 encoding="utf-8", errors="replace",
             )
         except subprocess.TimeoutExpired:
-            return {"success": False,
-                    "error": f"osascript timed out after {timeout}s"}
+            return self._no_answer("execute_plugin_menu_item", timeout,
+                                   f"{plugin_name} -> {menu_item_name}")
         except Exception as exc:
             return self.handle_exception(exc, "execute_plugin_menu_item")
 
@@ -360,7 +369,7 @@ class ScriptingShellHandler(BaseToolHandler):
 
         self.log_tool_outcome(
             "execute_plugin_menu_item", ok,
-            f"{plugin_name} -> {menu_item_name}"
+            f"{short_label(plugin_name)} -> {short_label(menu_item_name)}"
             + (f" — ERROR: {stderr}" if not ok and stderr else ""),
         )
         return result
@@ -395,7 +404,7 @@ class ScriptingShellHandler(BaseToolHandler):
         self,
         path,
         list_only: bool = False,
-        timeout: int = 15,
+        timeout: int = MENU_WAIT_DEFAULT,
     ) -> Dict[str, Any]:
         """
         Click (or list) any item in the Indigo client's own menu bar.
@@ -410,9 +419,7 @@ class ScriptingShellHandler(BaseToolHandler):
         Requires the Indigo GUI client to be running and System Events GUI
         scripting permission granted to whatever invokes osascript.
         """
-        if isinstance(path, str):
-            path = [path]
-        path = [str(seg).strip() for seg in (path or []) if str(seg).strip()]
+        path = menu_path(path)
 
         self.log_incoming_request(
             "execute_client_menu_item",
@@ -440,11 +447,7 @@ class ScriptingShellHandler(BaseToolHandler):
         if refusal:
             return {"success": False, "error": refusal}
 
-        try:
-            timeout = int(timeout)
-        except (TypeError, ValueError):
-            timeout = _MENU_ITEM_TIMEOUT_DEFAULT
-        timeout = max(1, min(timeout, _MENU_ITEM_TIMEOUT_MAX))
+        timeout = _menu_wait(timeout)
 
         app = _indigo_app_name()
 
@@ -507,8 +510,8 @@ class ScriptingShellHandler(BaseToolHandler):
                 encoding="utf-8", errors="replace",
             )
         except subprocess.TimeoutExpired:
-            return {"success": False,
-                    "error": f"osascript timed out after {timeout}s"}
+            return self._no_answer("execute_client_menu_item", timeout,
+                                   " -> ".join(path or ["(menu bar)"]), clicked=not list_only)
         except Exception as exc:
             return self.handle_exception(exc, "execute_client_menu_item")
 
@@ -533,7 +536,7 @@ class ScriptingShellHandler(BaseToolHandler):
 
         self.log_tool_outcome(
             "execute_client_menu_item", ok,
-            ("listed " if list_only else "clicked ") + " -> ".join(path or ["(menu bar)"])
+            ("listed " if list_only else "clicked ") + short_label(" -> ".join(path or ["(menu bar)"]))
             + (f" — ERROR: {stderr}" if not ok and stderr else ""),
         )
         return result

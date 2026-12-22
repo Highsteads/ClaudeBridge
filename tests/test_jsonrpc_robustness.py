@@ -18,6 +18,7 @@ from collections import deque
 
 import pytest
 
+from conftest import refusal_of
 from mcp_server.common.tool_cache import ToolCache
 from mcp_server.mcp_handler import MCPHandler
 from mcp_server.security import RateLimiter, ScopeManager
@@ -124,17 +125,16 @@ def test_arguments_that_are_not_an_object_are_invalid_params(tmp_path):
     assert "must be a JSON object" in reply["error"]["message"]
 
 
-def test_a_coercion_fault_is_invalid_params_not_internal_error(tmp_path, monkeypatch):
+def test_a_coercion_fault_is_a_refusal_not_an_internal_error(tmp_path, monkeypatch):
     import mcp_server.mcp_handler as mod
 
-    def _bad(args, props):
+    def _bad(args, props, required):
         raise ValueError("cannot read that")
 
     monkeypatch.setattr(mod, "coerce_to_schema", _bad)
     h = _handler(tmp_path, {"t": _tool(lambda **kw: "ok")})
     reply = h._handle_tools_call(8, {"name": "t", "arguments": {}})
-    assert reply["error"]["code"] == -32602
-    assert "cannot read that" in reply["error"]["message"]
+    assert "cannot read that" in refusal_of(reply)
 
 
 def test_unicode_digits_reach_the_tool_unchanged(tmp_path):
@@ -167,16 +167,14 @@ def test_a_null_required_argument_is_refused_by_name(tmp_path):
                                        properties={"device": {"type": "string"}},
                                        required=["device"])})
     reply = h._handle_tools_call(11, {"name": "t", "arguments": {"device": None}})
-    assert reply["error"]["code"] == -32602
-    assert "cannot be null" in reply["error"]["message"] and "device" in reply["error"]["message"]
+    assert "cannot be null" in refusal_of(reply) and "device" in refusal_of(reply)
     assert called == []
 
 
 def test_a_misnamed_null_argument_is_still_reported_as_unknown(tmp_path):
     h = _handler(tmp_path, {"t": _tool(lambda **kw: "ok", properties={"value": {"type": "boolean"}})})
     reply = h._handle_tools_call(12, {"name": "t", "arguments": {"enable": None}})
-    assert reply["error"]["code"] == -32602
-    assert "enable" in reply["error"]["message"]
+    assert "enable" in refusal_of(reply)
 
 
 # ── Item 9: the per-request line is DEBUG, not INFO ──────────────────────────

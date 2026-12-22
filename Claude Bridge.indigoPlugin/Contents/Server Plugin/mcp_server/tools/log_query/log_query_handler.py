@@ -20,6 +20,7 @@ if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...common import text_filter
 from ...common.log_levels import SOURCE_LEVELS as _LEVEL_WORDS
+from ...common.text_safety import short_label
 from ..base_handler import BaseToolHandler
 
 # ── Log-file location ────────────────────────────────────────────────────────
@@ -156,7 +157,7 @@ def _resolve_times(after: Optional[str], before: Optional[str], now: datetime):
     for label, value in (("after", after), ("before", before)):
         parsed[label] = None if value is None else _parse_time_param(value, now.date())
         if value is not None and parsed[label] is None:
-            return None, None, notes, (f"Could not parse '{label}' value: {value!r}. "
+            return None, None, notes, (f"Could not parse '{label}' value: '{short_label(value)}'. "
                                        f"Use {TIME_FORMS}.")
 
     def last_night(label: str, value: str) -> bool:
@@ -348,7 +349,7 @@ class LogQueryHandler(BaseToolHandler):
 
         limit is the ceiling line_count cannot exceed: _MAX_ENTRIES (read at
         call time) unless given, for the query_event_log tool, whose reply
-        carries every entry. None means no ceiling. investigate_event needs the
+        carries every entry. None means no ceiling. explain_device_changes needs the
         whole window — with the 2000 cap it saw only the newest day and a half
         whatever search_days said.
 

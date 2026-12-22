@@ -110,6 +110,13 @@ def steps_text(steps: List[Tuple[float, str]]) -> str:
     return ", then ".join(f"{what} at {clock_text(when)}" for when, what in steps)
 
 
+def how_to_cancel(kind: str, object_id: int) -> str:
+    """The call that takes a timer away. It needs more than the key that set
+    the timer may have, so every reply that names it says so."""
+    return (f"remove_delayed_actions (needs the admin scope) with kind '{kind}' and id "
+            f"{int(object_id)}")
+
+
 def pending_note(kind: str, object_id: int,
                  besides: Optional[List[Tuple[float, str]]] = None) -> Optional[str]:
     """What a plain command's reply must say when a timer Claude Bridge set
@@ -119,9 +126,8 @@ def pending_note(kind: str, object_id: int,
     if not steps:
         return None
     return (f"An earlier timer set by Claude Bridge will still {steps_text(steps)}: this "
-            f"command does not cancel it. To cancel it use remove_delayed_actions (needs the "
-            f"admin scope) with kind '{kind}' and id {int(object_id)}, which removes every "
-            f"timer waiting on that {kind}, whoever set it.")
+            f"command does not cancel it. To cancel it use {how_to_cancel(kind, object_id)}, "
+            f"which removes every timer waiting on that {kind}, whoever set it.")
 
 
 def add_note(reply: Any, note: Optional[str]) -> Any:

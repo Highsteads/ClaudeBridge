@@ -150,6 +150,7 @@ def test_a_near_miss_that_could_be_meant_stops_a_guess(asked, meant, rival, kind
     acted, why = _acts_on(_handler([meant, rival]), asked)
     assert acted is None and f"'{meant}' (ID 1000) has every word of it" in why
     assert f"but '{rival}' (ID 1001) is close" in why
+    assert "Nothing was switched" in why and "repeat with its id" in why
     assert _acts_on(_handler([meant, "Attic Fan"]), asked)[0] == meant
 
 
@@ -373,8 +374,8 @@ def test_a_near_miss_is_not_counted_as_also_matching(search):
 def test_near_misses_fill_a_reply_only_so_far(search):
     handler = _handler([f"Porch Plug {i}" for i in range(1, 31)])
     reply = search(handler, "all porch gates")           # "all" asks for 50 rows
-    assert len(_names(reply)) == 10 and reply["no_match"] is True
-    assert "Found 30 entities (showing top 10" in reply["summary"]
+    assert len(_names(reply)) == 5 and reply["no_match"] is True
+    assert "Found 30 entities (showing top 5" in reply["summary"]
 
 
 # ── what each kind of match is worth ─────────────────────────────────────────
@@ -453,7 +454,7 @@ def test_part_of_a_long_number_is_a_near_miss():
 @pytest.mark.parametrize("query", ["", "   "])
 def test_a_blank_query_is_refused(search, query):
     reply = search(_handler(["Porch Lamp"]), query)
-    assert reply["success"] is False and "list_devices" in reply["error"]
+    assert reply["success"] is False and "'query' must not be empty" in reply["error"]
 
 
 def test_a_very_long_query_is_refused_without_repeating_it(search):

@@ -155,3 +155,20 @@ def test_the_postgresql_login_spends_one_budget_across_every_candidate(monkeypat
                                     opener=opener)
     assert sum(waits) <= pgh.CONNECT_BUDGET
     assert "not tried" in str(err.value)
+
+
+def test_part_of_an_hour_is_kept_not_cut_away(tmp_path, hist):
+    _, handler, _ = hist
+    out = _call(tmp_path, handler, "device_history", {"device_id": DID, "hours": 0.4})
+    assert out["success"] is True and out["hours"] == 0.4
+    assert out["row_count"] == 1 and "window_note" not in out
+    out = _call(tmp_path, handler, "variable_history", {"variable": VID, "hours": "4.5"})
+    assert out["hours"] == 4.5 and out["row_count"] == 2
+
+
+def test_the_window_both_databases_are_given_keeps_part_of_an_hour():
+    from mcp_server.tools.plugin_dev_tools import history_window
+    now = datetime(2026, 6, 1, 12)
+    window, why = history_window.read_window(1.5, None, None, now, 744)
+    assert why is None and window.hours == 1.5
+    assert now - window.start == timedelta(minutes=90)

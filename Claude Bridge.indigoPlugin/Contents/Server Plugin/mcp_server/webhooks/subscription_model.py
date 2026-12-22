@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
+from ..common.names import whole_id
 from ..security.egress_guard import display_url
 from .event_model import new_event_id
 
@@ -218,11 +219,8 @@ class Subscription:
         if raw_eid in (None, ""):
             entity_id = None
         else:
-            try:
-                entity_id = int(raw_eid)
-            except (TypeError, ValueError):
-                entity_id = None
-                eid_corrupt = True
+            entity_id = whole_id(raw_eid)
+            eid_corrupt = entity_id is None
         sub = cls(
             webhook_url=d.get("webhook_url", ""),
             entity_type=d.get("entity_type", ""),

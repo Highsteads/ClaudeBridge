@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...common.indigo_device_types import IndigoDeviceType, DeviceClassifier, DeviceTypeResolver
-from ...common.json_encoder import KEYS_TO_KEEP_MINIMAL_DEVICES, filter_json
+from ...common.device_rows import slim_rows
+from ...common.walk import Rows, unreadable_in
 from ..base_handler import BaseToolHandler
 
 
@@ -76,6 +77,7 @@ class GetDevicesByTypeHandler(BaseToolHandler):
             filtered_devices = DeviceClassifier.filter_devices_by_type(all_devices, device_type)
 
             # Sort by name for consistent output
+            filtered_devices = list(filtered_devices)
             filtered_devices.sort(key=lambda d: d.get("name", "").lower())
 
             # Bound the response size on a big estate.
@@ -88,7 +90,7 @@ class GetDevicesByTypeHandler(BaseToolHandler):
             if truncated:
                 filtered_devices = filtered_devices[:limit]
             if detail != "full":
-                filtered_devices = filter_json(filtered_devices, KEYS_TO_KEEP_MINIMAL_DEVICES)
+                filtered_devices = slim_rows(filtered_devices)
 
             self.info_log(f"💡 Found {total_matched} '{device_type}' devices"
                           + (f" (returning first {limit})" if truncated else ""))
@@ -100,7 +102,7 @@ class GetDevicesByTypeHandler(BaseToolHandler):
                 "truncated": truncated,
                 "limit": limit,
                 "detail": "full" if detail == "full" else "slim",
-                "devices": filtered_devices,
+                "devices": Rows(filtered_devices, unreadable_in(all_devices)),
                 "success": True
             }
             

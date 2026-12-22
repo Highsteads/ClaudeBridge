@@ -46,10 +46,10 @@ _MOVE = {"device": "move_device_to_folder", "variable": "variable_move_to_folder
 @tool("move_to_folder", scope="write",
       invalidates={"device", "variable", "trigger", "schedule", "action_group"},
       description=("Move a device, variable, trigger, schedule or action group to a different "
-                   "folder of its own kind. folder_id=0 means the top level. A folder of "
-                   "another kind is refused, and the reply reads the object's folder back "
-                   "(success false if it did not move). A trigger, schedule or action group "
-                   "may be given by its exact name."),
+                   "folder of its own kind. A folder of another kind is refused with a list of "
+                   "that kind's folders and their ids, and the reply reads the object's folder "
+                   "back (success false if it did not move). A trigger, schedule or action "
+                   "group may be given by its exact name."),
       properties={
           "kind": enum(list(_MOVE), "What to move"),
           "id": id_or_name("Id of the object (a trigger, schedule or action group may be "

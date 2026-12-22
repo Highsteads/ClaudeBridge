@@ -17,7 +17,7 @@ Open **Plugins → Claude Bridge → Configure**. Every setting takes effect whe
 |---|---|
 | **Rate limit (per minute)** | How many requests each access key may make in a minute. Tool calls, resource reads and prompt fetches count, listing them does not. Every caller without a key shares one count, whatever session it opens. The default is 120, and it can be anything from 1 to 100,000. |
 | **Rate limit (per day)** | How many requests each access key may make in a day. The default is 5,000, and it can be anything from 1 to 10,000,000. |
-| **Read-cache TTL (seconds)** | How long the plugin keeps the answer to a question that only reads, so the same question asked again comes back at once. The default is 60 seconds, 0 turns it off, and the most is 300. It keeps at most 500 answers, dropping the oldest first. Anything that changes — through Claude or in Indigo — clears the answers it affects straight away. |
+| **Read-cache TTL (seconds)** | How long the plugin keeps the answer to a question that only reads, so the same question asked again comes back at once. The default is 60 seconds, 0 turns it off, and the most is 300. It keeps at most 500 answers, dropping the oldest first. A change to a device, a variable or an action group — through Claude or in Indigo — clears the answers it affects straight away. Indigo does not say when a folder, a trigger, a schedule or a plugin changes, so answers that show those are never kept, and an answer about devices is also dropped when a device folder has a new name. The energy history and the Mac's own figures can be as old as this setting. |
 
 Both limits count each access key separately, not each conversation. A key with the **admin** permission gets ten times both figures, and until you create a `scopes.json` (below) every key has admin, so on a new install the limits in force are 1,200 a minute and 50,000 a day. **Plugins → Claude Bridge → Print Plugin Health** shows the limits each key is held to.
 
@@ -54,6 +54,7 @@ Only a key with **admin** can create, list or delete webhooks. The [Security](se
 | Setting | What it does |
 |---|---|
 | **Ask Claude to confirm locks, doors and the devices listed below** | On when you install the plugin. A lock, a garage or door controller, any device in the list below, and any action group, trigger or schedule that acts on one or runs a script does nothing on the first request. So does `fire_indigo_event` when a Claude Event trigger would do one of those, and `all_devices` when a broadcast would reach one. Claude gets a one-time token and sends it back only if you asked for that action yourself, which makes it much less likely that an instruction it merely read (in a variable, a description, a log line or a web page) opens a door. You are not asked anything. It is not a lock on the door: Python, scripts, menu items and writes that make a trigger fire are not held, so it is a real barrier only for a key without admin. See [Security](security.md#the-confirm-step). |
+| **Ask me each time, not only Claude** | Off when you install the plugin, and shown only while the setting above is ticked. When it is on, Claude Code puts every held action in front of you and waits for your click, even if you have told it to always allow this server's tools. Reconnect Claude Code after changing it, because it reads the tool list when it connects. Only Claude Code takes notice of it at the time of writing: with any other client it changes nothing. A run with nobody there to click, such as a scheduled one, has its held actions refused. |
 | **Also confirm these devices** | A list of your devices: Command-click to pick several. Use it for anything that must not be switched by mistake: a door opener on a plain relay, a heater, the plug that powers the Indigo Mac. If a picked device is later deleted, saving tells you to pick again. |
 
 ### Doors that read backwards
@@ -61,6 +62,12 @@ Only a key with **admin** can create, list or delete webhooks. The [Security](se
 | Setting | What it does |
 |---|---|
 | **Sensors that read "on" when shut** | Most door and window sensors read "on" when open. Give the device ids of any that read "on" when shut, separated by commas, and the house summary, security section and report turn them round. Blank when you install the plugin. Saving checks that each id is a door or window sensor. The sensors a garage door device already uses need no entry, because the door's own state is used instead. |
+
+### Notifications
+
+| Setting | What it does |
+|---|---|
+| **Default notification sound** | The sound for a Pushover message when Claude names none, by Pushover's own name for it: `vibrate`, `none`, `bike`, `magic` and so on. Leave it blank to use the Pushover plugin's own default. |
 
 ### History database (PostgreSQL only)
 
@@ -118,6 +125,7 @@ What the plugin does with a mistake in the file:
 - **An entry still holding a placeholder** such as `REPLACE_WITH_...` lets nothing in, and the Event Log says the starter file has not been filled in.
 - **A file it cannot read** (broken JSON, a `scopes` value that is neither a list nor one scope name as a string) is refused whole. Whatever was in force before stays in force, every key exactly as it was. If the plugin has just started and has nothing to fall back on, every key gets read only until the file is fixed.
 - **A file that disappears** while the plugin is running changes nothing: the scopes loaded earlier stay in force and the Event Log shows an error. To go back to having no `scopes.json` on purpose, delete it and restart the plugin.
+- **A key with only some permissions** is shown only the tools it may use, so a read-only key gets a list about half as long. Claude keeps the list it was given until it reconnects, so reconnect after changing the file.
 - **A key with no permissions** sees nothing at all, not even the list of tools or the tool explorer page.
 
 ## The credentials file

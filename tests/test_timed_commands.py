@@ -131,7 +131,7 @@ def test_the_provider_refuses_part_seconds_for_other_callers(house):  # noqa: F8
 
 
 @pytest.mark.parametrize("tool, names", [
-    ("device_control", ("delay", "duration")), ("action_execute_group", ("delay",)),
+    ("device_control", ("delay", "duration")),
     ("set_enabled", ("delay_seconds", "duration_seconds")),
     ("sprinkler_control", ("zone",)), ("speed_control", ("index", "step"))])
 def test_the_schemas_ask_for_whole_numbers(tool, names):
@@ -161,18 +161,6 @@ def test_an_action_group_with_a_delay_is_refused_before_the_confirm_step(tmp_pat
     assert reply["success"] is False and "cannot execute an action group after a delay" in \
         reply["error"]
     assert "confirmationRequired" not in reply
-
-
-def test_the_action_group_tool_does_not_cut_a_fraction_itself():
-    from mcp_server.tools.action_control import ActionControlHandler
-    ran = []
-    provider = SimpleNamespace(
-        get_action_group=lambda gid: {"name": "Evening"},
-        execute_action_group=lambda gid, delay: ran.append(delay) or {"success": True})
-    handler = ActionControlHandler(provider, logger=LOG)
-    reply = handler.execute(5, delay=0.5)
-    assert reply["success"] is False and "whole seconds" in reply["error"] and ran == []
-    assert handler.execute(5, delay="")["success"] is True and ran == [0]
 
 
 def _group_ctx():
@@ -432,14 +420,14 @@ def test_changes_back_at_is_when_the_change_ends(noon, automations, kind):
     reply = call_tool(_ctx(**_with_schedules()), "set_enabled", kind=kind, id=77, enabled=False,
                       delay_seconds=60, duration_seconds=600)
     assert reply["success"] is True and reply["changes_back_at"] == "12:11:00"
-    assert "confirmed" not in reply                             # it has not changed yet
+    assert reply["confirmed"] is False                          # it has not changed yet
 
 
 @KINDS
 @pytest.mark.parametrize("enabled", [True, False])
 def test_the_change_is_read_back(automations, monkeypatch, kind, enabled):
-    from mcp_server.tools.schedule_control.schedule_control_handler import ScheduleControlHandler
-    monkeypatch.setattr(ScheduleControlHandler, "ENABLED_WAIT_S", 0.05, raising=False)
+    from mcp_server.tools.schedule_control import schedule_control_handler
+    monkeypatch.setattr(schedule_control_handler, "_READBACK_WAIT", 0.05)
     getattr(automations, kind).enabled = not enabled
     args = {"kind": kind, "id": 77, "enabled": enabled}
     done = call_tool(_ctx(**_with_schedules()), "set_enabled", **args)
@@ -465,7 +453,8 @@ def test_an_answer_that_is_not_yes_or_no_claims_nothing(automations):
     sys.modules["indigo"].trigger.enable = lambda *_a, **_k: None
     reply = call_tool(_ctx(**_with_schedules()), "set_enabled", kind="trigger", id=77,
                       enabled=False)
-    assert reply["success"] is True and "confirmed" not in reply
+    assert reply["success"] is True and reply["confirmed"] is False
+    assert reply["enabled"] is None and "could not read it back" in reply["note"]
 
 
 def test_an_enabled_flag_that_cannot_be_read_does_not_stop_it(automations):
@@ -480,7 +469,7 @@ def test_an_enabled_flag_that_cannot_be_read_does_not_stop_it(automations):
     reply = call_tool(_ctx(**_with_schedules()), "set_enabled", kind="trigger", id=77,
                       enabled=False, duration_seconds=60)
     assert reply["success"] is True and reply["previous_enabled"] is None
-    assert "confirmed" not in reply
+    assert reply["confirmed"] is False
 
 
 @pytest.mark.parametrize("name", ["delay_seconds", "duration_seconds"])

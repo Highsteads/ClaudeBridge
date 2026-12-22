@@ -99,6 +99,18 @@ def history_handler(tmp_path, monkeypatch):
     return handler
 
 
+@pytest.mark.parametrize("bent", [123.9, True, "12_3", "+123", "123.0", float("inf"), None])
+def test_an_id_that_is_not_whole_is_never_cut_to_another_devices(history_handler, bent):
+    assert history_handler.device_history(bent) == {
+        "success": False, "error": f"Bad device_id {bent!r}"}
+
+
+@pytest.mark.parametrize("form", [123, 123.0, "123", " 123 "])
+def test_every_way_of_writing_an_id_reads_the_same_history(history_handler, form):
+    out = history_handler.device_history(form, columns=["batterysoc"])
+    assert out["success"] is True and out["device_id"] == 123
+
+
 def test_history_unknown_column_is_hard_error(history_handler):
     result = history_handler.device_history(123, columns=["batterySok"])
     assert result["success"] is False

@@ -3,8 +3,9 @@ Custom JSON encoder for handling Indigo entity serialization.
 """
 
 import json
+import math
 from datetime import datetime, date
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 # Keys to keep for slim device representation (fast search results)
 KEYS_TO_KEEP_MINIMAL_DEVICES = [
@@ -25,6 +26,18 @@ KEYS_TO_KEEP_MINIMAL_DEVICES = [
     "lastChanged",
     "states",
 ]
+
+
+def finite_only(value: Any) -> Any:
+    """A copy with every infinity or NaN replaced by None. JSON has no word for
+    either, so a reader that is not Python refuses the whole text."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: finite_only(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_only(v) for v in value]
+    return value
 
 
 class IndigoJSONEncoder(json.JSONEncoder):
@@ -57,29 +70,51 @@ class IndigoJSONEncoder(json.JSONEncoder):
             # safe_json_dumps correct by construction, so the next tool to
             # return a nested indigo container cannot quietly regress.
             from .indigo_plain import to_plain
-            return to_plain(obj)
+            return finite_only(to_plain(obj))
         elif hasattr(obj, '__dict__'):
             # Handle custom objects by converting to dict, but exclude
             # underscore-prefixed (private) attributes so internal/credential
             # references aren't accidentally serialised into a tool response.
-            return {k: v for k, v in obj.__dict__.items() if not k.startswith('_')}
+            return {k: finite_only(v) for k, v in obj.__dict__.items()
+                    if not k.startswith('_')}
         
         # Let the base class raise TypeError for unsupported types
         return super().default(obj)
 
 
-def safe_json_dumps(data: Any, indent: int = 2) -> str:
+def safe_json_dumps(data: Any, indent: Optional[int] = None, ascii_only: bool = False) -> str:
     """
-    Safely serialize data to JSON string using custom encoder.
-    
+    Safely serialize data to JSON string using custom encoder. A NaN or an
+    infinity is written as null.
+
+    Without padding by default: an assistant reads these replies, not a person,
+    and the spaces and line ends of an indented one were 18% of everything the
+    server sent. Letters outside ASCII are kept as they are, so a pound sign is
+    one character and not six; wire_json escapes them for the journey.
+
     Args:
         data: Data to serialize
-        indent: JSON indentation level
-        
+        indent: Spaces to indent by, for text that a person will read
+        ascii_only: Escape every letter outside ASCII
+
     Returns:
         JSON string representation
     """
-    return json.dumps(data, cls=IndigoJSONEncoder, indent=indent)
+    how = {"cls": IndigoJSONEncoder, "indent": indent, "ensure_ascii": ascii_only,
+           "separators": (",", ":") if indent is None else None}
+    try:
+        return json.dumps(data, allow_nan=False, **how)
+    except ValueError as exc:
+        if "float" not in str(exc):
+            raise                        # a loop in the data, not a number
+    # Rare, so only now is the whole reply copied to find them.
+    return json.dumps(finite_only(data), **how)
+
+
+def wire_json(data: Any) -> str:
+    """The reply itself, as it goes to Indigo's web server. Plain ASCII: half
+    of an emoji handed to Indigo as it is can stop the plugin's process."""
+    return safe_json_dumps(data, ascii_only=True)
 
 
 def filter_json(json_obj: Union[Dict, List], keys_to_keep: List[str]) -> Union[Dict, List]:

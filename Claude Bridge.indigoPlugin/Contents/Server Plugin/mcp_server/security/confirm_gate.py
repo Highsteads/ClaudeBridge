@@ -60,6 +60,7 @@ from ..common.id_text import typed_id
 from ..common import names as object_names
 from ..common import command_check
 from ..common.arg_coercion import whole_seconds
+from ..common.refusals import CallerError, no_such
 # What a lock or a door is, in the one copy the status views use too.
 from ..common.device_roles import (ids_in_text, lock_state as _lock_state,
                                    prop_dicts as _prop_dicts, subtype_key as _subtype_key,
@@ -118,6 +119,19 @@ NOT_COVERED: Dict[str, str] = {
 
 def is_enabled() -> bool:
     return runtime_config.get_bool(ENABLED_KEY, True)
+
+
+# A client that honours this mark (Claude Code) puts the call in front of the
+# person every time, whatever its own permission rules say. Off unless the
+# owner chooses it: with nobody there to answer, a marked call is refused.
+PERSON_KEY = "confirm_by_person"
+ASK_A_PERSON = {"anthropic/requiresUserInteraction": True}
+
+
+def person_must_approve() -> bool:
+    """Whether the owner wants a person, not the assistant, to approve each
+    held action."""
+    return is_enabled() and runtime_config.get_bool(PERSON_KEY, False)
 
 
 def listed_device_ids(raw: Any = None) -> Set[int]:
@@ -734,17 +748,34 @@ def _dropped(tool_name: str, args: Dict[str, Any], device: Any) -> Optional[Dict
     if tool_name == "device_control" and action == "ping":
         return None
     return command_check.refused(
-        device, switching=tool_name == "device_control" and action in ("on", "off"))
+        device,
+        switching=tool_name == "device_control" and action in ("on", "off", "toggle"),
+        locking=tool_name == "lock_control") or _bad_schedule(tool_name, args, device)
+
+
+def _bad_schedule(tool_name: str, args: Dict[str, Any], device: Any
+                  ) -> Optional[Dict[str, Any]]:
+    """The refusal for a sprinkler schedule the tool would not take, judged by
+    the tool's own check."""
+    if tool_name != "sprinkler_control" or args.get("action") != "run" \
+            or args.get("schedule") is None \
+            or "SprinklerDevice" not in {c.__name__ for c in type(device).__mro__}:
+        return None                          # another kind is the tool's to refuse
+    from ..adapters.indigo_data_provider import IndigoDataProvider
+    try:
+        IndigoDataProvider.zone_minutes(device, args["schedule"])
+    except CallerError as bad:
+        return _refusal(str(bad))
+    return None
 
 
 def _bad_timing(tool_name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The refusal for a delay or duration the tool would not take."""
     try:
-        times = [whole_seconds(args.get(name), name) for name in ("delay", "duration")]
+        for name in ("delay", "duration"):
+            whole_seconds(args.get(name), name)
     except ValueError as bad:
         return _refusal(f"{tool_name}: {bad}")
-    if tool_name == "action_execute_group" and times[0]:
-        return _refusal(command_check.NO_GROUP_DELAY)
     return None
 
 
@@ -753,7 +784,7 @@ def resolve_target(ctx: Any, tool_name: str, args: Dict[str, Any]) -> Target:
     when the resolver itself fails; the dispatcher then holds the call. A call
     that would be refused whatever it acts on is refused here, before the
     confirm step."""
-    if tool_name in ("device_control", "action_execute_group"):
+    if tool_name == "device_control":
         bad = _bad_timing(tool_name, args)
         if bad:
             return Target(args=dict(args), refusal=bad)
@@ -766,11 +797,11 @@ def resolve_target(ctx: Any, tool_name: str, args: Dict[str, Any]) -> Target:
         return _resolve_copy_source(out, arg, value)
     if how == "device":
         from ..toolsets.devices import resolve_device
-        device_id, match, refusal = resolve_device(ctx, value)
+        device_id, match, refusal = resolve_device(ctx, value, tool_name)
         if refusal:
             return Target(args=out, refusal=refusal)
         if device_id not in indigo.devices:
-            return Target(args=out, refusal=_refusal(f"No device has id {device_id}"))
+            return Target(args=out, refusal=_refusal(no_such("device", device_id)))
         out[arg] = device_id
         device = indigo.devices[device_id]
         dropped = _dropped(tool_name, args, device)
@@ -817,7 +848,7 @@ def _resolve_copy_source(out: Dict[str, Any], arg: str, value: Any) -> Target:
             return Target(args=out, refusal=_refusal(
                 f"duplicate takes a device's numeric id, got {value!r}"))
         if did not in indigo.devices:
-            return Target(args=out, refusal=_refusal(f"No device has id {did}"))
+            return Target(args=out, refusal=_refusal(no_such("device", did)))
         out[arg] = did
         return Target(args=out, obj=indigo.devices[did])
     if kind in _COLLECTIONS:

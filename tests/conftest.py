@@ -318,12 +318,23 @@ DISPATCH_KEY  = "dispatch-admin-key-5093"
 DISPATCH_AUTH = {"authorization": f"Bearer {DISPATCH_KEY}"}
 
 
+def refusal_of(resp):
+    """Why a tools/call reply refused the arguments: it must be a tool result
+    marked as an error whose one text is the reason, never a JSON-RPC error."""
+    assert "error" not in resp and resp["result"]["isError"] is True, resp
+    (part,) = resp["result"]["content"]
+    assert part["type"] == "text" and not part["text"].startswith("{"), part
+    return part["text"]
+
+
 def dispatch_tool(tmp_path, tool_name, args, **ctx):
     """Call a registry tool through MCPHandler._handle_tools_call, the way a
     client's tools/call reaches it: scope check, argument coercion, the real
     tool function. `ctx` sets handler attributes the tool reaches
-    (plugin_control_handler=..., data_provider=...). Returns the parsed reply,
-    or the JSON-RPC error dict when the dispatcher refuses the call."""
+    (plugin_control_handler=..., data_provider=...). Returns the parsed reply.
+    A refusal by the dispatcher has `success` and `error` as one by the tool
+    itself has them: of the arguments, whose reply is plain text, and by a
+    JSON-RPC error, which gives its `code` and `message` too."""
     import json
     import logging
     import threading
@@ -353,5 +364,8 @@ def dispatch_tool(tmp_path, tool_name, args, **ctx):
     resp = h._handle_tools_call(1, {"name": tool_name, "arguments": args},
                                 headers=DISPATCH_AUTH)
     if "error" in resp:
-        return resp["error"]
-    return json.loads(resp["result"]["content"][0]["text"])
+        return {**resp["error"], "success": False, "error": resp["error"]["message"]}
+    text = resp["result"]["content"][0]["text"]
+    if resp["result"]["isError"] and not text.startswith("{"):
+        return {"success": False, "error": text}
+    return json.loads(text)

@@ -150,7 +150,7 @@ class _Plugin:
     def isRunning(self):
         return self.running
 
-    def executeAction(self, action, props=None):
+    def executeAction(self, action, props=None, waitUntilDone=True):
         self.actions.append((action, props))
 
 
@@ -203,9 +203,43 @@ def test_an_email_reply_says_handed_over_not_delivered(monkeypatch):
     assert "cannot see whether" in out["message"] and len(sent) == 1
 
 
+def test_the_log_line_of_an_email_names_nobody(monkeypatch, caplog):
+    """A key without admin can read the event log."""
+    provider = _provider(monkeypatch, _Plugin())
+    with caplog.at_level(logging.DEBUG):
+        provider.send_email("someone@example.com", "Secret subject", "b")
+
+        def _fails(*_a, **_k):
+            raise RuntimeError("someone@example.com was refused")
+        monkeypatch.setattr(indigo.server, "sendEmailTo", _fails, raising=False)
+        out = provider.send_email("someone@example.com", "Secret subject", "b")
+    assert out["success"] is False
+    assert "An email was handed to Email+" in caplog.text
+    assert "Error handing an email to Email+" in caplog.text
+    assert "someone" not in caplog.text and "Secret" not in caplog.text
+
+
+@pytest.mark.parametrize("named, configured, sent", [
+    (None, "", None), ("", "", None), (None, "vibrate", "vibrate"), ("bike", "vibrate", "bike"),
+    (" magic ", "", "magic")])
+def test_a_sound_nobody_chose_is_left_to_the_pushover_plugin(monkeypatch, named, configured,
+                                                             sent):
+    from mcp_server import runtime_config
+    from test_toolsets import call_tool
+    monkeypatch.setitem(runtime_config._config, "notification_sound", configured)
+    plugin = _Plugin()
+    ctx = SimpleNamespace(logger=LOG, data_provider=_provider(monkeypatch, plugin))
+    args = {} if named is None else {"sound": named}
+    reply = call_tool(ctx, "send_notification", title="t", message="m", **args)
+    props = plugin.actions[0][1]
+    assert props.get("msgSound") == sent and ("msgSound" in props) is (sent is not None)
+    assert reply["sound"] == (sent or "the Pushover plugin's default")
+
+
 def test_a_plugin_object_without_isrunning_is_judged_on_enabled(monkeypatch):
     plugin = SimpleNamespace(isEnabled=lambda: True, actions=[],
-                             executeAction=lambda a, props=None: plugin.actions.append(a))
+                             executeAction=lambda a, props=None, waitUntilDone=True:
+                             plugin.actions.append(a))
     out = _provider(monkeypatch, plugin).send_notification("t", "m")
     assert out["success"] is True and plugin.actions == ["send"]
 

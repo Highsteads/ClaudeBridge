@@ -12,12 +12,14 @@
 
 import json
 import logging
+import sys
 import threading
 from collections import deque
 from types import SimpleNamespace
 
 import pytest
 
+from conftest import refusal_of
 from mcp_server import registry, runtime_config
 from mcp_server.common.tool_cache import ToolCache
 from mcp_server.mcp_handler import MCPHandler
@@ -383,10 +385,20 @@ def test_a_form_that_names_nothing_is_refused_and_nothing_runs(tmp_path, tool, a
     assert "token" not in _payload(resp)
 
 
-def test_a_name_made_of_digits_is_read_as_an_id_by_the_tool_and_the_gate(tmp_path):
+@pytest.mark.parametrize("asked", ["2024", 2024])
+def test_a_name_made_of_digits_is_found_by_the_tool_and_the_gate(tmp_path, monkeypatch, asked):
+    monkeypatch.setitem(sys.modules, "indigo", confirm_gate.indigo)
     h = _handler(tmp_path)
-    resp = _call(h, "device_control", {"device": "2024", "action": "on"})
-    assert resp["result"]["isError"] is True and "No device has id 2024" in str(_payload(resp))
+    body = _payload(_call(h, "device_control", {"device": asked, "action": "on"}))
+    assert body["success"] is True and body["matched_device"] == "2024"
+    assert h.calls == [("turn_on", (DIGITS.id,), {"delay": 0, "duration": 0})]
+
+
+def test_a_number_that_is_neither_an_id_nor_a_name_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "indigo", confirm_gate.indigo)
+    h = _handler(tmp_path)
+    resp = _call(h, "device_control", {"device": "2025", "action": "on"})
+    assert resp["result"]["isError"] is True and "No device has id 2025" in str(_payload(resp))
     assert h.calls == []
 
 
@@ -428,6 +440,24 @@ def test_a_write_key_is_told_the_lookup_failed_not_that_it_needs_admin(tmp_path)
     body = _payload(resp)
     assert "error" not in resp and "could not look the device up" in body["error"]
     assert "admin" not in body["error"] and h.calls == []
+
+
+def test_a_confirmed_call_whose_lookup_fails_says_to_make_the_original_call_again(
+        tmp_path, monkeypatch):
+    # The token is spent by then, so "try again" would send Claude to confirm
+    # with a token that no longer works.
+    h = _handler(tmp_path)
+    held = _payload(_call(h, "device_control", {"device": 100000103, "action": "off"}))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("no answer")
+    monkeypatch.setattr(confirm_gate, "resolve_target", fail)
+    resp = _call(h, "confirm", {"token": held["token"]})
+    said = _payload(resp)["error"]
+    assert resp["result"]["isError"] is True and h.calls == []
+    assert "nothing was done; make the original call again if the person still wants it" in said
+    assert "Try again in a moment" not in said
+    assert h.change_log.entries[-1]["error"] == said
 
 
 class _UnreadableSettings(DimmerDevice):
@@ -970,9 +1000,10 @@ def test_nothing_found_says_no_match():
     assert out["no_match"] is True and out["total_count"] == 0
 
 
-def test_a_state_filtered_query_is_not_flagged():
+def test_a_filter_does_not_turn_a_near_miss_into_a_match():
+    # The rows all pass the filter; whether the words matched is another thing.
     out = _fmt([0.25], state=True, filtered=True)
-    assert "no_match" not in out and "partial_match" not in out["results"]["devices"][0]
+    assert out["no_match"] is True and out["results"]["devices"][0]["partial_match"] is True
 
 
 def test_a_state_word_with_no_filter_keeps_the_labels():
@@ -1111,10 +1142,18 @@ def test_a_confirmed_call_is_scope_checked_again_as_itself(tmp_path):
     assert resp["error"]["code"] == -32099 and h.calls == []
 
 
-def test_lock_control_is_held_whatever_the_device(tmp_path):
+def test_lock_control_is_held_whatever_may_be_a_lock(tmp_path, fake_indigo):
+    fake_indigo.devices[100000108] = _dev(RelayDevice, 100000108, "Shed Bolt")
+    h = _handler(tmp_path)
+    body = _payload(_call(h, "lock_control", {"device": 100000108, "action": "lock"}))
+    assert body["confirmationRequired"] is True and body["reason"] == "locking or unlocking"
+    assert h.calls == []
+
+
+def test_lock_control_of_a_lamp_is_refused_and_nobody_is_asked(tmp_path):
     h = _handler(tmp_path)
     body = _payload(_call(h, "lock_control", {"device": 100000104, "action": "lock"}))
-    assert body["confirmationRequired"] is True and body["reason"] == "locking or unlocking"
+    assert "is not a lock" in body["error"] and "confirmationRequired" not in body
     assert h.calls == []
 
 
@@ -1204,5 +1243,4 @@ def test_a_copy_whose_source_names_nothing_or_too_much_is_refused(tmp_path, args
 def test_a_copy_of_a_kind_duplicate_does_not_take_is_refused_by_the_tool(tmp_path):
     h = _handler(tmp_path)
     resp = _call(h, "duplicate", {"kind": "variable", "id": 1})
-    assert not _held(resp)
-    assert "kind must be one of" in _payload(resp)["error"]
+    assert "'kind' must be one of" in refusal_of(resp) and h.calls == []

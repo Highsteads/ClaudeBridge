@@ -38,7 +38,6 @@ app, the wall switch — is said in the reply's notes, not left to be assumed.
 import datetime
 import logging
 import os
-import re
 import xml.etree.ElementTree as ET
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -50,11 +49,13 @@ except ImportError:
 from ..base_handler import BaseToolHandler
 from ...adapters.indidb import schema
 from ...common import plugin_prefs, text_filter
+from ...common.arg_coercion import window_length
 from ...common.id_text import holds_id
+from ...common.refusals import no_such
 from ...common.script_refs import find_script_references, scripts_dirs, unread_note
 from . import change_engine, detail_renderer
 from .automation_detail_handler import live_variables, variables_holding
-from .change_words import matches_wanted
+from .change_words import in_window, matches_wanted, parse_between
 # Read from here by callers and tests that knew them here.
 from ...common.id_text import ids_in  # noqa: F401
 from .change_words import (change_direction, change_text, history_changes,  # noqa: F401
@@ -76,40 +77,11 @@ EXPLAIN_MAX_LIMIT = 200
 EXPLAIN_MAX_ENTRIES = 50000
 EXPLAIN_TIMES_SHOWN = 20
 
-_BETWEEN_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
-
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
              "Saturday", "Sunday")
 
 
 # ── Small pure helpers (tested directly) ─────────────────────────────────────
-
-def parse_between(text: Optional[str]) -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
-    """'19:30-20:30' -> ((1170, 1230), None) in minutes since midnight.
-
-    A window may cross midnight ('23:00-01:00'). Returns (None, None) for no
-    window and (None, message) for one that cannot be read.
-    """
-    if text is None or str(text).strip() == "":
-        return None, None
-    m = _BETWEEN_RE.match(str(text))
-    if not m:
-        return None, f"between must look like 19:30-20:30, got {text!r}"
-    h1, m1, h2, m2 = (int(g) for g in m.groups())
-    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
-        return None, f"between has an impossible time: {text!r}"
-    return (h1 * 60 + m1, h2 * 60 + m2), None
-
-
-def in_window(ts: datetime.datetime, window: Optional[Tuple[int, int]]) -> bool:
-    if window is None:
-        return True
-    start, end = window
-    minute = ts.hour * 60 + ts.minute
-    if start <= end:
-        return start <= minute <= end
-    return minute >= start or minute <= end          # crosses midnight
-
 
 def schedule_when(timing: Dict[str, Any]) -> str:
     """A schedule's rendered timing as a phrase a person would say."""
@@ -333,7 +305,7 @@ class DeviceControlMap(BaseToolHandler):
         self.change_log_reader = change_log_reader
         # A plugin's bundle id -> the name its lines carry in the event log.
         self.plugin_name_provider = plugin_name_provider or _live_plugin_name
-        # investigate_event is on the detail handler and shares the engine.
+        # one change in depth is on the detail handler and shares the engine.
         detail_handler.control_map = self
 
     def plugin_name(self, plugin_id: str) -> Optional[str]:
@@ -363,7 +335,7 @@ class DeviceControlMap(BaseToolHandler):
         try:
             name = self.detail._lookup_name("device", device_id)
             if name is None:
-                return {"success": False, "error": f"Device {device_id} not found"}
+                return {"success": False, "error": no_such("device", device_id)}
 
             refs = self.store.find_references("device", device_id)
             controls: List[Dict[str, Any]] = []
@@ -917,7 +889,7 @@ class DeviceControlMap(BaseToolHandler):
     def explain_device_changes(
         self,
         device_id: int,
-        days: int = EXPLAIN_DEFAULT_DAYS,
+        days: float = EXPLAIN_DEFAULT_DAYS,
         between: Optional[str] = None,
         contains: Optional[str] = None,
         limit: int = EXPLAIN_DEFAULT_LIMIT,
@@ -932,11 +904,11 @@ class DeviceControlMap(BaseToolHandler):
                 return {"success": False, "error": "Event-log reader unavailable"}
             name = self.detail._lookup_name("device", device_id)
             if name is None:
-                return {"success": False, "error": f"Device {device_id} not found"}
+                return {"success": False, "error": no_such("device", device_id)}
             window, problem = parse_between(between)
             if problem:
                 return {"success": False, "error": problem}
-            days = max(1, min(int(days), EXPLAIN_MAX_DAYS))
+            days = window_length(days, EXPLAIN_MAX_DAYS)
             limit = max(1, min(int(limit), EXPLAIN_MAX_LIMIT))
             lookback_seconds = max(1, min(int(lookback_seconds), 3600))
             wanted = (contains or "").strip()
@@ -1035,6 +1007,10 @@ class DeviceControlMap(BaseToolHandler):
                                       "automation hidden from the event log)")
         if kind == "claude_bridge":
             return (kind, None), "Claude Bridge's own command"
+        if kind == change_engine.DEVICE_ITSELF:
+            return (kind, None), ("the device itself: its own switch or timer, or another "
+                                  "controller it listens to (it reported the change, and Indigo "
+                                  "had sent it no command)")
         return ((kind, cause.get("id", cause["name"])),
                 f"{kind.replace('_', ' ')} {cause['name']}")
 

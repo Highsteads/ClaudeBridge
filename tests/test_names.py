@@ -21,6 +21,7 @@ from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
 from mcp_server.common import delete_effects, names
 from mcp_server.common.entity_index.entity_index_manager import EntityIndexManager
 from mcp_server.common.entity_index.main import EntityIndex
+from mcp_server.common.refusals import CallerError
 from mcp_server.handlers.list_handlers import ListHandlers
 from mcp_server.security import confirm_gate
 from mcp_server.tools.action_control.action_control_handler import ActionControlHandler
@@ -28,7 +29,8 @@ from mcp_server.tools.automation_detail.automation_detail_handler import Automat
 from mcp_server.tools.plugin_control.plugin_control_handler import PluginControlHandler
 from mcp_server.tools.plugin_control.plugin_scanner import find_plugin
 from mcp_server.tools.schedule_control.schedule_control_handler import ScheduleControlHandler
-from mcp_server.tools.extended_tools.extended_tools_handler import _coerce_id
+from mcp_server.tools.extended_tools.extended_tools_handler import (ExtendedToolsHandler,
+                                                                    _coerce_id)
 from mcp_server.tools.system_tools.system_tools_handler import SystemToolsHandler
 from mcp_server.tools.variable_control.variable_control_handler import VariableControlHandler
 from mcp_server.toolsets import automations
@@ -263,6 +265,21 @@ def test_the_delete_warning_is_about_the_folder_that_would_go(house, monkeypatch
                                                         {"variable_id": "level"})
 
 
+def test_a_device_is_renamed_or_disabled_by_its_exact_name_too(house, monkeypatch, caplog):
+    done = []
+    monkeypatch.setattr(house, "device", SimpleNamespace(
+        enable=lambda did, value: done.append((did, value)) or
+        setattr(house.devices[did], "enabled", value)), raising=False)
+    house.devices[PUMP_LOW].replaceOnServer = lambda: done.append("renamed")
+    ext = ExtendedToolsHandler(MagicMock(), _LOG)
+    for refused in (ext.enable_device("PUMP", False), ext.rename_device("PUMP", "x")):
+        assert refused["success"] is False and str(PUMP) in refused["error"]
+    assert done == [] and not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert ext.enable_device("Pump", False)["success"] is True and done == [(PUMP, False)]
+    reply = ext.rename_device("pump", "Sump")
+    assert reply["device_id"] == PUMP_LOW and reply["success"] is True and done[1:] == ["renamed"]
+
+
 def test_the_folder_filter_of_list_devices():
     provider = MagicMock()
     provider.get_device_folders.return_value = [
@@ -315,13 +332,14 @@ def test_an_automation_in_the_database_by_name():
 # pass both and quietly become an id nobody typed.
 @pytest.mark.parametrize("written", ["\u00b2", "\u0663\u0661", "--31"])
 def test_only_plain_digits_are_an_id(written):
-    assert names.as_id(written) is None and names.as_id(written, signed=True) is None
+    assert names.whole_id(written) is None and names.whole_id(written, signed=True) is None
 
 
 def test_what_counts_as_an_id():
-    assert [names.as_id(v) for v in (31, 31.0, "31", " 31 ")] == [31] * 4
-    assert [names.as_id(v) for v in (True, None, 31.5, "", "+31", "3_1", "-31", "x")] == [None] * 8
-    assert names.as_id("-31", signed=True) == -31
+    assert [names.whole_id(v) for v in (31, 31.0, "31", " 31 ")] == [31] * 4
+    assert [names.whole_id(v) for v in (True, None, 31.5, "", "+31", "3_1", "-31", "x")] == [None] * 8
+    assert names.whole_id("-31", signed=True) == -31
+    assert names.whole_id("9" * 5000) is None and names.whole_id("-" + "9" * 5000, signed=True) is None
 
 
 ODD = "\u00b2"
@@ -343,10 +361,11 @@ def test_a_device_tool_takes_odd_digits_for_a_name():
 def test_every_tool_that_takes_an_id_refuses_odd_digits_plainly(house, tmp_path, monkeypatch):
     for kind in ("actionGroups", "schedules"):
         monkeypatch.setattr(house, kind, _coll(), raising=False)
+    monkeypatch.setattr(house, "schedule", MagicMock(), raising=False)
     provider = MagicMock()
     provider.get_all_variables.return_value = []
     sent = {"data_provider": provider, "plugin_dev_tools_handler": MagicMock(),
-            "extended_tools_handler": MagicMock(),
+            "extended_tools_handler": ExtendedToolsHandler(provider, _LOG),
             "variable_control_handler": VariableControlHandler(provider, _LOG),
             "action_control_handler": ActionControlHandler(provider, _LOG)}
     for tool, args in (("variable_history", {"variable": ODD}),
@@ -363,12 +382,20 @@ def test_every_tool_that_takes_an_id_refuses_odd_digits_plainly(house, tmp_path,
     ctx = SimpleNamespace(**sent)
     for run in (automations.action_execute_group, automations.execute_schedule_now):
         assert "is called" in run(ctx, ODD)["error"]
-    assert sent["variable_control_handler"].create("Level", "", ODD)["error"] \
-        == "folder_id must be an integer"
-    assert sent["action_control_handler"].execute(ODD)["error"] \
-        == "action_group_id must be an integer"
-    with pytest.raises(ValueError, match="Expected numeric ID"):
+    assert "is not a variable folder" in \
+        sent["variable_control_handler"].create("Level", "", ODD)["error"]
+    with pytest.raises(ValueError, match="must be a numeric id"):
         _coerce_id(ODD)
     provider.update_variable.assert_not_called()
     provider.execute_action_group.assert_not_called()
-    sent["extended_tools_handler"].execute_schedule_now.assert_not_called()
+    house.schedule.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("bent", ["Q" * 3000, "x\n2026-12-22 10:00 forged", True, None, 12.5, [7]])
+def test_what_is_no_id_is_refused_in_one_short_line(bent):
+    with pytest.raises(CallerError) as refused:
+        names.must_be_id(bent, "schedule_id")
+    said = str(refused.value)
+    assert said.startswith("schedule_id must be a numeric id, got ")
+    assert len(said) < 250 and "\n" not in said
+    assert names.must_be_id(" 42 ") == names.must_be_id(42.0) == 42

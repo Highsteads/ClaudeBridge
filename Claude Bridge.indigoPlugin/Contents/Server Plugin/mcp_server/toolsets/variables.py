@@ -8,12 +8,14 @@
 
 from ..common import names
 from ..common.paging import paged_reply, paging_args
+from ..common.refusals import no_such
+from ..common.walk import ReadFailed
 from ..registry import tool
-from ._schema import (boolean, coerce_bool, id_or_name, integer, number, numeric_id, refuse,
-                      string)
+from ._schema import (anything, boolean, coerce_bool, id_or_name, integer, number, numeric_id,
+                      refuse, string)
 
 
-@tool("list_variables", scope="read", cacheable=True, reads={"variable"},
+@tool("list_variables", scope="read", reads={"variable"},
       description=("List variables with id, name and folder (when not in root). "
                    "get_variable_by_id gives the value."
                    " Sorted by name, a page at a time: the reply says total, offset, count and next_offset, and offset=next_offset gets the next page until it is null."),
@@ -30,16 +32,22 @@ def list_variables(ctx, limit=None, offset=None):
 
 
 @tool("get_variable_by_id", scope="read", cacheable=True, reads={"variable"},
-      description="Get a specific variable by ID",
+      description=("Get a specific variable by ID. A credential's value is given only to a key "
+                   "with admin."),
       properties={"variable_id": id_or_name("The variable ID")},
       required=["variable_id"])
 def get_variable_by_id(ctx, variable_id):
     variable_id = numeric_id(variable_id, "variable_id", "list_variables")
     if isinstance(variable_id, dict):
         return variable_id
-    variable = ctx.data_provider.get_variable(variable_id)
+    try:
+        variable = ctx.data_provider.get_variable(variable_id)
+    except ReadFailed as exc:
+        ctx.logger.error(f"[get_variable_by_id]: variable {variable_id} could not be read: "
+                         f"{exc.__cause__!r}")
+        return refuse(str(exc))
     if variable is None:
-        return {"error": f"Variable {variable_id} not found"}
+        return {"error": no_such("variable", variable_id)}
     return variable
 
 
@@ -76,28 +84,31 @@ def variable_history(ctx, variable, hours=24, limit=500, summary=False, after=No
 
 
 def _resolve_variable(ctx, variable):
-    """(id, name, problem). A whole number is an id, kept even when no current
-    variable has it: the SQL Logger keeps a deleted variable's table. Otherwise
-    an exact name, then one that matches ignoring case."""
+    """(id, name, problem). The id of a current variable, then an exact name,
+    then one that matches ignoring case. A whole number that is neither is kept
+    as an id: the SQL Logger keeps a deleted variable's table."""
     if isinstance(variable, bool):
         return None, None, "variable must be an id or a name"
     text = str(variable).strip()
     if not text:
         return None, None, "variable is empty"
     rows = ctx.data_provider.get_all_variables() or []
-    vid = names.as_id(text, signed=True)
+    vid = names.whole_id(variable, signed=True)
     if vid is not None:
         name = next((r.get("name") for r in rows if r.get("id") == vid), None)
-        return vid, name, None
-    same = names.called(rows, variable)
+        if name is not None:
+            return vid, name, None
+    same = names.called(rows, text)
     if len(same) == 1:
         return same[0].get("id"), same[0].get("name"), None
     if same:
         return None, None, names.shared_name(same, variable, "variable")
+    if vid is not None:
+        return vid, None, None
     return None, None, f"No variable called {text!r}; list_variables or search_entities finds it"
 
 
-@tool("list_variable_folders", scope="read", cacheable=True, reads={"variable"},
+@tool("list_variable_folders", scope="read", reads={"variable"},
       description="List all variable folders for organization")
 def list_variable_folders(ctx):
     return ctx.list_handlers.list_variable_folders()
@@ -106,7 +117,7 @@ def list_variable_folders(ctx):
 @tool("variable_update", scope="write", invalidates={"variable"},
       description="Update a variable's value",
       properties={"variable_id": id_or_name("The ID of the variable"),
-                  "value": string("The new value for the variable")},
+                  "value": anything("The new value for the variable")},
       required=["variable_id", "value"])
 def variable_update(ctx, variable_id, value):
     return ctx.variable_control_handler.update(variable_id, value)
@@ -116,8 +127,8 @@ def variable_update(ctx, variable_id, value):
       description="Create a new variable",
       properties={
           "name": string("The name of the variable (required)"),
-          "value": string("Initial value for the variable (optional, defaults to empty string)"),
-          "folder_id": number("Folder ID for organization (optional, defaults to 0 = root)"),
+          "value": anything("Initial value for the variable (optional, defaults to empty string)"),
+          "folder_id": id_or_name("Variable folder, by id or exact name (default 0 = top level)"),
       },
       required=["name"])
 def variable_create(ctx, name, value="", folder_id=0):

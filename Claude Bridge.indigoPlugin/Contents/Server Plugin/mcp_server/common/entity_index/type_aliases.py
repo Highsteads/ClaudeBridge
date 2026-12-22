@@ -31,7 +31,7 @@ TYPE_ALIASES: Dict[str, str] = {
     "tasmotaEnergyPlug":   "plug switch outlet socket power energy smartplug",
     "pseudoRelay":         "virtual switch relay pseudo",
     # ── Contact / door / window ─────────────────────────────────────────
-    "z2mContactSensor":    "contact door window opening reed magnet sensor",
+    "z2mContactSensor":    "contact opening reed magnet sensor",
     # ── Motion / occupancy / presence ───────────────────────────────────
     "zwOnOffSensorType":   "motion occupancy presence binary sensor pir",
     "z2mOccupancySensor":  "occupancy presence motion person sensor pir",
@@ -85,7 +85,7 @@ TYPE_ALIASES: Dict[str, str] = {
     "homeKitBridgeDevice": "homekit siri bridge apple home",
     "mqttBroker":          "mqtt broker mosquitto messaging",
     # ── Appliances / monitors ───────────────────────────────────────────
-    "applianceMonitor":    "appliance monitor washing machine tumble dryer",
+    "applianceMonitor":    "appliance monitor",
     "damGroup":            "activity monitor group sensor",
     # ── Misc ────────────────────────────────────────────────────────────
     "timer":               "timer countdown delay",
@@ -107,6 +107,12 @@ def _class_fallback(class_name: str) -> str:
         return "switch relay plug outlet socket"
     if "thermostat" in c:
         return "thermostat heating temperature radiator"
+    if "speedcontrol" in c:
+        return "fan speed"
+    if "sprinkler" in c:
+        return "sprinkler irrigation zone watering"
+    if "multiio" in c:
+        return "input output"
     if "sensor" in c:
         return "sensor"
     return ""
@@ -115,16 +121,14 @@ def _class_fallback(class_name: str) -> str:
 def aliases_for(entity: Dict[str, Any]) -> str:
     """Return the space-joined alias string for an entity's device type.
 
-    Returns "" for variables / action groups (no deviceTypeId) and for unknown
-    device types with no class hint. The explicit TYPE_ALIASES entry and the
+    Returns "" for variables / action groups and for unknown device types with
+    no class hint. An Insteon or X10 device has an empty deviceTypeId, so its
+    class alone speaks for it. The explicit TYPE_ALIASES entry and the
     device-class fallback are combined (both, when available) so a known type
     gets its curated synonyms plus its category words.
     """
-    dtid = entity.get("deviceTypeId")
-    if not dtid:
-        return ""
     parts = []
-    explicit = TYPE_ALIASES.get(dtid)
+    explicit = TYPE_ALIASES.get(entity.get("deviceTypeId") or "")
     if explicit:
         parts.append(explicit)
     fallback = _class_fallback(str(entity.get("class", "")))

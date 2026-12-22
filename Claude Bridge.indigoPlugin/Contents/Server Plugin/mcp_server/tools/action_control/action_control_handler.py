@@ -3,15 +3,20 @@ Action control handler for MCP server.
 """
 
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
+
+try:
+    import indigo
+except ImportError:
+    pass
 
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
-from ...common.names import as_id
 from ..base_handler import BaseToolHandler
-from ...common.arg_coercion import whole_seconds
+from ...common import names
+from ...common.outcome import succeeded
 
 
 class ActionControlHandler(BaseToolHandler):
@@ -32,51 +37,27 @@ class ActionControlHandler(BaseToolHandler):
         super().__init__(tool_name="action_control", logger=logger)
         self.data_provider = data_provider
     
-    def execute(self, action_group_id: int, delay: Optional[int] = None) -> Dict[str, Any]:
+    def execute(self, action_group_id: Union[int, str]) -> Dict[str, Any]:
         """
-        Execute an action group.
+        Ask Indigo to run an action group, given by id or exact name.
 
-        Args:
-            action_group_id: The action group ID to execute
-            delay: Optional delay in seconds before execution
-
-        Returns:
-            Dictionary with operation results
+        Indigo says nothing about what the group's steps did, so the reply
+        claims only that the group was asked to run.
         """
         try:
-            # Coerce a digit-string id to int (the schema advertises anyOf
-            # number|string, and MCP clients often send numeric IDs as strings)
-            if isinstance(action_group_id, str) and as_id(action_group_id, signed=True) is not None:
-                action_group_id = int(action_group_id.strip())
-            # Validate action_group_id. bool is checked FIRST because it
-            # subclasses int, so a stray JSON true/false would otherwise pass as
-            # ID 1 or 0 and RUN whichever action group holds that id.
-            if isinstance(action_group_id, bool) or not isinstance(action_group_id, int):
-                self.info_log("❌ Invalid action_group_id type")
-                return {"error": "action_group_id must be an integer", "success": False}
-
-            # Whole seconds, as everywhere else; None and "" are no delay.
-            try:
-                delay = whole_seconds(delay, "delay")
-            except ValueError as bad:
-                self.info_log("❌ Invalid delay value")
-                return {"error": str(bad), "success": False}
-
-            # Get action group name
-            action_group = self.data_provider.get_action_group(action_group_id)
-            action_name = action_group.get('name', f'ID {action_group_id}') if action_group else f'ID {action_group_id}'
-
-            # Execute the action group
-            result = self.data_provider.execute_action_group(action_group_id, delay)
-
-            if result.get("success"):
-                delay_str = f" (delay: {delay}s)" if delay else ""
-                self.info_log(f"▶️ {action_name}{delay_str}")
-            else:
-                error_msg = result.get('error', 'unknown error')
-                self.info_log(f"❌ {action_name}: {error_msg}")
-
-            return result
+            group, why = names.resolve(indigo.actionGroups, action_group_id, "action group")
+            if group is None:
+                self.info_log(f"❌ {why}")
+                return {"success": False, "error": why}
+            result = self.data_provider.execute_action_group(group.id)
+            if not succeeded(result):
+                self.info_log(f"❌ {group.name}: {result.get('error', 'unknown error')}")
+                return result
+            self.info_log(f"▶️ {group.name}")
+            return {"success": True, "action_group_id": group.id, "name": group.name,
+                    "message": (f"Action group '{group.name}' (ID {group.id}) was asked to run. "
+                                f"What it does was not checked: read the devices it acts on to "
+                                f"see the result.")}
 
         except Exception as e:
             return self.handle_exception(e, f"executing action group ID {action_group_id}")

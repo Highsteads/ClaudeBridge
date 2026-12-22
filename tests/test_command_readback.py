@@ -181,18 +181,27 @@ def test_resume_is_confirmed_once_the_programme_is_no_longer_paused(house):  # n
     assert (done["previous"], done["current"]) == ("paused", "not paused")
 
 
-@pytest.mark.parametrize("action, said", [("pause", "does not show whether it is paused"),
-                                          ("resume", "nothing to resume")])
-@pytest.mark.parametrize("shows", ["never paused", "has no such property", "raises"])
+@pytest.mark.parametrize("action", ["pause", "resume"])
+@pytest.mark.parametrize("shows", ["has no such property", "raises"])
 def test_a_pause_the_device_does_not_show_is_not_called_confirmed(house, action,  # noqa: F811
-                                                                  said, shows):
-    dev = house.holds(_make("sprinkler"))
-    if shows != "never paused":
-        _hide_zones(dev, raising=shows == "raises")
+                                                                  shows):
+    _hide_zones(house.holds(_make("sprinkler")), raising=shows == "raises")
     reply = _run("sprinkler_control", action=action)
-    assert reply["success"] is True and said in reply["note"]
-    assert not {"confirmed", "changed", "current"} & set(reply)
+    assert (reply["success"], reply["confirmed"], reply["current"]) == (True, False, None)
+    assert "cannot read the programme back, so it was not seen to change" in reply["note"]
     assert len(house.sent) == 1
+
+
+@pytest.mark.parametrize("action, active, paused, said", [
+    ("pause", None, None, "nothing to pause"), ("pause", 0, 0, "nothing to pause"),
+    ("resume", 1, None, "nothing to resume"), ("resume", None, 0, "nothing to resume")])
+def test_pause_and_resume_with_nothing_to_act_on_are_refused(house, action,  # noqa: F811
+                                                             active, paused, said):
+    dev = house.holds(_make("sprinkler"))
+    dev.activeZone, dev.pausedScheduleZone = active, paused
+    reply = _run("sprinkler_control", action=action)
+    assert reply["success"] is False and said in reply["error"]
+    assert "Nothing was sent" in reply["error"] and house.sent == []
 
 
 @pytest.mark.parametrize("shows", ["raises", "has no such property"])
@@ -204,7 +213,8 @@ def test_a_zone_that_cannot_be_read_does_not_hold_the_command_back(house, args, 
     _hide_zones(house.holds(_make("sprinkler")), raising=shows == "raises")
     reply = _run("sprinkler_control", **args)
     assert len(house.sent) == 1 and reply["success"] is True, reply
-    assert "confirmed" not in reply and "cannot read which zone is running" in reply["note"]
+    assert reply["confirmed"] is False
+    assert "cannot read the active zone back, so it was not seen to change" in reply["note"]
 
 
 # ── the words, the waits and the margins ─────────────────────────────────────
@@ -216,7 +226,7 @@ def test_a_zone_that_cannot_be_read_does_not_hold_the_command_back(house, args, 
     ("lock_control", "lock", {"action": "lock"}, "still reads unlocked rather than locked"),
     ("lock_control", "lock", {"action": "unlock"}, "already read unlocked beforehand"),
     ("device_control", "dimmer", {"action": "color", "color": "red"},
-     "the colour does not read as asked"),
+     "the colour was not seen to change: it does not read as asked"),
     ("device_control", "dimmer", {"action": "color", "color": "black"},
      "The colour already read as asked beforehand"),
 ])
@@ -235,8 +245,8 @@ LONGER_WAIT = {"heat_setpoint", "cool_setpoint", "heat_delta", "cool_delta", "le
 
 def test_the_waits_themselves():
     from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
-    from mcp_server.tools.schedule_control.schedule_control_handler import ScheduleControlHandler
-    assert ScheduleControlHandler.ENABLED_WAIT_S == 0.5
+    from mcp_server.tools.schedule_control import schedule_control_handler
+    assert schedule_control_handler._READBACK_WAIT == 0.5
     assert IndigoDataProvider.ONOFF_CONFIRM_TIMEOUT_S == 0.5
     assert IndigoDataProvider.CONFIRM_TIMEOUT_S == 1.0
 
@@ -269,10 +279,28 @@ def test_a_thermostat_is_confirmed_only_when_every_change_is(modes):
     assert reply["confirmed"] is False
 
 
-def test_a_level_well_off_the_mark_is_not_confirmed(house):  # noqa: F811
+def test_a_level_well_off_the_mark_is_not_confirmed(house, caplog):  # noqa: F811
     house.holds(_make("dimmer"))
     _acts(house, "dimmer.setBrightness", {"brightness": 57})
-    assert _run("device_control", action="brightness", value=60)["confirmed"] is False
+    with caplog.at_level(logging.INFO):
+        reply = _run("device_control", action="brightness", value=60)
+    assert reply["confirmed"] is False
+    assert "the brightness has moved but is not there yet: it reads 57" in reply["note"]
+    assert "40 -> 57; not yet confirmed" in caplog.text
+    house.dev.brightness = 40
+    _acts(house, "dimmer.setBrightness", {"brightness": 60})
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert _run("device_control", action="brightness", value=60)["confirmed"] is True
+    assert "40 -> 60" in caplog.text and "not yet confirmed" not in caplog.text
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_true_and_false_are_not_a_brightness(house, value):  # noqa: F811
+    house.holds(_make("dimmer"))
+    reply = handlers()["data_provider"].set_device_brightness(DEV_ID, value)
+    assert reply["success"] is False and "Invalid brightness" in reply["error"]
+    assert house.sent == []
 
 
 def test_a_lamp_that_shows_no_colour_levels_is_said_to_show_none(house):  # noqa: F811
@@ -280,7 +308,7 @@ def test_a_lamp_that_shows_no_colour_levels_is_said_to_show_none(house):  # noqa
     for level in ("redLevel", "greenLevel", "blueLevel", "whiteLevel"):
         delattr(dev, level)
     reply = _run("device_control", action="color", color="red")
-    assert "confirmed" not in reply and "cannot read its colour levels" in reply["note"]
+    assert reply["confirmed"] is False and "cannot read the colour back" in reply["note"]
 
 
 @pytest.mark.parametrize("reads", [Mode.Heat, 1, "Heat", "indigo.kHvacMode.Heat", "heat"])
@@ -304,7 +332,9 @@ def test_another_mode_is_not_taken_for_the_one_asked(modes):
 
 @pytest.mark.parametrize("args, flag", [
     ({"hvac_mode": "cool"}, "supportsHvacOperationMode"),
-    ({"fan_mode": "auto"}, "supportsHvacFanMode")])
+    ({"fan_mode": "auto"}, "supportsHvacFanMode"),
+    ({"heat_setpoint": 21}, "supportsHeatSetpoint"), ({"heat_delta": 1}, "supportsHeatSetpoint"),
+    ({"cool_setpoint": 24}, "supportsCoolSetpoint"), ({"cool_delta": 1}, "supportsCoolSetpoint")])
 def test_a_thermostat_without_the_control_is_refused(modes, args, flag):
     setattr(modes.holds(_make("thermostat")), flag, False)
     reply = _run("thermostat_control", **args)

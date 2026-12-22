@@ -315,3 +315,17 @@ def test_a_changed_setting_of_our_own_device_is_logged_without_its_credentials(c
     assert "property 'port': '1' -> '2'" in said and "state 'requests': '1' -> '2'" in said
     for hidden in ("old-one", "new-one", "a-1", "a-2", "pw-1"):
         assert hidden not in said
+
+
+# ── the device or variable a webhook is about ────────────────────────────────
+
+@pytest.mark.parametrize("asked, found", [(5, True), (5.0, True), ("5", True), (5.9, False),
+                                          (True, False), ("0_5", False), (6, False),
+                                          (None, False)])
+def test_a_webhook_is_never_about_an_object_it_does_not_name(monkeypatch, asked, found):
+    mod = load_plugin_module()
+    things = {1: {"id": 1}, 5: {"id": 5}}
+    monkeypatch.setattr(sys.modules["indigo"], "devices", things)
+    monkeypatch.setattr(sys.modules["indigo"], "variables", things)
+    for kind in ("device", "variable"):
+        assert mod.Plugin._webhook_entity(kind, asked) == ({"id": 5} if found else None)

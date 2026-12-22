@@ -1292,6 +1292,14 @@ class PluginControlHandler(BaseToolHandler):
                                    f"'warnings' shows what it logged.")
         return out
 
+    def installed_plugins(self) -> List[Dict]:
+        """Every installed plugin, disabled ones included, for a caller that
+        looks one up among them. Raises when they cannot be read."""
+        plugins = self._scan_plugins(include_disabled=True)
+        if not plugins:
+            raise RuntimeError("no plugin was found in Indigo's folders")
+        return plugins
+
     def _find_plugin(self, wanted: Any, partial: bool = True) -> Tuple[Optional[Dict], str]:
         """(the installed plugin meant, "") or (None, why): find_plugin over a
         fresh look at both plugin folders. When the folders cannot be read,

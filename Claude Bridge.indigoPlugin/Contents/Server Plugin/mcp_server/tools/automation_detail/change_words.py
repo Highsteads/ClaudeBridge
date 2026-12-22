@@ -4,8 +4,7 @@
 # Description: What a line of the event log, or a row of stored history, says
 #              about a device: is it a change at all, which way did it go, and
 #              does it match the word the caller asked for. Pure functions, used
-#              by the one engine behind explain_device_changes and
-#              investigate_event.
+#              by the one engine behind explain_device_changes.
 # Author:      CliveS & Claude Opus 5.6
 # Date:        22-12-2026
 # Version:     1.0
@@ -54,6 +53,11 @@ _LOCKED = re.compile(r"\block(?:s|ed|ing)?\b", re.IGNORECASE)
 _UNLOCKED = re.compile(r"\bunlock(?:s|ed|ing)?\b", re.IGNORECASE)
 _LEVEL = re.compile(r"\b(?:brightness|level|dimmed|dim|brighten(?:ed)?|position|speed|volume)\b"
                     r"[^\d,;]{0,20}(\d+(?:\.\d+)?)", re.IGNORECASE)
+# Indigo's own interfaces write "sent" for what goes out to a device and
+# "received" for what the device reports.
+_COMMAND = re.compile(r"\s*sent\b(?!.*\b(?:status|energy|battery) request\b)", re.IGNORECASE)
+_REPORT = re.compile(r"\s*received\b", re.IGNORECASE)
+_HOW = re.compile(r"\(((?:[^()]|\([^()]*\))+)\)\s*$")
 # "set to 50%", but not "is at 84% charge".
 _PERCENT = re.compile(r"\b(?:set|sent|is|to|now|at)\b[^\d,;]{0,20}(\d+(?:\.\d+)?)\s?%"
                       r"(?!\s*(?:charg|batter|humid|rh\b|full\b|signal))", re.IGNORECASE)
@@ -394,6 +398,23 @@ def telling_columns(columns: Iterable[Dict[str, Any]], display_state: Optional[s
     return chosen
 
 
+def is_command(message: str) -> bool:
+    """Is this line of one of Indigo's interfaces a command it sent? A request
+    for the device's state is not one."""
+    return bool(_COMMAND.match(message))
+
+
+def is_report(message: str) -> bool:
+    """Is it what a device reported?"""
+    return bool(_REPORT.match(message))
+
+
+def how_it_says(message: str) -> Optional[str]:
+    """What a report ends with in brackets, "manually" or "via timer"."""
+    found = _HOW.search(message or "")
+    return found.group(1).strip() if found else None
+
+
 _ITS_LEVEL = re.compile(r"(?<= at )\d+(?:\.\d+)?(?=%)|(?<=^brightness )\d+(?:\.\d+)?(?=%)")
 
 
@@ -405,3 +426,33 @@ def settled_at(what: str, later: str) -> str:
     if what == "turned on":
         return f"{what} at {level.group()}%"
     return _ITS_LEVEL.sub(level.group(), what, count=1)
+
+
+_BETWEEN_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
+
+
+def parse_between(text: Optional[str]) -> Tuple[Optional[Tuple[int, int]], Optional[str]]:
+    """'19:30-20:30' -> ((1170, 1230), None) in minutes since midnight.
+
+    A window may cross midnight ('23:00-01:00'). Returns (None, None) for no
+    window and (None, message) for one that cannot be read.
+    """
+    if text is None or str(text).strip() == "":
+        return None, None
+    m = _BETWEEN_RE.match(str(text))
+    if not m:
+        return None, f"between must look like 19:30-20:30, got {text!r}"
+    h1, m1, h2, m2 = (int(g) for g in m.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+        return None, f"between has an impossible time: {text!r}"
+    return (h1 * 60 + m1, h2 * 60 + m2), None
+
+
+def in_window(ts: datetime.datetime, window: Optional[Tuple[int, int]]) -> bool:
+    if window is None:
+        return True
+    start, end = window
+    minute = ts.hour * 60 + ts.minute
+    if start <= end:
+        return start <= minute <= end
+    return minute >= start or minute <= end          # crosses midnight

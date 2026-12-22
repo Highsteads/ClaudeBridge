@@ -27,6 +27,11 @@ _DEFAULTS = {
     "confirm_devices": "",
     # Door and window sensors that read "on" when shut (common/device_roles.py).
     "contacts_on_when_shut": "",
+    # The sound send_notification asks Pushover for when the caller names none.
+    # Blank leaves it to the Pushover plugin.
+    "notification_sound": "",
+    # A person clicks to approve each held action, in clients that can ask.
+    "confirm_by_person": False,
 }
 
 _config = {}

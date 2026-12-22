@@ -324,6 +324,16 @@ def test_a_ping_reads_success_and_timedelta(zw, reply):
     assert out["detail"] == PING_REPLY
 
 
+@pytest.mark.parametrize("reply", [None, {}, FakeIndigoDict({"TimeDelta": 12})])
+def test_a_ping_with_no_verdict_is_not_called_unreachable(zw, reply):
+    ext, _ = zw(ping=_Device(reply))
+    out = ext.ping_device(9)
+    assert out["success"] is True and out["reachable"] is None
+    assert out["status"] == "not known"
+    assert "Indigo did not say whether it answered" in out["message"]
+    assert "NO RESPONSE" not in out["message"]
+
+
 def test_a_ping_while_zwave_is_off_is_refused_plainly(zw, caplog):
     # A ping while turned off was not measured: refused, without "Nothing was sent".
     ext, _ = zw(ping=_Device(error=InterfaceError(NOT_ENABLED)))

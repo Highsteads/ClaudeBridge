@@ -3,7 +3,6 @@ MCP Handler for Indigo IWS integration.
 Implements standards-compliant MCP protocol over Indigo's built-in web server.
 """
 
-import html
 import json
 import logging
 import os
@@ -18,12 +17,16 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from .adapters.indigo_data_provider import IndigoDataProvider
+from .common import exec_lock
 from .common.arg_coercion import coerce_to_schema
-from .common.json_encoder import safe_json_dumps
+from .common.json_encoder import safe_json_dumps, wire_json
+from .common.names import whole_id
+from .common.outcome import succeeded
 from .common.text_safety import half_character_in, short_label, whole_text
 from .common.tool_cache import ToolCache
 from .common.entity_index import EntityIndexManager
 from .handlers.list_handlers import ListHandlers
+from .server_instructions import INSTRUCTIONS
 from .security import (RateLimiter, RateLimitExceeded, ScopeManager, ScopeDenied,
                        delete_gate, DeleteDenied)
 from .security.delete_gate import DeleteArgumentError
@@ -50,12 +53,14 @@ from .adapters.indidb import IndiDbStructureStore
 from .external_tools import ExternalToolManager, manifest_fingerprint
 from .security.scope_manager import _shown as shown_scopes
 from .security.scope_manager import (register_dynamic_scope, required_scope_for,
-                                     unregister_dynamic_scopes)
+                                     scopes_offering, unregister_dynamic_scopes)
 from .security import change_log as change_log_mod
+from .security import change_record
 from .security import confirm_gate
 from .security.origin_guard import OriginGuard
 from .security.secret_redactor import SecretRedactor
 from . import protocol_era as era
+from . import tool_explorer
 
 
 class ResourceNotFound(Exception):
@@ -173,21 +178,21 @@ class MCPHandler:
         self.tool_cache = ToolCache(
             default_ttl=cache_ttl_seconds,
             logger=self.logger,
+            folder_names=lambda: self.data_provider.device_folder_names(),
         )
         # A background exec job can change anything AFTER its call returned
         # (and after that call's cache invalidation), so clear the cache again
         # the moment one finishes.
-        from .common import exec_lock
         exec_lock.set_finish_listener(self._on_exec_job_finished)
         # A failed run's output is redacted whole BEFORE it is clipped, so a
         # credential that straddles the clip point is not left half shown.
         from .common import output_clip
-        output_clip.set_failure_redactor(self._redact_error_text)
+        output_clip.set_failure_redactor(self._blank_secrets)
         self.scope_manager = ScopeManager(
             scopes_file=scopes_file or "",
             logger=self.logger,
         )
-        # In-memory entity index behind search_entities, rebuilt every 300 s.
+        # In-memory entity index behind search_entities, rebuilt when it changes.
         self.entity_index_manager = EntityIndexManager(
             data_provider=data_provider,
             logger=self.logger,
@@ -244,6 +249,7 @@ class MCPHandler:
             logger=self.logger,
             freshen=self.entity_index_manager.refresh_if_dirty,
             ready=self.entity_index_manager.is_ready,
+            missing=lambda: self.entity_index_manager.unreadable,
         )
         
         # Get devices by type handler
@@ -281,6 +287,7 @@ class MCPHandler:
             provider_tools=self._tools_behind_action,
             late_outcome_listener=self._on_external_call_finished,
         )
+        self.data_provider.late_outcome_listener = self._on_external_call_finished
         self.system_tools_handler = SystemToolsHandler(
             data_provider=self.data_provider,
             logger=self.logger
@@ -299,7 +306,8 @@ class MCPHandler:
         )
         self.home_status_handler = HomeStatusHandler(
             data_provider=self.data_provider,
-            logger=self.logger
+            logger=self.logger,
+            plugins=self.plugin_control_handler.list_plugins
         )
         self.energy_tools_handler = EnergyToolsHandler(
             data_provider=self.data_provider,
@@ -375,8 +383,7 @@ class MCPHandler:
             self.logger.debug(f"Cache: dropped {dropped} entries after job {job.job_id} finished")
         if getattr(self, "change_log", None) is not None:
             result = job.result if isinstance(job.result, dict) else {}
-            ok = result.get("success") is not False and not (
-                "error" in result and result.get("success") is not True)
+            ok = succeeded(result)
             self.change_log.record_job_finished(
                 tool=job.tool, job_id=job.job_id, ok=ok,
                 error=None if ok else str(result.get("error") or "failed"),
@@ -408,12 +415,22 @@ class MCPHandler:
 
     def stop(self):
         """Stop the MCP handler and cleanup resources."""
-        from .common import exec_lock
         if exec_lock._on_finished == self._on_exec_job_finished:
             exec_lock.set_finish_listener(None)
         from .common import output_clip
-        if output_clip._failure_redactor == self._redact_error_text:
+        if output_clip._failure_redactor == self._blank_secrets:
             output_clip.set_failure_redactor(None)
+        # A run still going ends with this process, and nothing else would
+        # ever say so: its last line in the change log would be "running".
+        job = exec_lock.interrupted_by_stop()
+        if job is not None:
+            self.logger.warning(f"⚠️ A {job.tool} run started at {job.started_local} was still "
+                                f"going when Claude Bridge stopped. It has been cut off and may "
+                                f"have done only part of its work.")
+            if getattr(self, "change_log", None) is not None:
+                self.change_log.record_job_finished(
+                    tool=job.tool, job_id=job.job_id, ok=False, seconds=job.elapsed(),
+                    error="cut off when Claude Bridge stopped; it may have done part of its work")
         if getattr(self, "change_log", None) is not None:
             self.change_log.stop()
         if self.entity_index_manager:
@@ -499,6 +516,8 @@ class MCPHandler:
                 index_status["last_update"]     = stats.get("last_update")
                 index_status["update_interval"] = stats.get("update_interval")
                 index_status["is_running"]      = self.entity_index_manager.is_running
+                if stats.get("unreadable"):
+                    index_status["unreadable"]  = stats["unreadable"]
         except Exception as e:
             index_status["error"] = str(e)
 
@@ -508,7 +527,6 @@ class MCPHandler:
         # repeated "busy" errors. A job merely running is normal and reported.
         exec_status: Dict[str, Any] = {"wedged": False}
         try:
-            from .common import exec_lock
             wedge = exec_lock.wedged_info()
             if wedge:
                 exec_status = {"wedged": True, **wedge}
@@ -591,75 +609,10 @@ class MCPHandler:
         }
 
     def get_tool_explorer_html(self, endpoint_url: str = "") -> str:
-        """
-        Render an HTML page listing every registered MCP tool: description, args,
-        required fields. Useful for plugin testing / public release docs / debugging.
-        Pure stdlib — no template engine.
-        """
-        # Sort tools alphabetically for stable browsing
-        tools_sorted = sorted(self._tools.items(), key=lambda kv: kv[0])
+        """The web page that lists every registered tool (tool_explorer.py)."""
+        return tool_explorer.page(self._tools, len(self._resources), era.SUPPORTED_VERSIONS,
+                                  endpoint_url)
 
-        rows = []
-        for name, info in tools_sorted:
-            schema = info.get("inputSchema", {}) or {}
-            props  = (schema.get("properties") or {})
-            required = set(schema.get("required") or [])
-
-            param_lines = []
-            for pname, pinfo in props.items():
-                pinfo = pinfo if isinstance(pinfo, dict) else {}
-                ptype = pinfo.get("type") or " | ".join(
-                    str(t.get("type", "?")) for t in pinfo.get("anyOf", []) if isinstance(t, dict)
-                ) or "?"
-                req_marker = " <em>(required)</em>" if pname in required else ""
-                # Every inserted value is escaped: a plugin-provided tool's
-                # manifest supplies names, types and descriptions, and this page
-                # is served from the Indigo web server.
-                param_lines.append(
-                    f"<li><code>{html.escape(str(pname))}</code> "
-                    f"<span class='ptype'>{html.escape(str(ptype))}</span>{req_marker}<br>"
-                    f"<span class='pdesc'>{html.escape(str(pinfo.get('description') or ''))}</span></li>"
-                )
-            params_html = f"<ul class='params'>{''.join(param_lines)}</ul>" if param_lines else "<em class='no-params'>(no arguments)</em>"
-
-            description = html.escape(str(info.get("description") or ""))
-            rows.append(f"""
-              <details class='tool'>
-                <summary><code class='tname'>{html.escape(str(name))}</code> — {description}</summary>
-                {params_html}
-              </details>
-            """)
-
-        endpoint_note = (
-            f"<p class='endpoint'>Endpoint: <code>{html.escape(endpoint_url)}</code></p>"
-            if endpoint_url else ""
-        )
-
-        return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Claude Bridge — Tool Explorer</title>
-<style>
- body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 980px; margin: 2em auto; padding: 0 1em; color: #222; }}
- h1 {{ border-bottom: 2px solid #444; padding-bottom: 0.3em; }}
- .meta {{ color: #666; font-size: 0.9em; margin-bottom: 1.5em; }}
- .tool {{ margin: 0.6em 0; padding: 0.6em 0.9em; background: #f6f6f8; border-radius: 6px; border: 1px solid #e2e2e8; }}
- .tool summary {{ cursor: pointer; font-size: 1em; }}
- .tname {{ background: #2b6cb0; color: white; padding: 1px 6px; border-radius: 3px; font-weight: 600; }}
- .params {{ list-style: none; padding-left: 0.5em; margin-top: 0.6em; }}
- .params li {{ margin: 0.4em 0; padding: 0.3em 0.5em; background: white; border-left: 3px solid #2b6cb0; }}
- .ptype {{ color: #888; font-style: italic; font-size: 0.85em; }}
- .pdesc {{ color: #555; font-size: 0.9em; }}
- .no-params {{ color: #888; }}
- code {{ font-family: ui-monospace, "SF Mono", Monaco, monospace; font-size: 0.92em; }}
- .endpoint code {{ background: #fff3cd; padding: 1px 4px; border-radius: 3px; }}
-</style></head>
-<body>
- <h1>🌉 Claude Bridge — Tool Explorer</h1>
- <p class='meta'>{len(self._tools)} tools • {len(self._resources)} resources • protocol {' and '.join(era.SUPPORTED_VERSIONS)}</p>
- {endpoint_note}
- {''.join(rows)}
-</body></html>
-"""
-    
     def handle_request(
         self,
         method: str,
@@ -687,7 +640,7 @@ class MCPHandler:
         # at all is a client that is not a browser, and is let through.
         origin = headers.get("origin")
         if not self._origin_allowed(origin):
-            self.logger.warning(f"⛔ Refused an MCP request from a web page at {origin!r}: "
+            self.logger.warning(f"⛔ Refused an MCP request from a web page at '{short_label(origin)}': "
                                 f"not this Mac or the Indigo server")
             return self._json_response(
                 self._json_error(None, -32600, "Forbidden: requests from this Origin are "
@@ -707,7 +660,7 @@ class MCPHandler:
 
         # Check Accept header - client must accept json or event-stream
         if "application/json" not in accept and "text/event-stream" not in accept:
-            self.logger.debug(f"Invalid Accept header: '{accept}'")
+            self.logger.debug(f"Invalid Accept header: '{short_label(accept)}'")
             return {"status": 406, "content": "Not Acceptable"}
 
         # Parse JSON body
@@ -726,7 +679,8 @@ class MCPHandler:
         # further than this: not logged, not kept, not run.
         half = half_character_in(payload)
         if half:
-            is_request = isinstance(payload, dict) and "id" in payload
+            is_request = (isinstance(payload, dict) and "id" in payload
+                          and self._usable_id(payload["id"]))
             return self._json_response(
                 self._json_error(payload["id"] if is_request else None, -32600,
                                  f"Invalid Request: the text at {half} holds half of an emoji "
@@ -765,15 +719,26 @@ class MCPHandler:
 
         is_notification = isinstance(payload, dict) and "id" not in payload
 
+        # An id that is null, true, a list or the like matches no request the
+        # client is waiting on, so the caller would never learn what was done.
+        if isinstance(payload, dict) and "id" in payload and not self._usable_id(msg_id):
+            self.logger.debug("Refused a request whose id is not a string or a whole number")
+            return self._json_response(
+                self._json_error(None, -32600,
+                                 "Invalid Request: the id must be a string or a whole number. "
+                                 "Nothing was run."),
+                status=400)
+
         # A REQUEST sent without an id (tools/call, resources/read...) is not a
         # notification, whatever its shape. It is never run: the caller could
         # not be told what happened, so a switch or a delete would take effect
-        # behind a bare 202. The modern path drops such a message unrun too.
+        # behind a bare 202.
         if is_notification and self._is_idless_request(payload):
-            self.logger.debug(f"Refused {payload['method']} sent without an id")
+            name = short_label(payload["method"])
+            self.logger.debug(f"Refused {name} sent without an id")
             return self._json_response(
                 self._json_error(None, -32600,
-                                 f"Invalid Request: '{payload['method']}' is a request and "
+                                 f"Invalid Request: '{name}' is a request and "
                                  f"needs an id; nothing was run"),
                 status=400)
 
@@ -813,7 +778,7 @@ class MCPHandler:
                     "Content-Type": "application/json; charset=utf-8",
                     **extra_headers
                 },
-                "content": json.dumps(resp)
+                "content": wire_json(resp)
             }
 
         except Exception:
@@ -828,15 +793,19 @@ class MCPHandler:
 
     @staticmethod
     def _is_idless_request(payload: Dict[str, Any]) -> bool:
-        """A well-formed legacy JSON-RPC message with no id whose method is
-        not a notification. Modern (2026-07-28) messages are left to
-        _dispatch_modern, which already drops one unrun."""
+        """A well-formed JSON-RPC message with no id whose method is not a
+        notification, in either protocol version."""
         method = payload.get("method")
-        if payload.get("jsonrpc") != "2.0" or not isinstance(method, str):
-            return False
-        if method.startswith("notifications/"):
-            return False
-        return era.request_meta(payload.get("params")) is None
+        return (payload.get("jsonrpc") == "2.0" and isinstance(method, str)
+                and not method.startswith("notifications/"))
+
+    @staticmethod
+    def _usable_id(value: Any) -> bool:
+        """An id a reply can be matched to: text or a whole number. true is an
+        int to Python, and NaN is a float that JSON cannot carry back."""
+        if isinstance(value, float):
+            return value.is_integer()
+        return isinstance(value, (str, int)) and not isinstance(value, bool)
 
     @staticmethod
     def _accepted() -> Dict[str, Any]:
@@ -852,11 +821,19 @@ class MCPHandler:
         """
         return {"status": 202, "headers": {}, "content": " "}
     
-    def _origin_allowed(self, origin: Optional[str]) -> bool:
+    def _guard(self) -> OriginGuard:
         guard = getattr(self, "_origin_guard", None)
         if guard is None:
             guard = self._origin_guard = OriginGuard()
-        return guard.allowed(origin)
+        return guard
+
+    def _origin_allowed(self, origin: Optional[str]) -> bool:
+        return self._guard().allowed(origin)
+
+    def find_own_names(self) -> None:
+        """Called once as the plugin starts, so that the first page opened by
+        this Mac's own name is not refused while the name is looked up."""
+        self._guard().look_up_now()
 
     def _dispatch_message(
         self,
@@ -892,15 +869,16 @@ class MCPHandler:
 
         # Log incoming request at INFO level (concise)
         session_id = headers.get("mcp-session-id", "")
-        session_short = session_id[:8] if session_id else "none"
+        session_short = short_label(session_id[:8]) if session_id else "none"
 
         # Format method for logging
-        if method.startswith("notifications/"):
-            log_method = method.replace("notifications/", "notify:")
-        elif "/" in method:
-            log_method = method.replace("/", ":")
+        shown = short_label(method)       # the caller's text, wherever it is logged
+        if shown.startswith("notifications/"):
+            log_method = shown.replace("notifications/", "notify:")
+        elif "/" in shown:
+            log_method = shown.replace("/", ":")
         else:
-            log_method = method
+            log_method = shown
 
         # DEBUG, not INFO: this runs for every request, and INFO is for
         # something that changed.
@@ -923,7 +901,8 @@ class MCPHandler:
         protocol_version_header = headers.get("mcp-protocol-version")
         if method != "initialize" and not method.startswith("notifications/"):
             if protocol_version_header and protocol_version_header != self.PROTOCOL_VERSION:
-                self.logger.debug(f"Invalid protocol version: {protocol_version_header}")
+                self.logger.debug(f"Invalid protocol version: "
+                                  f"{short_label(protocol_version_header)}")
                 if protocol_version_header in era.MODERN_VERSIONS:
                     # A modern header on a body without the modern _meta: the
                     # request is missing a required field (basic/index: -32602,
@@ -961,7 +940,7 @@ class MCPHandler:
                 if known:
                     self._sessions[session_id]["last_seen"] = time.time()
             if not known:
-                self.logger.debug(f"{'Unknown' if session_id else 'Missing'} session ID for {method}")
+                self.logger.debug(f"{'Unknown' if session_id else 'Missing'} session ID for {shown}")
                 if session_id:
                     return self._http_error(404, msg_id, -32600,
                                             "Unknown or expired Mcp-Session-Id: send initialize "
@@ -988,7 +967,7 @@ class MCPHandler:
         if method.startswith("notifications/"):
             # Unknown notifications ignored gracefully
             return None
-        self.logger.debug(f"Unknown method: {method}")
+        self.logger.debug(f"Unknown method: {shown}")
         return self._json_error(msg_id, -32601, "Method not found")
 
     def _route_shared(self, msg_id: Any, method: str, params: Dict[str, Any],
@@ -1007,7 +986,7 @@ class MCPHandler:
             if limited:
                 return limited
         if method == "tools/list":
-            return self._handle_tools_list(msg_id, params)
+            return self._handle_tools_list(msg_id, params, headers)
         if method == "tools/call":
             return self._handle_tools_call(msg_id, params, headers)
         if method == "resources/list":
@@ -1020,16 +999,16 @@ class MCPHandler:
             from .prompts import list_prompts
             return {"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": list_prompts()}}
         if method == "prompts/get":
-            from .prompts import MissingPromptArguments, get_prompt
+            from .prompts import PromptArgumentRefused, get_prompt
             p_args = params.get("arguments") or {}
             if not isinstance(p_args, dict):
                 return self._json_error(msg_id, -32602, "Invalid params: arguments must be a JSON object")
             try:
                 result = get_prompt(str(params.get("name") or ""), p_args)
-            except MissingPromptArguments as exc:
+            except PromptArgumentRefused as exc:
                 return self._json_error(msg_id, -32602, str(exc))
             if result is None:
-                return self._json_error(msg_id, -32602, f"Unknown prompt: {params.get('name')!r}")
+                return self._json_error(msg_id, -32602, f"Unknown prompt: '{short_label(params.get('name'))}'")
             return {"jsonrpc": "2.0", "id": msg_id, "result": result}
         return None
 
@@ -1088,10 +1067,12 @@ class MCPHandler:
 
         version = meta.get(era.META_PROTOCOL_VERSION)
         if not isinstance(version, str) or version not in era.MODERN_VERSIONS:
-            self.logger.debug(f"Modern request for unsupported protocol {version!r}")
+            self.logger.debug(f"Modern request for unsupported protocol "
+                              f"'{short_label(version)}'")
             return self._http_error(
                 400, msg_id, era.UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version",
-                data={"supported": list(era.SUPPORTED_VERSIONS), "requested": version})
+                data={"supported": list(era.SUPPORTED_VERSIONS),
+                      "requested": short_label(version) if isinstance(version, str) else "not text"})
 
         if not isinstance(meta.get(era.META_CLIENT_CAPABILITIES), dict):
             return self._http_error(
@@ -1100,7 +1081,8 @@ class MCPHandler:
 
         problem = era.header_problem(method, params, version, headers)
         if problem:
-            self.logger.debug(f"Header mismatch on {method}: {problem}")
+            self.logger.debug(f"Header mismatch on {short_label(method)}: "
+                              f"{short_label(problem, 200)}")
             return self._http_error(400, msg_id, era.HEADER_MISMATCH, f"Header mismatch: {problem}")
 
         self._note_modern_client(meta, method)
@@ -1108,8 +1090,21 @@ class MCPHandler:
         if method == "server/discover":
             resp = {"jsonrpc": "2.0", "id": msg_id, "result": {
                 "supportedVersions": list(era.SUPPORTED_VERSIONS),
-                "capabilities":      self._server_capabilities(),
+                "capabilities":      {**self._server_capabilities(),
+                                      "extensions": {era.TASKS_EXTENSION: {}}},
+                "instructions":      INSTRUCTIONS,
             }}
+        elif method in era.TASK_METHODS:
+            resp = self._handle_task(msg_id, method, params, meta, headers)
+        elif method == "tools/call" and era.names_extension(meta, era.TASKS_EXTENSION):
+            with exec_lock.offering_tasks() as offer:
+                resp = self._route_shared(msg_id, method, params, headers)
+            if offer.job is not None and "result" in resp:
+                # In place of "running" and a job_id to collect.
+                exec_lock.task_id_for(offer.job)
+                resp["result"] = {"resultType": "task",
+                                  **exec_lock.task_fields(offer.job, finished=False),
+                                  "pollIntervalMs": era.TASK_POLL_MS}
         elif method in era.MODERN_METHODS:
             resp = self._route_shared(msg_id, method, params, headers)
         else:
@@ -1118,9 +1113,56 @@ class MCPHandler:
             # Streamable HTTP 2026-07-28: an RPC the server does not implement
             # is 404 with -32601. That includes initialize and ping, which the
             # revision removed.
-            self.logger.debug(f"Unknown method for MCP {version}: {method}")
+            self.logger.debug(f"Unknown method for MCP {version}: {short_label(method)}")
             return self._http_error(404, msg_id, -32601, "Method not found")
         return self._modernise_reply(method, params, resp)
+
+    def _handle_task(self, msg_id: Any, method: str, params: Dict[str, Any],
+                     meta: Dict[str, Any], headers: Dict[str, str]) -> Dict[str, Any]:
+        """tasks/get, tasks/update and tasks/cancel: a background run of
+        execute_indigo_python or run_script, for a client that knows tasks.
+        Never waits."""
+        if not era.names_extension(meta, era.TASKS_EXTENSION):
+            return self._http_error(
+                400, msg_id, era.MISSING_CLIENT_CAPABILITY, "Missing required client capability",
+                data={"requiredCapabilities": {"extensions": {era.TASKS_EXTENSION: {}}}})
+        limited = self._rate_limit_refusal(msg_id, headers, method)
+        if limited:
+            return limited
+        bearer = self._extract_bearer(headers)
+        caller = exec_lock.set_caller(bearer)
+        try:
+            job = exec_lock.job_for_task(params.get("taskId"))
+        finally:
+            exec_lock.reset_caller(caller)
+        if job is None:
+            return self._json_error(msg_id, -32602, "Unknown task: no such task, or it has expired")
+        collect = {"job_id": job.job_id, "wait_seconds": 0}
+        try:
+            # A key that has lost the scope to run code may not follow a run.
+            self.scope_manager.check(bearer, job.tool, collect)
+        except ScopeDenied as sd:
+            return self._json_error(msg_id, -32099, str(sd))
+
+        if method != "tasks/get":
+            # An update answers a question a task asked, and these ask none.
+            if method == "tasks/cancel":
+                exec_lock.ask_to_cancel(job)
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+        result: Dict[str, Any] = {}
+        finished = job.done.is_set()
+        if finished:
+            # The tool's own door, so that the result is hidden, cut, counted
+            # and recorded as it is for any other client.
+            reply = self._handle_tools_call(msg_id, {"name": job.tool, "arguments": collect},
+                                            headers)
+            if "result" not in reply:
+                return reply
+            result["result"] = era.decorate_result("tools/call", reply["result"],
+                                                   self._server_info())
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            **exec_lock.task_fields(job, finished), "pollIntervalMs": era.TASK_POLL_MS, **result}}
 
     def _modernise_reply(self, method: str, params: Dict[str, Any],
                          resp: Dict[str, Any]) -> Dict[str, Any]:
@@ -1230,7 +1272,7 @@ class MCPHandler:
         client_name = short_label(client_info.get("name") or "Unknown")
 
         if requested_version != self.PROTOCOL_VERSION:
-            self.logger.debug(f"Client asked for protocol {requested_version!r}; "
+            self.logger.debug(f"Client asked for protocol '{short_label(requested_version)}'; "
                               f"offering {self.PROTOCOL_VERSION}")
 
         # Create new session. Each session remembers the key that made it,
@@ -1258,6 +1300,7 @@ class MCPHandler:
                 "protocolVersion": self.PROTOCOL_VERSION,
                 "capabilities": self._server_capabilities(),
                 "serverInfo": self._server_info(),
+                "instructions": INSTRUCTIONS,
             }
         }
 
@@ -1321,13 +1364,21 @@ class MCPHandler:
     def _handle_tools_list(
         self, 
         msg_id: Any, 
-        params: Dict[str, Any]
+        params: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Handle tools/list request."""
+        """Handle tools/list request. A key that scopes.json limits is shown
+        only the tools it may call: the rest would be refused, and a client
+        that loads every description pays for each one. The scope check on the
+        call itself stays the real enforcement."""
         self._maybe_rescan_external_tools()
+        granted = self.scope_manager.scopes_for_token(self._extract_bearer(headers or {}))
+        limited = self.scope_manager.is_configured
         # Convert tool functions to tool descriptions
         tools = []
         for name, info in self._tools.items():
+            if limited and not (scopes_offering(name) & granted):
+                continue
             entry = {
                 "name": name,
                 "description": info["description"],
@@ -1336,6 +1387,8 @@ class MCPHandler:
             annotations = self._tool_annotations(name, info)
             if annotations:
                 entry["annotations"] = annotations
+            if name == "confirm" and confirm_gate.person_must_approve():
+                entry["_meta"] = dict(confirm_gate.ASK_A_PERSON)
             tools.append(entry)
         
         return {
@@ -1408,7 +1461,7 @@ class MCPHandler:
             if args_not_object:
                 return self._json_error(
                     msg_id, -32602, f"Invalid params: arguments for {tool_name} must be a JSON object")
-            return self._json_error(msg_id, -32602, f"Unknown tool: {tool_name}")
+            return self._json_error(msg_id, -32602, registry.unknown_tool(tool_name))
 
         # ── Bearer / session identification ─────────────────────────────
         bearer = self._extract_bearer(headers)
@@ -1447,6 +1500,12 @@ class MCPHandler:
         # delete gate, arguments), so `confirm` itself grants nothing.
         confirmed = False
         if tool_name == "confirm":
+            try:
+                coerce_to_schema({"token": tool_args.get("token", "")},
+                                 registry.spec_for("confirm").properties, ["token"])
+            except Exception as exc:
+                return self._refuse_arguments(msg_id, bearer, tool_name, {},
+                                              f"Invalid arguments for {tool_name}: {exc}")
             entry, why = self._confirm_store().take(tool_args.get("token"), bearer)
             if entry is None:
                 # Never the token itself: it is a credential for one call.
@@ -1461,7 +1520,7 @@ class MCPHandler:
             if tool_name not in self._tools:
                 self._log_change(bearer, tool_name, tool_args, "refused",
                                  error="the confirmed tool no longer exists")
-                return self._json_error(msg_id, -32602, f"Unknown tool: {tool_name}")
+                return self._json_error(msg_id, -32602, registry.unknown_tool(tool_name))
 
         # ── Scope gate ──────────────────────────────────────────────────
         try:
@@ -1475,6 +1534,15 @@ class MCPHandler:
             return self._json_error(msg_id, -32099, str(sd))
 
         spec = registry.spec_for(tool_name)   # None for a plugin-provided tool
+
+        # ── Arguments a tool no longer takes ─────────────────────────────
+        # Before every other check, so the answer is what to do instead and not
+        # a complaint about something else in the call. One that asks for
+        # nothing (a delay of 0) is dropped, as some clients send them all.
+        if spec is not None and spec.retired:
+            tool_args, why = spec.drop_retired(tool_args)
+            if why:
+                return self._refuse_arguments(msg_id, bearer, tool_name, tool_args, why)
 
         # ── Null arguments mean "not given" ──────────────────────────────
         # A JSON null reached the tool as Python None and beat the default:
@@ -1522,8 +1590,8 @@ class MCPHandler:
 
         # ── Argument validation (required keys present) ──────────────────
         # A lightweight check against the tool's declared inputSchema so a
-        # missing required field returns a clear -32602 naming the field rather
-        # than surfacing as an opaque -32603 from the **kwargs call below.
+        # missing required field is refused by name rather than surfacing as
+        # an opaque failure of the **kwargs call below.
         missing  = [k for k in required if k not in tool_args]
         if missing:
             return self._refuse_arguments(
@@ -1546,14 +1614,13 @@ class MCPHandler:
                     f"Unknown argument(s) for {tool_name}: {', '.join(sorted(unknown))} "
                     f"— valid arguments: {', '.join(sorted(props))}")
 
-        # ── Schema-aware argument coercion (v2.27.3) ─────────────────────
-        # Moved here from the proxy, which could not see the schemas and so
-        # turned a string property's "21.50" into 21.5 and '{"a":1}' into a
-        # dict. A property declared as a string now gets exactly what was sent.
+        # ── Every argument checked against its schema ────────────────────
+        # Converted where the schema asks for another type ("5" for a number),
+        # then checked: type, choices, size, blank text. Nothing after this
+        # line sees an argument its schema cannot hold.
         try:
-            tool_args = coerce_to_schema(tool_args, props)
+            tool_args = coerce_to_schema(tool_args, props, required)
         except Exception as exc:
-            self.logger.warning(f"⛔ Could not read the arguments for {tool_name}: {exc}")
             return self._refuse_arguments(msg_id, bearer, tool_name, tool_args,
                                           f"Invalid arguments for {tool_name}: {exc}")
 
@@ -1576,9 +1643,12 @@ class MCPHandler:
                                     f"{tool_name}: {exc}")
                 what = ("look the device up" if spec.actuates == "device"
                         else "work out what this call acts on")
+                # A confirmed call has spent its token, so only the original
+                # call can be tried again.
+                then = ("nothing was done; make the original call again if the person still "
+                        "wants it." if confirmed else "nothing was done. Try again in a moment.")
                 refusal = {"success": False,
-                           "error": f"Claude Bridge could not {what} just now ({exc}), so "
-                                    f"nothing was done. Try again in a moment."}
+                           "error": f"Claude Bridge could not {what} just now ({exc}), so {then}"}
                 self._log_change(bearer, tool_name, tool_args, "failed",
                                  error=refusal["error"])
                 return self._tool_result(msg_id, tool_name, json.dumps(refusal),
@@ -1633,8 +1703,16 @@ class MCPHandler:
             self._log_change(bearer, tool_name, tool_args, "awaiting confirmation")
             return self._tool_result(
                 msg_id, tool_name,
-                json.dumps(confirm_gate.challenge(token, tool_name, detail, tool_args)),
+                safe_json_dumps(confirm_gate.challenge(token, tool_name, detail, tool_args),
+                                indent=None),
                 is_error=False)
+
+        # What the call is about to change, for the change log: afterwards a
+        # deleted object has no name to give.
+        about = None
+        if getattr(self, "change_log", None) is not None:
+            about = change_record.before_call(tool_name, tool_args, target.obj if target else None,
+                                              getattr(self, "plugin", None))
 
         start = time.time()
         ok = False
@@ -1652,7 +1730,7 @@ class MCPHandler:
             # "hit" for the full TTL). cache_ok gates storage on a healthy result.
             # The key making the call, so a background job it starts belongs
             # to it, and only it can collect the job's result.
-            from .common import exec_lock, text_filter
+            from .common import text_filter
             caller_token = exec_lock.set_caller(bearer)
             # What a text search must hide from this key (none for admin).
             hide_token = text_filter.set_secrets(
@@ -1695,6 +1773,10 @@ class MCPHandler:
             # Python run, an email's body, a webhook's address).
             if tool_name == "change_log" and "admin" not in scopes:
                 result = change_log_mod.withhold_admin_args(result)
+            # The reply hides a credential's value and the cache holds it so;
+            # a caller with admin has it put back.
+            if tool_name == "get_variable_by_id" and "admin" in scopes:
+                result = self._with_variable_value(result)
             if spec is not None and spec.redact_output and "admin" not in scopes:
                 result, redacted_ok = self._redact_for_non_admin(tool_name, result)
                 ok = ok and redacted_ok
@@ -1710,11 +1792,13 @@ class MCPHandler:
                         f"Cache: dropped {dropped} entries after {tool_name}"
                     )
                 # If the tool changed entity STRUCTURE (added/removed/renamed a
-                # device/variable/action), refresh the search index now. Changes
+                # device/variable/action), the next search rebuilds the index.
+                # Indigo's own callback for the change marks it too, and the
+                # one rebuild covers both; rebuilding here made it two. Changes
                 # made any other way, arbitrary code included, reach it through
-                # the plugin's Indigo change callbacks (mark_dirty).
+                # those callbacks alone.
                 if spec is not None and spec.refresh_search and self.entity_index_manager:
-                    self.entity_index_manager.refresh_async()
+                    self.entity_index_manager.mark_dirty()
 
             return self._tool_result(msg_id, tool_name, result, is_error=not ok,
                                      cache_hit=cache_hit)
@@ -1755,15 +1839,21 @@ class MCPHandler:
             if not cache_hit:
                 outcome, job_id, error = self._change_outcome(result, ok, failure)
                 self._log_change(bearer, tool_name, tool_args, outcome,
-                                 error=error, duration_ms=duration_ms, job_id=job_id)
+                                 error=error, duration_ms=duration_ms, job_id=job_id,
+                                 about=about)
 
     def _refuse_arguments(self, msg_id: Any, bearer: Optional[str], tool_name: str,
                           tool_args: Any, message: str) -> Dict[str, Any]:
-        """-32602 for arguments that cannot be used, recorded in the change
-        log when the tool is a write or admin one: nothing ran, but the call
-        shows what someone tried to change."""
+        """The reply to a known tool's arguments that cannot be used: missing,
+        unknown, no longer taken, or of the wrong type or value. A tool result
+        marked as an error, not a -32602: MCP has said since 2025-11-25 that
+        clients should show the model such a result, so that it can put the
+        call right, and need not show it a protocol error. An older client may
+        be answered so too. Recorded in the change log when the tool is a
+        write or admin one: nothing ran, but the call shows what someone tried
+        to change."""
         self._log_change(bearer, tool_name, tool_args, "refused", error=message)
-        return self._json_error(msg_id, -32602, message)
+        return self._tool_result(msg_id, tool_name, message, is_error=True)
 
     def _first_refusal_this_minute(self, bearer: Optional[str], tool_name: str) -> bool:
         """True for the first rate-limit refusal of a key and tool in a
@@ -1783,7 +1873,8 @@ class MCPHandler:
     def _log_change(self, bearer: Optional[str], tool_name: str, tool_args: Any,
                     outcome: str, *, error: Optional[str] = None,
                     duration_ms: Optional[int] = None,
-                    job_id: Optional[str] = None, always: bool = False) -> None:
+                    job_id: Optional[str] = None, always: bool = False,
+                    about: Optional[Dict[str, Any]] = None) -> None:
         """Record a call in the change log when it needs write or admin
         (3.4.0), or when `always` (a refused `confirm`, which is a read tool
         but may be another key trying a token). Never raises: bookkeeping
@@ -1798,10 +1889,17 @@ class MCPHandler:
                 return
             if outcome != "refused" and change_log_mod.is_collect_only(tool_name, args):
                 return
+            # A call that did not run changed nothing, so its entry says nothing
+            # of the object; only the variable's name is looked at, to know
+            # whether the value it was given is a credential.
+            named = about
+            if about is None and tool_name == "variable_update":
+                named = change_record.before_call(tool_name, args)
+            args = change_record.args_to_keep(tool_name, args, named)
             log.record(
                 key=self.scope_manager.name_for_token(bearer), tool=tool_name,
                 args=args, outcome=outcome, duration_ms=duration_ms,
-                error=error, job_id=job_id, scope=required)
+                error=error, job_id=job_id, scope=required, about=about)
         except Exception as exc:        # noqa: BLE001
             self.logger.debug(f"Change log: could not record {tool_name}: {exc}")
 
@@ -1821,6 +1919,20 @@ class MCPHandler:
         for key, value in match.items():
             obj.setdefault(key, value)
         return safe_json_dumps(obj)
+
+    def _with_variable_value(self, result: Any) -> Any:
+        """One variable's reply with the value it hides put back, for a caller
+        with admin. If that cannot be done, the value stays hidden."""
+        try:
+            obj = json.loads(result)
+            if not obj.get("masked"):
+                return result
+            obj["value"] = self.data_provider.variable_value(obj["id"])
+            del obj["masked"], obj["masked_note"]
+            return safe_json_dumps(obj)
+        except Exception as exc:                                # noqa: BLE001
+            self.logger.debug(f"Could not read a hidden variable's value: {exc}")
+            return result
 
     def _confirm_store(self) -> "confirm_gate.PendingStore":
         """The pending-confirmation tokens, made on first use (a test skeleton
@@ -1880,18 +1992,21 @@ class MCPHandler:
 
     @classmethod
     def _storable(cls, result: Any) -> bool:
-        """May this result be kept in the read cache? Not an error, and not a
-        reply that says it was read live from Indigo (`read_live`): triggers,
-        schedules and control pages tell the plugin nothing when they change,
-        so a stored copy of such a search could be out of date."""
+        """May this result be kept in the read cache? Not an error, not a reply
+        that says something could not be read (`unreadable`), so the next call
+        looks again, and not a reply that says it was read live from Indigo
+        (`read_live`): triggers, schedules and control pages tell the plugin
+        nothing when they change, so a stored copy of such a search could be
+        out of date."""
         if not cls._result_ok(result):
             return False
-        if isinstance(result, str) and '"read_live"' in result:
+        if isinstance(result, str) and ('"read_live"' in result or '"unreadable"' in result):
             try:
                 obj = json.loads(result)
             except (ValueError, TypeError):
                 return True
-            return not (isinstance(obj, dict) and obj.get("read_live"))
+            return not (isinstance(obj, dict)
+                        and (obj.get("read_live") or obj.get("unreadable")))
         return True
 
     @staticmethod
@@ -1904,23 +2019,7 @@ class MCPHandler:
         TTL, counted as successes in telemetry, and (for sensitive tools) leak
         raw error text the except-branch scrub was meant to strip.
         """
-        if not isinstance(result, str):
-            return True
-        s = result.lstrip()
-        if not s.startswith("{"):
-            return True
-        try:
-            obj = json.loads(result)
-        except (ValueError, TypeError):
-            return True
-        if not isinstance(obj, dict):
-            return True
-        if obj.get("success") is False:
-            return False
-        # A top-level "error" without an explicit success:True also means failure.
-        if "error" in obj and obj.get("success") is not True:
-            return False
-        return True
+        return succeeded(result)
 
     @staticmethod
     def _scrub_error_result(result: Any) -> str:
@@ -2047,9 +2146,14 @@ class MCPHandler:
     def _redact_error_text(self, text: str) -> str:
         """String form of _redact_error_result, for the raised-exception path."""
         try:
-            return SecretRedactor.redact_text(text, self._get_secret_redactor().load())
+            return self._blank_secrets(text)
         except Exception:
             return "see the Claude Bridge event log for details"
+
+    def _blank_secrets(self, text: str) -> str:
+        """The text with every known secret value replaced. Raises if the
+        values cannot be read."""
+        return SecretRedactor.redact_text(text, self._get_secret_redactor().load())
 
     @staticmethod
     def _extract_bearer(headers: Dict[str, str]) -> Optional[str]:
@@ -2167,16 +2271,17 @@ class MCPHandler:
 
     def _read_resource(self, msg_id: Any, uri: str, function, args: tuple,
                        headers: Optional[Dict[str, str]]) -> Dict[str, Any]:
+        shown = short_label(uri)
         try:
             content = function(*args)
         except ResourceNotFound as nf:
-            self.logger.debug(f"Resource {uri}: {nf}")
+            self.logger.debug(f"Resource {shown}: {short_label(nf, 200)}")
             return self._json_error(msg_id, -32002, f"Resource not found: {uri} ({nf})")
         except BadResourceId as bad:
-            self.logger.debug(f"Resource {uri}: {bad}")
+            self.logger.debug(f"Resource {shown}: {short_label(bad, 200)}")
             return self._json_error(msg_id, -32602, f"Invalid params: {bad}")
         except Exception as e:
-            self.logger.error(f"Resource {uri} error: {type(e).__name__}: {e}")
+            self.logger.error(f"Resource {shown} error: {type(e).__name__}: {e}")
             return self._json_error(msg_id, -32603,
                                     "Resource read failed: see the Claude Bridge event log")
         return self._resource_reply(msg_id, uri, content, headers)
@@ -2189,8 +2294,10 @@ class MCPHandler:
     def _resource_reply(self, msg_id: Any, uri: str, content: Any,
                         headers: Optional[Dict[str, str]]) -> Dict[str, Any]:
         """The resources/read reply for one resource's text."""
+        scopes = self.scope_manager.scopes_for_token(self._extract_bearer(headers or {}))
+        if uri.startswith("indigo://variables/") and "admin" in scopes:
+            content = self._with_variable_value(content)
         if uri.startswith(self._REDACTED_RESOURCE_PREFIXES):
-            scopes = self.scope_manager.scopes_for_token(self._extract_bearer(headers or {}))
             if "admin" not in scopes:
                 content, ok = self._redact_for_non_admin(uri, content)
                 if not ok:
@@ -2372,14 +2479,27 @@ class MCPHandler:
     # text was an error object.
     @staticmethod
     def _resource_id(raw: str, what: str) -> int:
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            raise BadResourceId(f"the {what} id must be a number, got {raw!r}") from None
+        oid = whole_id(raw, signed=True)
+        if oid is None:
+            raise BadResourceId(f"the {what} id must be a number, got '{short_label(raw)}'")
+        return oid
+
+    @staticmethod
+    def _list_text(rows: list, name: str) -> str:
+        """A list resource: the bare list, or, when Indigo has objects it could
+        not give, an object that holds the list and says how many are missing."""
+        missing = getattr(rows, "unreadable", 0)
+        if not missing:
+            return safe_json_dumps(rows)
+        return safe_json_dumps({
+            "unreadable": missing,
+            "note": (f"{missing} could not be read, so this list is not complete: one that is "
+                     f"not here may still exist."),
+            name: rows})
 
     def _resource_list_devices(self) -> str:
         """List all devices resource."""
-        return safe_json_dumps(self.list_handlers.list_all_devices())
+        return self._list_text(self.list_handlers.list_all_devices(), "devices")
 
     def _resource_recent_logs(self) -> str:
         """Recent Indigo event-log lines (server-wide) as a readable resource.
@@ -2407,34 +2527,43 @@ class MCPHandler:
         """Get specific device resource."""
         device = self.data_provider.get_device(self._resource_id(device_id, "device"))
         if device is None:
-            raise ResourceNotFound(f"Device {device_id} not found")
+            raise ResourceNotFound(f"Device {short_label(device_id)} not found")
         return safe_json_dumps(device)
 
     def _resource_list_variables(self) -> str:
         """List all variables resource."""
-        return safe_json_dumps(self.list_handlers.list_all_variables())
+        return self._list_text(self.list_handlers.list_all_variables(), "variables")
 
     def _resource_get_variable(self, variable_id: str) -> str:
         """Get specific variable resource."""
         variable = self.data_provider.get_variable(self._resource_id(variable_id, "variable"))
         if variable is None:
-            raise ResourceNotFound(f"Variable {variable_id} not found")
+            raise ResourceNotFound(f"Variable {short_label(variable_id)} not found")
         return safe_json_dumps(variable)
 
     def _resource_list_actions(self) -> str:
         """List all action groups resource."""
-        return safe_json_dumps(self.list_handlers.list_all_action_groups())
+        return self._list_text(self.list_handlers.list_all_action_groups(), "actions")
 
     def _resource_get_action(self, action_id: str) -> str:
         """Get specific action group resource."""
         action = self.data_provider.get_action_group(self._resource_id(action_id, "action group"))
         if action is None:
-            raise ResourceNotFound(f"Action group {action_id} not found")
+            raise ResourceNotFound(f"Action group {short_label(action_id)} not found")
         return safe_json_dumps(action)
+
+    @staticmethod
+    def _whole(reply: Any) -> str:
+        """A handler's reply as a resource. A read that failed raises, so that
+        it takes the -32603 path, which keeps the fault's text out of the
+        reply."""
+        if not succeeded(reply):
+            raise RuntimeError(str(reply.get("error")))
+        return safe_json_dumps(reply)
 
     def _resource_list_triggers(self) -> str:
         """List triggers — same source as the list_triggers tool."""
-        return safe_json_dumps(self.schedule_control_handler.list_triggers())
+        return self._whole(self.schedule_control_handler.list_triggers())
 
     def _resource_get_trigger(self, trigger_id: str) -> str:
         """One trigger, through the same renderer as get_automation.
@@ -2447,7 +2576,7 @@ class MCPHandler:
 
     def _resource_list_schedules(self) -> str:
         """List schedules — same source as the list_schedules tool."""
-        return safe_json_dumps(self.schedule_control_handler.list_schedules())
+        return self._whole(self.schedule_control_handler.list_schedules())
 
     def _resource_get_schedule(self, schedule_id: str) -> str:
         """One schedule, through the same renderer as get_automation."""
@@ -2456,13 +2585,13 @@ class MCPHandler:
     def _automation_resource(self, kind: str, raw_id: str) -> str:
         details = self.automation_detail_handler.get_details(
             kind, self._resource_id(raw_id, kind), include_scripts=True)
-        if isinstance(details, dict) and details.get("error") and not details.get("success", True):
+        if not succeeded(details):
             # "Not found" only for an object that really is missing. A database
             # that could not be read, or any other fault, takes the -32603 path,
             # which keeps its text out of the reply.
             if details.get("not_found"):
                 raise ResourceNotFound(str(details["error"]))
-            raise RuntimeError(str(details["error"]))
+            raise RuntimeError(str(details.get("error") or "it could not be read"))
         return safe_json_dumps(details)
 
     # Helper methods
@@ -2471,7 +2600,7 @@ class MCPHandler:
         return {
             "status": status,
             "headers": {"Content-Type": "application/json; charset=utf-8"},
-            "content": json.dumps(obj)
+            "content": wire_json(obj)
         }
     
     def _http_error(self, http_status: int, msg_id: Any, code: int,

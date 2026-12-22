@@ -330,7 +330,8 @@ def test_the_saved_list_is_read_when_the_plugin_starts(monkeypatch):
     for name in ("logger", "indigo_log_handler", "plugin_file_handler"):
         monkeypatch.setattr(mod.Plugin, name, MagicMock(), raising=False)
     try:
-        plugin = mod.Plugin("id", "Claude Bridge", "0", {"contacts_on_when_shut": "731600901"})
+        plugin = mod.Plugin("id", "Claude Bridge", "0", {"contacts_on_when_shut": "731600901",
+                                                         "notification_sound": "bike"})
         assert plugin.contacts_on_when_shut == "731600901"
         monkeypatch.setattr(plugin, "_purge_orphan_prefs", lambda: None)
         monkeypatch.setattr(plugin, "_migrate_confirm_devices", lambda: None)
@@ -338,6 +339,7 @@ def test_the_saved_list_is_read_when_the_plugin_starts(monkeypatch):
         with pytest.raises(KeyboardInterrupt):
             plugin.startup()
         assert seen["contacts_on_when_shut"] == "731600901"
+        assert seen["notification_sound"] == "bike"
     finally:
         monkeypatch.undo()
         runtime_config.configure(contacts_on_when_shut="", confirm_devices="",

@@ -32,7 +32,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler
-from ...common import delete_effects, names
+from ...common import delete_effects, folders, names
 from ...common.script_refs import (
     LiveIds, iter_script_files, judge, possible_lines, sort_ids)
 from ..script_tools.script_tools_handler import is_protected_script
@@ -944,9 +944,11 @@ class SystemToolsHandler(BaseToolHandler):
         self.log_incoming_request("delete_device_folder",
                                   {"folder": folder, "delete_children": delete_children})
         try:
-            found = names.find_folder(indigo.devices.folders, folder, "device folder")
+            known = list(indigo.devices.folders)
+            found = names.find_folder(known, folder, "device folder")
             if found.obj is None:
-                return {"success": False, "error": f"{found.why.rstrip('.')}. Nothing was deleted."}
+                return {"success": False, "error": f"{found.why.rstrip('.')}. Nothing was "
+                                                  f"deleted. {folders.listing(known, 'device')}"}
             f = found.obj
             held = delete_effects.folder_members(indigo.devices, f)
             members = list(held.values())
@@ -982,9 +984,11 @@ class SystemToolsHandler(BaseToolHandler):
         self.log_incoming_request("delete_variable_folder",
                                   {"folder": folder, "delete_children": delete_children})
         try:
-            found = names.find_folder(indigo.variables.folders, folder, "variable folder")
+            known = list(indigo.variables.folders)
+            found = names.find_folder(known, folder, "variable folder")
             if found.obj is None:
-                return {"success": False, "error": f"{found.why.rstrip('.')}. Nothing was deleted."}
+                return {"success": False, "error": f"{found.why.rstrip('.')}. Nothing was "
+                                                  f"deleted. {folders.listing(known, 'variable')}"}
             f = found.obj
             held = delete_effects.folder_members(indigo.variables, f)
             members = list(held.values())

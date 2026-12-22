@@ -25,10 +25,11 @@ SYNONYM_GROUPS: Tuple[Set[str], ...] = (
     # Rooms / places (estate folder + naming reality: Living Room, En Suite,
     # Conservatory, Drive, Garage, Hall, Study, Loft, Utility)
     {"lounge", "living room", "sitting room", "front room"},
-    {"bathroom", "washroom", "en suite", "ensuite"},
+    {"bathroom", "washroom"},
+    {"en suite", "ensuite"},            # a room of its own, not the bathroom
     {"toilet", "loo", "wc", "cloakroom"},
     {"garden", "outside", "outdoor", "exterior", "yard"},
-    {"hallway", "hall", "landing", "corridor"},
+    {"hallway", "hall", "corridor"},    # not the landing, which is upstairs
     {"study", "office", "den"},
     {"loft", "attic"},
     {"conservatory", "sunroom"},

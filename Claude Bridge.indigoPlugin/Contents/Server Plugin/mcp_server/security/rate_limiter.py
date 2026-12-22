@@ -167,15 +167,24 @@ class RateLimiter:
         the key MUST be masked here or a low-privilege token holder could harvest
         another client's admin bearer. We publish a non-reversible short digest,
         which still uniquely distinguishes callers for the usage counts.
+
+        The counts are for the last minute and the last day as of now. check()
+        drops a key's old calls only when that key calls again, so they are
+        left out here, and so is a key with no call in the last day.
         """
         with self._lock:
+            now = time.monotonic()
             out: Dict[str, Dict[str, Any]] = {}
             for sid in set(self._minute_log) | set(self._day_log):
+                minute = sum(t >= now - self.MINUTE for t in self._minute_log.get(sid, ()))
+                day = sum(t >= now - self.DAY for t in self._day_log.get(sid, ()))
+                if not day:
+                    continue
                 is_admin = self._key_admin.get(sid, False)
                 per_minute, per_day = self._limits(is_admin)
                 out[self._mask_key(sid)] = {
-                    "minute":           len(self._minute_log.get(sid, ())),
-                    "day":              len(self._day_log.get(sid, ())),
+                    "minute":           minute,
+                    "day":              day,
                     "limit_per_minute": per_minute,
                     "limit_per_day":    per_day,
                     "admin":            is_admin,

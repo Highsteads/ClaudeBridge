@@ -120,6 +120,27 @@ def as_number(value: Any) -> Optional[float]:
     return None
 
 
+def not_a_number(value: Any) -> bool:
+    """NaN or an infinity, which a history column can hold and JSON cannot."""
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+def held_values(carried: Optional[Dict[str, Tuple[Any, Any]]]) -> Dict[str, Any]:
+    """Each column's value from before the window, without its time."""
+    return {name: held[1] for name, held in (carried or {}).items() if held is not None}
+
+
+def note_not_numbers(reply: Dict[str, Any], *read: Dict[str, Any]) -> None:
+    """Say in words which columns held a value that is no number. Each of
+    `read` is a {column: value} as it came from the database."""
+    named = sorted({name for values in read for name, value in values.items()
+                    if not_a_number(value)})
+    if named:
+        reply["not_a_number_note"] = (
+            f"A value stored in {', '.join(named)} was not a number (NaN or infinity). It is "
+            f"shown as null and left out of the figures.")
+
+
 def value_kind(value: Any) -> str:
     """What a stored value is when a text column is read for numbers: 'number';
     'empty' for one that carries no figure (blank, or the words nan and inf);
@@ -521,6 +542,7 @@ def build_reply(table: str, did: int, hours: float, hours_capped: bool, minutes:
                                      "number; the time they held is left out of the figures.")
     if stepped:
         reply["clock_note"] = STEPPED_NOTE
+    note_not_numbers(reply, held_values(carried), *(values for _, values in rows))
     if truncated:
         reply["truncated"] = True
         reply["truncated_note"] = (

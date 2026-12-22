@@ -180,11 +180,42 @@ def test_found_by_exact_name_then_ignoring_case():
 def test_an_id_is_used_even_for_a_deleted_variable():
     ctx = _ctx([(1, "heating_on")])
     call_tool(ctx, "variable_history", variable=437369347)
-    assert ctx.plugin_dev_tools_handler.calls[0][0] == 437369347
+    call_tool(ctx, "variable_history", variable="-437369347")
+    assert [c[0] for c in ctx.plugin_dev_tools_handler.calls] == [437369347, -437369347]
     assert ctx.plugin_dev_tools_handler.calls[0][1]["name"] is None
 
 
+@pytest.mark.parametrize("bent", [5.9, True, "5_0", "+5", "5.0", float("nan"), None])
+def test_an_id_that_is_not_whole_is_never_cut_to_another_variables(db, bent):
+    out = db.h.variable_history(bent)
+    assert out == {"success": False, "error": f"Bad variable_id {bent!r}"}
+    assert db.statements == []
+
+
+def test_the_tool_takes_a_whole_number_float_and_no_fraction():
+    ctx = _ctx([(5, "level")])
+    call_tool(ctx, "variable_history", variable=5.0)
+    assert ctx.plugin_dev_tools_handler.calls[0][0] == 5
+    assert ctx.plugin_dev_tools_handler.calls[0][1]["name"] == "level"
+    out = call_tool(ctx, "variable_history", variable=5.9)
+    assert out["success"] is False and "No variable called '5.9'" in out["error"]
+    assert len(ctx.plugin_dev_tools_handler.calls) == 1
+
+
+@pytest.mark.parametrize("asked", ["2024", 2024, " 2024 "])
+@pytest.mark.parametrize("names,vid,name", [
+    ([(7, "2024"), (8, "2024_total")], 7, "2024"),       # no such id: the name
+    ([(7, "2024"), (2024, "rain")], 2024, "rain"),       # an id comes before a name
+])
+def test_a_variable_called_a_number_is_found_when_no_id_is_that_number(names, vid, name, asked):
+    ctx = _ctx(names)
+    call_tool(ctx, "variable_history", variable=asked)
+    assert ctx.plugin_dev_tools_handler.calls[0][0] == vid
+    assert ctx.plugin_dev_tools_handler.calls[0][1]["name"] == name
+
+
 @pytest.mark.parametrize("names,asked,words", [
+    ([(5, "2024"), (6, "2024")], "2024", "2 variables are called"),
     ([(1, "a")], "missing", "No variable called"),
     ([(1, "Dup"), (2, "dup")], "DUP", "2 variables are called"),
     ([(1, "a")], "  ", "empty"),

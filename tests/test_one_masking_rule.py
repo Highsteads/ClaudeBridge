@@ -5,7 +5,8 @@
 #              masking_table.py: device props, states, display values and
 #              addresses, plugin settings, automation details, the event log
 #              line and echo of a plugin action, the change log, history from
-#              both databases, home status, the audit and the redactor.
+#              both databases, home status, the audit, a field or a filter of
+#              list_devices and the redactor.
 # Author:      CliveS & Claude Opus 5.6
 # Date:        22-12-2026
 # Version:     1.0
@@ -16,6 +17,7 @@ import time
 import pytest
 
 import masking_table as table
+from list_house import House, RelayDevice, names_in
 from masking_table import ACTION, LONG, SETTING, STATE
 from mcp_server.common import device_props as dp
 from mcp_server.common import plugin_prefs
@@ -54,6 +56,36 @@ def test_a_state_its_twin_and_its_display_value(name, value, hidden):
                               "onOffState": True}
     assert data["displayStateVal"] == expected and data["displayStateValRaw"] == expected
     assert data["displayStateValUi"] == (MASK if hidden else f"{value} ")
+
+
+def _ask_one(monkeypatch, tmp_path, tool, **args):
+    house = House(monkeypatch, tmp_path, devices=args.pop("devices"))
+    reply = house.ask(tool, **args)
+    return reply, (reply["devices"] if tool == "list_devices" else [reply])
+
+
+@pytest.mark.parametrize("tool,which", [("list_devices", {"ids": [1]}),
+                                        ("get_device_by_id", {"device_id": 1})])
+@pytest.mark.parametrize("name,value,hidden", table.names(SETTING))
+def test_a_setting_picked_by_name(monkeypatch, tmp_path, tool, which, name, value, hidden):
+    device = RelayDevice(1, "Plug", pluginId="com.example.a", globalProps={
+        "com.example.a": {name: value}, "com.example.b": {name: value}})
+    fields = [f"props.{name}", f"props[com.example.b].{name}"]
+    _, rows = _ask_one(monkeypatch, tmp_path, tool, devices=[device], fields=fields, **which)
+    assert [rows[0][f] for f in fields] == [MASK if hidden else value] * 2
+
+
+@pytest.mark.parametrize("name,value,hidden", table.names(STATE))
+def test_a_state_picked_by_name_and_put_to_a_filter(monkeypatch, tmp_path, name, value, hidden):
+    """A filter on a hidden state must not say whether a guess was right."""
+    device = RelayDevice(1, "Plug", states={name: value})
+    for tool, which in (("list_devices", {"ids": [1]}), ("get_device_by_id", {"device_id": 1})):
+        _, rows = _ask_one(monkeypatch, tmp_path, tool, devices=[device], fields=[name], **which)
+        assert rows[0][name] == (MASK if hidden else value), tool
+    reply, _ = _ask_one(monkeypatch, tmp_path, "list_devices", devices=[device],
+                        state_filter={name: value})
+    assert names_in(reply) == ([] if hidden else ["Plug"])
+    assert hidden is False or str(value) not in json.dumps(reply["state_filter_note"])
 
 
 @pytest.mark.parametrize("text,left", table.texts())
@@ -134,11 +166,41 @@ def test_the_time_taken_grows_with_the_text_and_no_faster():
     size = 200_000
     for piece in ("a.", "a://b:", "@", "a:@", "?a=", "a-", "-u ", "curl -u ", "a://b:c?", "a-token", "x-a-", "x-hm:/", "//",
                   "Authorization:", "Authorization: 'a\n", "'Authorization'=b,", "; password=",
-                  " --token=", ";    ", "bearer ", "://@", "ab", " ", "[", '{"a":', "https://a@"):
+                  " --token=", ";    ",
+                  ';password="', ";pwd={", ';password="a""', ';password="\\\\"', ' --password "a\\" b',
+                  " --password 'a'\\'", ";password=\"\\\";a", "\\", "Authorization=\"a ",
+                  ';password="a', " --password ", ' --token "a',
+                  "server=", ";pwd=a", ";server=a;pwd=b", "--", "bearer ", "://@", "ab", " ", "[", '{"a":', "https://a@"):
         text = "curl :// = @ " + piece * (size // len(piece))
         start = time.thread_time()
         dp.mask_text(text)
         assert time.thread_time() - start < 2.0, piece
+
+
+# What each text shape has hidden since before quotes and blanks were read. A
+# shape added later must not take away the words an older one looks for.
+_PARTS = ["Authorization=", "Authorization: ", '"', '\\"', "'", "Digest ", "Bearer ", "Basic ",
+          "SEEN1x", "SEEN2y", ";", " ", " --", "password=", "token=", "Password ", "&", "?key=",
+          "response=", "{", "}", "http://a:b@c/", "Pwd=", "Server=x;", ", ", "x", "+ ", "$("]
+
+
+def test_no_shape_uncovers_what_another_hides(monkeypatch):
+    import random
+    import re
+    pick = random.Random(22)
+    texts = ["".join(pick.choices(_PARTS, k=pick.randint(3, 14))) for _ in range(20_000)]
+    now = [dp.mask_text(t) for t in texts]
+    never = re.compile(r"(?!)")
+    monkeypatch.setattr(dp, "_HELD", never)
+    monkeypatch.setattr(dp, "_FLAG", never)
+    monkeypatch.setattr(dp, "_CONNECTION", never)
+    hid = 0
+    for text, shown in zip(texts, now):
+        without = dp.mask_text(text)
+        for mark in ("SEEN1x", "SEEN2y"):
+            assert shown.count(mark) <= without.count(mark), text
+            hid += without.count(mark) < text.count(mark)
+    assert hid > 1000, "the made-up texts hold something to hide"
 
 
 def test_json_nested_too_deep_to_search_is_hidden_whole():
@@ -209,7 +271,7 @@ def test_what_a_variable_with_a_credentials_name_is_given_or_compared_with_is_hi
         return [out["event"]["value"], out["condition"]["conditions"][0]["value"],
                 out["action_steps"][0]["value"]]
 
-    for name, value, _, hidden, _ in table.NAMES:
+    for name, value, hidden in table.in_a_variable():
         assert shown(name, str(value)) == [MASK if hidden else str(value)] * 3, name
     assert shown("stream", "rtsp://me:pw-1@cam/1") == [f"rtsp://{MASK}@cam/1"] * 3
     assert shown(None, "4821") == ["4821"] * 3
@@ -276,6 +338,16 @@ def test_a_text_in_the_change_log_and_the_event_log(rig, text, left):  # noqa: F
                                             props={"note": text})
     line = [m for m in rig.logged if m.startswith("execute_device_action:")][-1]
     assert line.endswith("[settings: note]") and out["props_sent"]["note"] == left
+
+
+def test_a_known_number_is_not_kept_in_the_change_log():
+    known = {"73519024": "PIN_CODE"}
+    assert change_log.redact_args(
+        {"value": 73519024, "props": {"slot": 73519024.0, "list": [73519024, 7], "on": True}},
+        known) == {"value": "[redacted PIN_CODE]", "props": {
+            "slot": "[redacted PIN_CODE]", "list": ["[redacted PIN_CODE]", 7], "on": True}}
+    assert change_log.redact_args({"props": {"73519024": 1}}, known) \
+        == {"props": {"[redacted PIN_CODE]": 1}}
 
 
 def test_the_change_log_keeps_the_code_that_was_run_and_nothing_else_named_code():
@@ -399,6 +471,57 @@ def test_numbers_under_a_hidden_column(history, database):
         reply = handler.device_history(9, hours=6, columns=["userpin", "happyhourtokens"], **view)
         assert "4821" not in json.dumps(reply)
         assert reply["masked_columns"] == ["userpin"]
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+def test_the_list_of_columns_says_which_will_come_back_hidden(history, database):
+    handler = history([("pincode", "TEXT"), ("plainstate", "TEXT"), ("happyhourtokens", "INTEGER"),
+                       ("tokensleft", "TEXT")], [("482199", "x", 4, "5")] * 2, database)
+    listed = handler.device_history(9, list_columns=True)
+    assert listed["masked_columns"] == ["pincode"] and "pincode" in listed["masked_note"]
+    assert "tokensleft" in listed["masked_note"], "text that counts tokens is hidden for a token"
+    assert "happyhourtokens" not in listed["masked_note"], "a column of numbers holds no token"
+    assert "482199" not in json.dumps(listed)
+    rows = handler.device_history(9, hours=6)
+    assert rows["masked_columns"] == ["pincode"]
+    handler = history([("plainstate", "TEXT")], [("x",)] * 2, database)
+    listed = handler.device_history(9, list_columns=True)
+    assert "masked_columns" not in listed and "masked_note" not in listed
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+def test_an_old_copy_of_a_hidden_column_is_named_too(history, database):
+    """The column the SQL Logger set aside when the state changed its type still
+    holds what it held, and comes back hidden when it is asked for."""
+    old = "pincode_1764547200123"
+    handler = history([("pincode", "TEXT"), (old, "INTEGER"), ("plainstate", "TEXT")],
+                      [("482199", 482199, "x")] * 2, database)
+    listed = handler.device_history(9, list_columns=True)
+    assert listed["old_copies"] == [old] and listed["masked_columns"] == ["pincode", old]
+    reply = handler.device_history(9, hours=6, columns=[old])
+    assert reply["masked_columns"] == [old] and "482199" not in json.dumps(reply)
+
+
+@pytest.mark.parametrize("name,hidden", [("alarm_code", True), ("wifi_password", True),
+                                         ("house_mode", False)])
+def test_a_variable_with_nothing_on_record_is_judged_by_its_value_now(history, monkeypatch, name,
+                                                                      hidden):
+    """With no row to show, the reply gives what the variable holds now."""
+    from types import SimpleNamespace
+
+    from mcp_server.tools.plugin_dev_tools import plugin_dev_tools_handler as mod
+    handler = history([("a", "TEXT")], [], "sqlite")
+    monkeypatch.setattr(mod.indigo, "variables", {5: SimpleNamespace(value="4821-x")},
+                        raising=False)
+    reply = handler.variable_history(5, hours=6, name=name)
+    assert reply["current_value"] == (MASK if hidden else "4821-x")
+    assert (reply.get("masked") is True) is hidden and ("4821" in json.dumps(reply)) is not hidden
+
+
+def test_the_history_of_a_hidden_variable_says_who_can_read_its_value(history):
+    handler = history([("a", "TEXT")], [(LONG,), (LONG,)], "sqlite")
+    reply = handler.variable_history(5, hours=6, name="wifi_password")
+    assert "get_variable_by_id" in reply["masked_note"] and "admin" in reply["masked_note"]
 
 
 def _device_9(monkeypatch, *states):
@@ -542,14 +665,25 @@ def test_what_a_variable_holds_now_is_hidden_when_nothing_is_on_record(history, 
 @pytest.mark.parametrize("database", ["sqlite", "postgresql"])
 @pytest.mark.parametrize("summary", [False, True])
 def test_variable_history(history, database, summary):
-    for name, value, _, hidden, _ in table.NAMES:
+    for name, value, hidden in table.in_a_variable():
         for rows in ([(value,), (value,)], [(value,)]):      # changes; and none in the window
             handler = history([("a", "TEXT")], rows, database)
             reply = handler.variable_history(5, hours=6, summary=summary, name=name)
             assert reply["success"], reply
             text = json.dumps({k: v for k, v in reply.items() if k != "name"})
-            assert (str(value) in text) is not hidden, (name, value, text)
+            assert (f'"{value}"' in text) is not hidden, (name, value, text)
+            assert not (hidden and repr(str(value)) in text), "the note repeats the value"
             assert (reply.get("masked") is True) is hidden
+
+
+def test_the_history_of_a_yes_or_no_is_shown_unless_it_held_more(history):
+    def shown(*values):
+        handler = history([("a", "TEXT")], [(v,) for v in values], "sqlite")
+        return json.dumps(handler.variable_history(5, hours=60, name="wifi_password_set"))
+    assert MASK not in shown("true", "false", "true")
+    held = shown("true", LONG, "true")
+    assert LONG not in held and "true" not in held.replace('"masked": true', "").replace(
+        '"success": true', "")
 
 
 def test_a_variable_with_no_name_still_loses_the_login_in_its_value(history):
@@ -646,6 +780,19 @@ def test_home_statuss_battery_states_are_masked(monkeypatch):
                           states={"happyHourTokens": 4, "accessToken": LONG, "batterySoc": 71})
     monkeypatch.setattr(hs, "indigo", SimpleNamespace(devices=_Devices([dev]), variables={}),
                         raising=False)
-    snap = hs.HomeStatusHandler.__new__(hs.HomeStatusHandler)._sigen_snapshot()
+    snap = hs.HomeStatusHandler(None)._sigen_snapshot()
     states = [s["states"] for s in snap.values() if isinstance(s, dict) and "states" in s]
     assert states == [{"happyHourTokens": 4, "accessToken": MASK, "batterySoc": 71}]
+
+
+@pytest.mark.parametrize("state, hidden", [("lastUserPinUsed", True), ("frontWifiPassNow", True),
+                                           ("lastPinCount", False), ("userPinnedMode", False)])
+def test_the_list_of_columns_goes_by_the_states_own_name_as_the_rows_do(history, state, hidden,
+                                                                        monkeypatch):
+    column = state.lower()
+    handler = history([(column, "TEXT"), ("note", "TEXT")], [("4821", "x")] * 2, "sqlite")
+    _device_9(monkeypatch, state)
+    listed = handler.device_history(9, list_columns=True)
+    rows = handler.device_history(9, hours=6)
+    assert listed.get("masked_columns") == rows.get("masked_columns") \
+        == ([column] if hidden else None)

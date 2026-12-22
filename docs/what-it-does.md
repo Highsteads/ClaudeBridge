@@ -5,15 +5,15 @@ nav_order: 3
 
 # What it does
 
-Claude Bridge gives Claude **75 tools**, enough to read and change almost anything on your Indigo server. This page goes through them by what they let Claude do. You never need to name a tool — you ask in your own words and Claude picks the right one. Every tool is listed by name in the [Tool reference](tools.md), and the [How it works](how-it-works.md#read-write-and-admin) page explains the read, write and admin permissions mentioned below.
+Claude Bridge gives Claude **74 tools**, enough to read and change almost anything on your Indigo server. This page goes through them by what they let Claude do. You never need to name a tool — you ask in your own words and Claude picks the right one. Every tool is listed by name in the [Tool reference](tools.md), and the [How it works](how-it-works.md#read-write-and-admin) page explains the read, write and admin permissions mentioned below.
 
 ## Devices
 
 - **Find any device** by name (all of it or some of its words, capitals and plurals optional), by id, by type — relay, dimmer, sensor, thermostat, fan, sprinkler — by the plugin it belongs to, by folder, or by its current state. Asking for "light" finds your lamps and dimmers, and "plug" finds your sockets. Long lists come a page at a time, sorted by name. When nothing is called what you asked for, Claude is told the closest results are near misses, not answers.
 - **Read a device in full** — every state and setting, as it is right now.
-- **Switch devices** on, off or over, set brightness, brighten and dim, set a colour or colour temperature, ask a device for its status, and beep or ping it. Claude can use the device's name, and if a name could mean two devices, nothing is switched and Claude is shown both instead.
+- **Switch devices** on, off or over, set brightness, brighten and dim, set a colour, a white level or a colour temperature (each by itself, or together), ask a device for its status, and beep or ping it. Claude can use the device's name, and if a name could mean two devices, nothing is switched and Claude is shown both instead.
 - **Switch something for a set time** — "turn the fan on for ten minutes" or "switch that off in half an hour" is one request. Indigo's own timer does the timing, so it happens even after the conversation has ended, and Claude can cancel a waiting one on a single device without disturbing anything else. The time is in whole seconds. A plain "on" later does not cancel the timer, so if Claude Bridge set one that is still to come, the reply says when it will act.
-- **Fans, sprinklers and locks** — fan speeds, a sprinkler's programme and zones, and locking and unlocking. Locks need **admin**, because they are the security of the house.
+- **Fans, sprinklers and locks** — fan speeds, running a sprinkler for the minutes you give each zone or its last schedule again, its pause, resume and stop, and locking and unlocking. Locks need **admin**, because they are the security of the house.
 - **A confirm step for doors and locks.** Locks, garage and door controllers, and any device you list wait for Claude to confirm that you asked for the action yourself, so an instruction it read somewhere is much less likely to open a door. Automations that reach a door, and plugin actions with a lock in their settings, wait too. Python, scripts and raw server requests are not covered. You are not asked anything. See [Security](security.md#the-confirm-step).
 - **Turn a device's communication off and on**, rename it, copy it and move it to another folder.
 - **Zero the energy total** on a plug that measures energy, to start a fresh measurement. This needs **admin**, because the old figure cannot be put back.
@@ -44,9 +44,9 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 
 ## Scripts
 
-- **Read, write, create and run** the Python scripts in both of Indigo's script folders, `Python Scripts` and `Scripts`. Writing and running scripts needs **admin**.
+- **Read, write, create and run** the Python scripts in both of Indigo's script folders, `Python Scripts` and `Scripts`. Writing and running scripts needs **admin**. A script with a syntax error is saved all the same, and Claude is told the line.
 - **A backup before every change.** Each time Claude changes a script, the old version is saved first, and the newest five backups of each script are kept, along with every one from the last 30 days. If the new text is the same as the old, nothing is written and no backup is made. Deleting a script only moves it to an `_archived` folder.
-- **Long runs carry on in the background.** A script that takes more than a few seconds keeps running while Claude collects the result later, so Indigo's web server — and your control pages and dashboards — never wait for it.
+- **Long runs carry on in the background.** A script that takes more than a few seconds keeps running while Claude collects the result later, so Indigo's web server — and your control pages and dashboards — wait a few seconds for it at most. The exception is a script that calls another plugin and waits for the answer: they wait until that call ends.
 
 ## Plugins
 
@@ -69,7 +69,7 @@ Claude Bridge gives Claude **75 tools**, enough to read and change almost anythi
 
 ## Messages
 
-- **Pushover notifications** to your own devices, through the Pushover account set up in Indigo, and **lines in the Indigo Event Log**.
+- **Pushover notifications** to your own devices, through the Pushover account set up in Indigo, with the [sound you choose](configuration.md#notifications), and **lines in the Indigo Event Log**.
 - **E-mail** through the e-mail account set up in Indigo. This needs **admin**, because it can go to any address.
 
 ## Z-Wave
@@ -93,7 +93,7 @@ Any Indigo plugin can add tools of its own. The plugin finds them by itself and 
 ## What it cannot do
 
 - **Claude cannot create a trigger or a schedule**, or change the steps and conditions of an existing one. It can read them all, and change an automation's name and description and what a trigger watches. The rest you do in Indigo.
-- **It cannot see inside an action group to judge it.** A write key can run any action group, whatever that group does.
+- **It cannot tell you that an action group worked.** When Claude runs one, the reply lists the devices and variables its own steps act on, and says when it includes a script or a plugin action that may do more. It does not check what happened. A write key can run any action group, whatever that group does.
 - **It reads the SQL Logger when that uses SQLite or PostgreSQL**, and nothing else. For PostgreSQL it needs the SQL Logger plugin installed, because it uses that plugin's driver.
 - **It deletes nothing unless you let it.** Deleting a device, variable, automation or folder needs **admin** and the delete setting switched on — see [How it works](how-it-works.md#deleting-needs-two-yeses).
 - **It checks, but you decide.** Read what Claude has written and try the change. The point of the plugin is that checking is one question away.

@@ -21,21 +21,35 @@ so update_schedule deliberately offers name/description only.
 
 import logging
 import time
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     import indigo
 except ImportError:
     pass
 
-from ...common import names
-from ..base_handler import BaseToolHandler, CallerError
-from ...common import timed_commands
+from ..base_handler import BaseToolHandler
+from ...common import names, text_filter, timed_commands
 from ...common.arg_coercion import whole_seconds
+from ...common.device_props import (MASK, is_token_count, shown_state_value,
+                                    shown_variable_value)
+from ...common.text_safety import short_label
+from ...common.walk import note_unreadable, walk
+from ...security.secret_redactor import is_credential_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
+
+
+# How long to wait for a trigger or schedule to read as it was asked to, and
+# how often to look. Indigo's web server waits with it, so no longer than for
+# switching a device on or off.
+_READBACK_WAIT = 0.5
+_READBACK_STEP = 0.05
+
+# The most state names a reply lists.
+_STATES_SHOWN = 30
 
 
 def _schedule_to_dict(s) -> Dict[str, Any]:
@@ -77,30 +91,49 @@ def _trigger_to_dict(t) -> Dict[str, Any]:
     return d
 
 
-def _resolve_named(collection, id_or_name: Union[int, str], kind: str):
-    """An Indigo object by numeric ID or by name, or None when nothing
-    matches. A name several share raises CallerError naming the ids, so a
-    disable or a fire never acts on whichever came first.
-    The confirm step finds its target with the same resolver."""
-    found = names.find(collection, id_or_name, kind)
-    if found.several:
-        raise CallerError(f"{found.why}. Nothing was done.")
-    return found.obj
+def _enabled_now(kind: str, oid: int, wanted: Optional[bool]) -> Optional[bool]:
+    """Whether a trigger or schedule reads as enabled, waiting a moment for
+    `wanted` when it is given. None when it cannot be read, or when the answer
+    is not yes or no."""
+    deadline = time.monotonic() + _READBACK_WAIT
+    while True:
+        try:
+            now = (indigo.schedules if kind == "schedule" else indigo.triggers)[oid].enabled
+        except Exception:                                      # noqa: BLE001
+            now = None
+        if not isinstance(now, bool):
+            now = None
+        if wanted is None or now is wanted or time.monotonic() >= deadline:
+            return now
+        time.sleep(_READBACK_STEP)
 
 
-def _resolve_schedule(id_or_name: Union[int, str]):
-    """Return an Indigo schedule object by numeric ID or name, or None."""
-    return _resolve_named(indigo.schedules, id_or_name, "schedule")
+def _indigos_own_states() -> Any:
+    """The enumeration the documents call kStateSelector: Indigo's own names,
+    such as OnOffState, for the states every device of a class has. None on a
+    server without it, as Indigo 2026.1 is (measured)."""
+    return getattr(indigo, "kStateSelector", None)
 
 
-def _resolve_trigger(id_or_name: Union[int, str]):
-    """Return an Indigo trigger object by numeric ID or name, or None."""
-    return _resolve_named(indigo.triggers, id_or_name, "trigger")
+# Fields whose value the server turns into the type it wants.
+_VALUE_FIELDS = ("state_value", "variable_value", "state_selector_index")
 
 
-def _resolve_action_group(id_or_name: Union[int, str]):
-    """Return an Indigo action group object by numeric ID or name, or None."""
-    return _resolve_named(indigo.actionGroups, id_or_name, "action group")
+def _same(field: str, asked: Any, stored: str) -> bool:
+    """Is `stored`, read back as text, the value that was asked for? Spaces at
+    the ends, and in a value 80.0 for "80" or True for "true", are the server's
+    own way of writing it."""
+    text, stored = str(asked).strip(), stored.strip()
+    if field == "state_selector" and _indigos_own_states() is not None:
+        # Such a server may answer OnOffState for onOffState. Any other keeps
+        # the text it was given, so another spelling is one it did not take.
+        return text.casefold() == stored.casefold()
+    if text == stored or field not in _VALUE_FIELDS:
+        return text == stored
+    try:
+        return float(text) == float(stored)
+    except ValueError:
+        return text.lower() == stored.lower() and text.lower() in ("true", "false")
 
 
 class ScheduleControlHandler(BaseToolHandler):
@@ -124,10 +157,10 @@ class ScheduleControlHandler(BaseToolHandler):
         try:
             delay    = whole_seconds(delay_seconds, "delay_seconds")
             duration = whole_seconds(duration_seconds, "duration_seconds")
-            elem = (_resolve_schedule if kind == "schedule" else _resolve_trigger)(id_or_name)
+            collection = indigo.schedules if kind == "schedule" else indigo.triggers
+            elem, why = names.resolve(collection, id_or_name, kind)
             if elem is None:
-                return {"success": False,
-                        "error": f"{kind.capitalize()} '{id_or_name}' not found"}
+                return {"success": False, "error": why}
             try:
                 was = elem.enabled
             except Exception:                                  # noqa: BLE001
@@ -146,55 +179,58 @@ class ScheduleControlHandler(BaseToolHandler):
             steps = timed_commands.RECORD.add(
                 kind, elem.id, "enable it" if enable else "disable it",
                 "disable it" if enable else "enable it", delay, duration)
-            done, undone = ("enabled", "disabled") if enable else ("disabled", "enabled")
-            message = f"{kind.capitalize()} '{elem.name}' (ID {elem.id}) "
-            parts = []
-            if delay:
-                parts.append(f"in {delay}s")
-            if duration:
-                parts.append(f"auto-reverts to {undone} after {duration}s")
-            message += done + (f" ({', '.join(parts)}): Indigo will "
-                               f"{timed_commands.steps_text(steps)}" if parts else "")
-            result = {"success": True, "message": message, "previous_enabled": was}
-            if duration:
-                result["changes_back_at"] = timed_commands.clock_text(steps[-1][0])
-            # A change still to come cannot be read yet; any other is read back,
-            # as enable_device does, and success follows what Indigo says.
-            now = None if delay else self._enabled_now(kind, elem.id, enable)
-            if now is not None:
-                result["confirmed"] = now is enable
-            if now is (not enable):
-                result["success"] = False
-                result["error"] = (f"Indigo was asked, but still reports the {kind} "
-                                   f"'{elem.name}' (ID {elem.id}) as {undone}.")
-                result["message"] = message = result["error"]
-            timed_commands.add_note(
-                result, timed_commands.pending_note(kind, elem.id, besides=steps))
-            self.log_tool_outcome(tool, result["success"], message)
+            now = _enabled_now(kind, elem.id, None if delay else enable)
+            result = self._enable_reply(kind, elem, enable, delay, duration, steps, now)
+            result["previous_enabled"] = was
+            self.log_tool_outcome(tool, result["success"],
+                                  result.get("message") or result["error"])
             return result
         except ValueError as bad:
             return {"success": False, "error": str(bad)}
         except Exception as exc:
             return self.handle_exception(exc, tool)
 
-    # How long the read-back waits for Indigo to show the change. It holds the
-    # web server's request thread, so no longer than on and off for a device.
-    ENABLED_WAIT_S = 0.5
+    @staticmethod
+    def _enable_reply(kind: str, elem: Any, enable: bool, delay: int, duration: int,
+                      steps: List[Tuple[float, str]], now: Optional[bool]) -> Dict[str, Any]:
+        """What to say once Indigo has been asked. `now` is the enabled flag
+        read back, and only that says it was done."""
+        verb = "enable" if enable else "disable"
+        done, undone = ("enabled", "disabled") if enable else ("disabled", "enabled")
+        this = f"{kind} '{elem.name}' (ID {elem.id})"
+        result: Dict[str, Any] = {"success": True, "enabled": now,
+                                  "confirmed": not delay and now is enable}
+        if not delay and now is (not enable):
+            result.update(success=False, error=(
+                f"Indigo was asked, but still reports the {this} as {undone}. Why it is still "
+                f"{undone} may be in the event log (query_event_log)."))
+            if steps:
+                timed_commands.add_note(result, (
+                    f"The timer that went with it may still run: Indigo may "
+                    f"{timed_commands.steps_text(steps)}. To cancel it use "
+                    f"{timed_commands.how_to_cancel(kind, elem.id)}."))
+            return timed_commands.add_note(
+                result, timed_commands.pending_note(kind, elem.id, besides=steps))
 
-    def _enabled_now(self, kind: str, elem_id: int, wanted: bool) -> Optional[bool]:
-        """What Indigo now gives as `enabled`, as soon as it is as wanted or at
-        the end of the wait; None when it cannot be read."""
-        deadline = time.monotonic() + self.ENABLED_WAIT_S
-        while True:
-            try:
-                now = (indigo.schedules if kind == "schedule" else indigo.triggers)[elem_id].enabled
-            except Exception:                                  # noqa: BLE001
-                return None
-            if not isinstance(now, bool):
-                return None
-            if now is wanted or time.monotonic() >= deadline:
-                return now
-            time.sleep(0.05)
+        parts = []
+        if delay:
+            parts.append(f"in {delay}s")
+        if duration:
+            parts.append(f"auto-reverts to {undone} after {duration}s")
+        when = (f" ({', '.join(parts)}): Indigo will {timed_commands.steps_text(steps)}"
+                if parts else "")
+        if delay:
+            result["message"] = f"Asked for: {this} {done}{when}"
+        elif result["confirmed"]:
+            result["message"] = f"{this[:1].upper()}{this[1:]} {done}{when}"
+        else:
+            result["message"] = f"Asked Indigo to {verb} the {this}{when}"
+            result["note"] = (f"Claude Bridge could not read it back, so it cannot say whether "
+                              f"it is {done}.")
+        if duration:
+            result["changes_back_at"] = timed_commands.clock_text(steps[-1][0])
+        return timed_commands.add_note(
+            result, timed_commands.pending_note(kind, elem.id, besides=steps))
 
     @staticmethod
     def _already_so(kind: str, elem: Any, enable: bool, delay: int, duration: int) -> str:
@@ -212,8 +248,7 @@ class ScheduleControlHandler(BaseToolHandler):
         if steps:
             return (text + f"A timer Claude Bridge set earlier is still running: Indigo will "
                     f"{timed_commands.steps_text(steps)}. To change when that happens, call "
-                    f"remove_delayed_actions (needs the admin scope) with kind '{kind}' and id "
-                    f"{elem.id}, then {change}.")
+                    f"{timed_commands.how_to_cancel(kind, elem.id)}, then {change}.")
         return (text + f"To leave it {now}, leave the duration out. If you do want it switched "
                 f"{opposite} later, call {change}.")
 
@@ -225,14 +260,14 @@ class ScheduleControlHandler(BaseToolHandler):
         """Return all Indigo schedules."""
         self.log_incoming_request("list_schedules", {})
         try:
-            schedules = [_schedule_to_dict(indigo.schedules[s])
-                         for s in indigo.schedules]
+            schedules = walk(indigo.schedules, _schedule_to_dict, "schedule", self.logger)
             schedules.sort(key=lambda x: x["name"].lower())
             result = {
                 "success": True,
                 "count":   len(schedules),
                 "schedules": schedules,
             }
+            note_unreadable(result, schedules.unreadable, "schedule")
             self.log_tool_outcome("list_schedules", True,
                                   f"{len(schedules)} schedules")
             return result
@@ -259,14 +294,14 @@ class ScheduleControlHandler(BaseToolHandler):
         """Return all Indigo triggers."""
         self.log_incoming_request("list_triggers", {})
         try:
-            triggers = [_trigger_to_dict(indigo.triggers[t])
-                        for t in indigo.triggers]
+            triggers = walk(indigo.triggers, _trigger_to_dict, "trigger", self.logger)
             triggers.sort(key=lambda x: x["name"].lower())
             result = {
                 "success":  True,
                 "count":    len(triggers),
                 "triggers": triggers,
             }
+            note_unreadable(result, triggers.unreadable, "trigger")
             self.log_tool_outcome("list_triggers", True,
                                   f"{len(triggers)} triggers")
             return result
@@ -289,10 +324,9 @@ class ScheduleControlHandler(BaseToolHandler):
         """Fire a trigger by ID or name via indigo.trigger.execute()."""
         self.log_incoming_request("fire_trigger", {"trigger_id": trigger_id})
         try:
-            t = _resolve_trigger(trigger_id)
+            t, why = names.resolve(indigo.triggers, trigger_id, "trigger")
             if t is None:
-                return {"success": False,
-                        "error": f"Trigger '{trigger_id}' not found"}
+                return {"success": False, "error": why}
             if not t.enabled:
                 return {"success": False,
                         "error": f"Trigger '{t.name}' (ID {t.id}) is disabled"}
@@ -358,8 +392,8 @@ class ScheduleControlHandler(BaseToolHandler):
             attr, _enum = field_map[field]
             try:
                 snap[field] = str(getattr(elem, attr))
-            except AttributeError:
-                snap[field] = None
+            except Exception:                                  # noqa: BLE001
+                snap[field] = None                             # could not tell
         return snap
 
     def _update_fields(self, entity_label: str, elem, collection,
@@ -378,30 +412,34 @@ class ScheduleControlHandler(BaseToolHandler):
                     "error": "No fields provided — pass e.g. "
                              "{\"name\": \"New name\"}"}
 
+        # A blank name is one nobody can call the thing by, and null is not text.
+        if "name" in fields and not (isinstance(fields["name"], str) and fields["name"].strip()):
+            return {"success": False,
+                    "error": f"name must be text and not blank, got "
+                             f"{short_label(repr(fields['name']))}. Nothing was changed."}
+
         # Referenced entities must exist — a typo'd id would silently
         # re-point the trigger at nothing.
-        if "device_id" in fields:
-            try:
-                dev_id = int(fields["device_id"])
-            except (ValueError, TypeError):
-                return {"success": False, "error": "device_id must be numeric"}
-            if dev_id not in indigo.devices:
-                return {"success": False,
-                        "error": f"device_id {dev_id} does not match an "
-                                 f"existing device"}
-            fields = dict(fields, device_id=dev_id)
-        if "variable_id" in fields:
-            try:
-                var_id = int(fields["variable_id"])
-            except (ValueError, TypeError):
-                return {"success": False, "error": "variable_id must be numeric"}
-            if var_id not in indigo.variables:
-                return {"success": False,
-                        "error": f"variable_id {var_id} does not match an "
-                                 f"existing variable"}
-            fields = dict(fields, variable_id=var_id)
+        for field, where, noun in (("device_id", "devices", "device"),
+                                   ("variable_id", "variables", "variable")):
+            if field in fields:
+                found, why = names.resolve(getattr(indigo, where), fields[field], noun)
+                if found is None:
+                    return {"success": False, "error": f"{field}: {why}"}
+                fields = dict(fields, **{field: found.id})
+        refusal, caution, selector = self._watched_state(elem, fields)
+        if refusal:
+            return {"success": False, "error": refusal}
+        if "state_selector" in fields:
+            fields = dict(fields, state_selector=selector)
 
-        before = self._snapshot(elem, field_map, fields.keys())
+        # A trigger on another device is only right if the rest of its event
+        # fits that device, so the event is shown with it.
+        shown = list(fields)
+        if "device_id" in fields:
+            shown += [f for f in self._EVENT_FIELDS if f not in fields]
+        before = self._snapshot(elem, field_map, shown)
+        seen = {"before": self._as_seen(before, elem)}
         # What each field was actually set to. For an enum that is the Indigo
         # value, not the caller's spelling: "becomes_true" is BecomesTrue, so
         # comparing the caller's text with the snapshot reported a field the
@@ -422,26 +460,134 @@ class ScheduleControlHandler(BaseToolHandler):
                                   f"fields to variable-change triggers")}
         elem.replaceOnServer()
 
-        refreshed = collection[elem.id]
-        after = self._snapshot(refreshed, field_map, fields.keys())
-        not_applied = sorted(
-            field for field in fields
-            if before.get(field) == after.get(field)
-            and str(sent[field]) != str(before.get(field)))
+        try:
+            now = collection[elem.id]
+            after = self._snapshot(now, field_map, shown)
+            seen["after"] = self._as_seen(after, now)
+        except Exception:                                      # noqa: BLE001
+            after = seen["after"] = dict.fromkeys(shown)
+        return {**self._edit_reply(elem.id, sent, before, after, caution), **seen}
 
-        result: Dict[str, Any] = {
-            "success": True,
-            "id": elem.id,
-            "before": before,
-            "after": after,
-            "note": ("Field editing uses replaceOnServer(), which never "
-                     "touches action steps or conditions — verify with "
-                     "get_automation if in doubt."),
-        }
-        if not_applied:
-            result["warning"] = (f"The server kept the old value for: "
-                                 f"{', '.join(not_applied)}")
+    @staticmethod
+    def _as_seen(snap: Dict[str, Any], elem: Any) -> Dict[str, Any]:
+        """The fields as the key that is calling may see them. What a trigger
+        compares a state or a variable with is a credential itself when that
+        state or variable holds one, so without admin it is hidden, by the
+        rules the change log and the variables' own replies use."""
+        if text_filter.sees_all():
+            return snap
+
+        def of_state(value: Any) -> Any:
+            name = elem.stateSelector
+            if is_credential_name(name) and not is_token_count(name, value):
+                return MASK
+            return shown_state_value(name, value)
+
+        rules = {"state_value":    of_state,
+                 "variable_value": lambda value: shown_variable_value(
+                     indigo.variables[elem.variableId].name, value)}
+        seen = dict(snap)
+        for field, shown in rules.items():
+            if seen.get(field):
+                try:
+                    seen[field] = shown(seen[field])
+                except Exception:       # noqa: BLE001 - its name is not known, so it may be one
+                    seen[field] = MASK
+        return seen
+
+    @staticmethod
+    def _edit_reply(oid: int, sent: Dict[str, Any], before: Dict[str, Any],
+                    after: Dict[str, Any], caution: str) -> Dict[str, Any]:
+        """What an edit did, going by the values read back."""
+        unread = sorted(f for f in sent if after[f] is None)
+        read = [f for f in sorted(sent) if f not in unread]
+        wrong = [f for f in read if not _same(f, sent[f], after[f])]
+        kept = [f for f in wrong if after[f] == before[f]]
+        other = [f for f in wrong if f not in kept]
+        changed = any(after[f] != before[f] for f in read)
+
+        result: Dict[str, Any] = {"success": True, "id": oid, "before": before, "after": after}
+        if kept and not changed and not unread:
+            result.update(success=False, error=(
+                f"The server kept the old value for: {', '.join(kept)}. Nothing was changed."))
+            return result
+        result["note"] = ("Field editing uses replaceOnServer(), which never touches action "
+                          "steps or conditions — verify with get_automation if in doubt.")
+        warnings = [caution] if caution else []
+        if kept:
+            warnings.append(f"The server kept the old value for: {', '.join(kept)}.")
+        if other:
+            warnings.append(f"The server stored a value of its own for: {', '.join(other)} "
+                            f"(see after).")
+        if unread:
+            warnings.append(f"Claude Bridge could not read back: {', '.join(unread)}, so it "
+                            f"cannot say whether that changed.")
+        if warnings:
+            result["warning"] = " ".join(warnings)
         return result
+
+    # What a device trigger waits for, beside the device itself.
+    _EVENT_FIELDS = ("state_selector", "state_change_type", "state_value")
+
+    @staticmethod
+    def _watched_state(elem: Any, fields: Dict[str, Any]) -> Tuple[str, str, Any]:
+        """(why the edit is refused, what to warn of, the state to write) when a
+        trigger is given another device or state. Indigo keeps any text it is
+        given, and only the device's own state id, spelled as the device
+        spells it, ever fires. So a state the caller named must be one the
+        device has, capitals aside, and is written the device's way. A device
+        on its own is let through with a warning, since the state may follow
+        in a second call."""
+        given = "state_selector" in fields
+        if "device_id" not in fields and not given:
+            return "", "", None
+        try:
+            device_id = fields.get("device_id", getattr(elem, "deviceId"))
+            state = fields.get("state_selector", getattr(elem, "stateSelector"))
+        except AttributeError:
+            # not a device trigger: setting the field says so
+            return "", "", fields.get("state_selector")
+        name, states = f"device {device_id}", None
+        try:
+            device = indigo.devices[device_id]
+            name = f"'{device.name}'"
+            states = sorted(str(s) for s in device.states.keys() if not str(s).endswith(".ui"))
+        except Exception:                                      # noqa: BLE001
+            pass                                               # could not tell
+        listed = ", ".join((states or [])[:_STATES_SHOWN]) or "none"
+        if states and len(states) > _STATES_SHOWN:
+            listed += f" and {len(states) - _STATES_SHOWN} more"
+        text = str(state).strip()
+        shown = short_label(text)
+        if given and not (isinstance(state, str) and text):
+            return (f"state_selector must be the name of a state, got {short_label(repr(state))}. "
+                    f"Nothing was changed."
+                    + ("" if states is None else f" The states of {name}: {listed}.")), "", state
+        if states is None:
+            return "", (f"Claude Bridge could not read the states of {name}, so it could not "
+                        f"check that it has '{shown}'."), text
+        meant = names.called(states, text, key=str)
+        if given and len(meant) == 1:
+            return "", "", meant[0]
+        if given and meant:
+            return (f"{name} has {len(meant)} states that differ from '{shown}' only in their "
+                    f"capitals: {', '.join(meant)}. Nothing was changed. Give the one you mean "
+                    f"exactly as written here."), "", text
+        if str(state) in states:
+            return "", "", text
+        # A name of Indigo's own is a member of an enumeration, used only where
+        # the server has one and the device has no state of that name. One read
+        # from the trigger may be a member already.
+        own = getattr(_indigos_own_states(), text, None) if text[:1].isupper() else None
+        if own is not None or not isinstance(state, str):
+            return "", "" if meant else (
+                f"'{shown}' is one of Indigo's own names for a state, so Claude Bridge could "
+                f"not check that {name} has it."), state if own is None else own
+        if given:
+            return (f"{name} has no state called '{shown}', so the trigger would have nothing to "
+                    f"watch. Nothing was changed. Its states: {listed}."), "", text
+        return "", (f"The trigger still watches the state '{shown}', which {name} does not have. "
+                    f"Set state_selector to one of its states: {', '.join(meant) or listed}."), text
 
     def update_trigger(self, trigger_id: Union[int, str],
                        fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -449,10 +595,9 @@ class ScheduleControlHandler(BaseToolHandler):
         self.log_incoming_request("update_trigger",
                                   {"trigger_id": trigger_id, "fields": fields})
         try:
-            t = _resolve_trigger(trigger_id)
+            t, why = names.resolve(indigo.triggers, trigger_id, "trigger")
             if t is None:
-                return {"success": False,
-                        "error": f"Trigger '{trigger_id}' not found"}
+                return {"success": False, "error": why}
             result = self._update_fields("trigger", t, indigo.triggers,
                                          self._TRIGGER_EDIT_FIELDS,
                                          dict(fields or {}))
@@ -468,10 +613,9 @@ class ScheduleControlHandler(BaseToolHandler):
         self.log_incoming_request("update_schedule",
                                   {"schedule_id": schedule_id, "fields": fields})
         try:
-            s = _resolve_schedule(schedule_id)
+            s, why = names.resolve(indigo.schedules, schedule_id, "schedule")
             if s is None:
-                return {"success": False,
-                        "error": f"Schedule '{schedule_id}' not found"}
+                return {"success": False, "error": why}
             result = self._update_fields("schedule", s, indigo.schedules,
                                          self._SCHEDULE_EDIT_FIELDS,
                                          dict(fields or {}))
@@ -488,10 +632,9 @@ class ScheduleControlHandler(BaseToolHandler):
                                   {"action_group_id": action_group_id,
                                    "fields": fields})
         try:
-            ag = _resolve_action_group(action_group_id)
+            ag, why = names.resolve(indigo.actionGroups, action_group_id, "action group")
             if ag is None:
-                return {"success": False,
-                        "error": f"Action group '{action_group_id}' not found"}
+                return {"success": False, "error": why}
             result = self._update_fields("action group", ag, indigo.actionGroups,
                                          self._ACTION_GROUP_EDIT_FIELDS,
                                          dict(fields or {}))

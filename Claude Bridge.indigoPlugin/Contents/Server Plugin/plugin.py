@@ -4,7 +4,7 @@
 # Description: Claude Bridge - exposes Indigo to Claude over the Model Context Protocol (MCP)
 # Author:      CliveS & Claude Opus 5.6
 # Date:        22-12-2026
-# Version:     3.14.2
+# Version:     3.15.0
 
 try:
     import indigo
@@ -76,7 +76,9 @@ from mcp_server.common import web_address
 from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
 from mcp_server.common.device_roles import reversed_contacts_problem
 from mcp_server.common.entity_index import index_fields_changed
-from mcp_server.common.text_safety import install_log_text_filter, server_log
+from mcp_server.common.json_encoder import finite_only
+from mcp_server.common.names import whole_id
+from mcp_server.common.text_safety import install_log_text_filter, server_log, short_label
 from mcp_server.mcp_handler import MCPHandler
 from mcp_server.security.secret_redactor import SecretRedactor
 from mcp_server.webhooks import SubscriptionStore, SubscriptionManager, WebhookDispatcher
@@ -166,9 +168,11 @@ class Plugin(indigo.PluginBase):
             plugin_prefs.get("allow_destructive_delete"), False)
         # The confirm step (3.12.0): on by default, plus the owner's device list.
         self.confirm_step_enabled = as_bool(plugin_prefs.get("confirm_step_enabled"), True)
+        self.confirm_by_person    = as_bool(plugin_prefs.get("confirm_by_person"), False)
         self.confirm_devices = confirm_ids_text(plugin_prefs.get("confirm_devices"))
         # Door and window sensors that read "on" when shut.
         self.contacts_on_when_shut = str(plugin_prefs.get("contacts_on_when_shut") or "")
+        self.notification_sound = str(plugin_prefs.get("notification_sound") or "").strip()
         # Plugin-provided tools (v2.26.0): may the tools another plugin marks as
         # writes make changes? Read through the handler's supplier at every
         # call, so a Configure save applies at once. Default on, as the
@@ -335,8 +339,10 @@ class Plugin(indigo.PluginBase):
         runtime_config.configure(
             allow_destructive_delete = self.allow_destructive_delete,
             confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
+            confirm_by_person        = getattr(self, "confirm_by_person", False),
             confirm_devices          = getattr(self, "confirm_devices", ""),
             contacts_on_when_shut    = getattr(self, "contacts_on_when_shut", ""),
+            notification_sound       = getattr(self, "notification_sound", ""),
         )
 
         # Initialize data provider
@@ -359,6 +365,8 @@ class Plugin(indigo.PluginBase):
                 scopes_file=scopes_file,
                 change_log_dir=os.path.join(self._webhook_prefs_dir(), "change-log"),
             )
+
+            self.mcp_handler.find_own_names()
 
             # The connection URLs are in the Plugins menu (Print MCP Client
             # Connection Information); at start they go to the debug log only,
@@ -554,11 +562,8 @@ class Plugin(indigo.PluginBase):
     def _webhook_entity(entity_type: str, entity_id) -> Optional[dict]:
         """The device or variable as a dict now, or None if there is none."""
         collection = indigo.devices if entity_type == "device" else indigo.variables
-        try:
-            entity_id = int(entity_id)
-        except (TypeError, ValueError):
-            return None
-        if entity_id not in collection:
+        entity_id = whole_id(entity_id)
+        if entity_id is None or entity_id not in collection:
             return None
         return dict(collection[entity_id])
 
@@ -1340,7 +1345,7 @@ class Plugin(indigo.PluginBase):
         """
         # data: serialise dicts/lists; preserve falsy non-None scalars (0, False)
         if isinstance(data, (dict, list)):
-            data_str = json.dumps(data)
+            data_str = json.dumps(finite_only(data))
         elif data is None:
             data_str = ""
         else:
@@ -1367,10 +1372,12 @@ class Plugin(indigo.PluginBase):
                 except Exception as e:
                     self.logger.error(f"[Trigger] execute failed for claudeEvent (id={trigger.id}): {e}")
 
+        shown = short_label(event_name)
         if fired:
-            self.logger.info(f"fire_claude_event '{event_name}' fired {fired} trigger(s) (source={source})")
+            self.logger.info(f"fire_claude_event '{shown}' fired {fired} trigger(s) "
+                             f"(source={short_label(source)})")
         else:
-            self.logger.info(f"fire_claude_event '{event_name}' — no Indigo triggers configured for claudeEvent")
+            self.logger.info(f"fire_claude_event '{shown}' — no Indigo triggers configured for claudeEvent")
         return {"event": event_name, "payload": payload, "triggers_fired": fired}
 
     ########################################
@@ -1451,7 +1458,7 @@ class Plugin(indigo.PluginBase):
             if manager is not None:
                 manager.mark_dirty()
         except Exception:
-            pass   # deliberately silent: the 300 s rebuild is the safety net
+            pass   # deliberately silent: the hourly rebuild is the safety net
 
     def deviceCreated(self, dev: indigo.Device) -> None:
         super().deviceCreated(dev)
@@ -1527,11 +1534,12 @@ class Plugin(indigo.PluginBase):
         """
         super().deviceUpdated(origDev, newDev)
         if newDev.pluginId == self.pluginId:
-            # Our own device: config tracking only, never the cache or the
-            # webhooks. This is the ONLY place an mcpServer device reaches.
+            # Our own device: config tracking only, never the webhooks. This is
+            # the ONLY place an mcpServer device reaches.
             if newDev.deviceTypeId == "mcpServer":
                 self._handle_mcp_server_device_update(origDev, newDev)
-            # Safe inside the guard: marking the index writes nothing to Indigo.
+            # Safe inside the guard: neither of these writes to Indigo.
+            self._note_cache_change("device")
             if index_fields_changed("device", origDev, newDev):
                 self._mark_index_dirty()
             return
@@ -1694,10 +1702,12 @@ class Plugin(indigo.PluginBase):
         self.allow_destructive_delete = as_bool(
             values_dict.get("allow_destructive_delete"), False)
         self.confirm_step_enabled = as_bool(values_dict.get("confirm_step_enabled"), True)
+        self.confirm_by_person    = as_bool(values_dict.get("confirm_by_person"), False)
         new_confirm = confirm_ids_text(values_dict.get("confirm_devices"))
         self._log_confirm_list_change(getattr(self, "confirm_devices", ""), new_confirm)
         self.confirm_devices = new_confirm
         self.contacts_on_when_shut = str(values_dict.get("contacts_on_when_shut") or "")
+        self.notification_sound = str(values_dict.get("notification_sound") or "").strip()
         self.external_tools_allow_writes = as_bool(
             values_dict.get("external_tools_allow_writes"), True)
 
@@ -1753,8 +1763,10 @@ class Plugin(indigo.PluginBase):
         runtime_config.configure(
             allow_destructive_delete = self.allow_destructive_delete,
             confirm_step_enabled     = getattr(self, "confirm_step_enabled", True),
+            confirm_by_person        = getattr(self, "confirm_by_person", False),
             confirm_devices          = getattr(self, "confirm_devices", ""),
             contacts_on_when_shut    = getattr(self, "contacts_on_when_shut", ""),
+            notification_sound       = getattr(self, "notification_sound", ""),
         )
         # A cached home_status may hold a door judged by the old list.
         if getattr(self, "mcp_handler", None):

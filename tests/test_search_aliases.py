@@ -134,10 +134,11 @@ def test_results_do_not_leak_alias_text(store):
     results, _ = store.search("light", entity_types=["devices"], top_k=10, similarity_threshold=0.3)
     for r in results:
         assert "_search_aliases" not in r
-        # only the three documented underscore keys are injected (the
-        # formatter pops all three before a reply leaves)
+        # only the documented underscore keys are injected (the formatter
+        # pops them all before a reply leaves)
         underscore_keys = {k for k in r if k.startswith("_")}
-        assert underscore_keys == {"_similarity_score", "_entity_type", "_match_kind"}
+        assert underscore_keys - {"_matched_as"} == {"_similarity_score", "_entity_type",
+                                                     "_match_kind"}
 
 
 # ── Curation sanity ─────────────────────────────────────────────────────────
@@ -151,3 +152,34 @@ def test_class_fallback_bridges_unknown_type():
     # No TYPE_ALIASES entry, but RelayDevice class -> switch/plug synonyms.
     al = aliases_for({"deviceTypeId": "someNewRelayX", "class": "RelayDevice"})
     assert "switch" in al and "plug" in al
+
+
+# ── A class that speaks for a device with no type, and words that mislead ───
+
+@pytest.mark.parametrize("query, class_name", [
+    ("fan", "SpeedControlDevice"), ("sprinkler", "SprinklerDevice"), ("light", "DimmerDevice")])
+def test_a_device_with_no_type_id_is_found_by_its_class(query, class_name):
+    s = EntityIndex()
+    s.load_entities([{"id": 1, "name": "Unit Seven", "deviceTypeId": "",
+                      "class": f"indigo.{class_name}"}], [], [])
+    assert _names(s.search(query, entity_types=["devices"], similarity_threshold=0.3)[0]) \
+        == ["Unit Seven"]
+
+
+@pytest.mark.parametrize("query, type_id", [
+    ("window", "z2mContactSensor"), ("door", "z2mContactSensor"),
+    ("dryer", "applianceMonitor"), ("washing", "applianceMonitor")])
+def test_a_type_does_not_claim_to_be_one_particular_thing(query, type_id):
+    # A contact on a window is no door, and one appliance is not every one.
+    s = EntityIndex()
+    s.load_entities([{"id": 1, "name": "Unit Seven", "deviceTypeId": type_id,
+                      "class": "indigo.SensorDevice"}], [], [])
+    assert s.search(query, entity_types=["devices"], similarity_threshold=0.3)[0] == []
+
+
+@pytest.mark.parametrize("asked, other", [("bathroom", "En Suite Fan"), ("ensuite", "Bathroom Fan"),
+                                          ("hall", "Landing Fan"), ("landing", "Hall Fan")])
+def test_two_rooms_are_not_one(asked, other):
+    s = EntityIndex()
+    s.load_entities([{"id": 1, "name": other, "deviceTypeId": "x", "class": "RelayDevice"}], [], [])
+    assert s.search(asked, entity_types=["devices"], similarity_threshold=0.3)[0] == []

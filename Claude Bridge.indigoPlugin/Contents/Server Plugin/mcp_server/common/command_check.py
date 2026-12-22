@@ -25,11 +25,15 @@ try:
 except ImportError:          # the test suite installs a stub
     indigo = None
 
+from .device_roles import lock_state
+from .refusals import FIND_IT
 
-# Refused by the tool, and by the confirm step before it holds the call.
-NO_GROUP_DELAY = ("Indigo cannot execute an action group after a delay (actionGroup.execute has "
-                  "no delay parameter), so nothing was run. Run it immediately (omit delay), or "
-                  "use a Schedule / a device timed action for delayed execution.")
+
+# The answer to a client that still sends action_execute_group the delay it
+# used to offer.
+NO_GROUP_DELAY = ("Indigo cannot execute an action group after a delay, so nothing was run. Call "
+                  "it again without delay to run it now. To have it run later, a schedule in "
+                  "Indigo can run it. For one device, device_control takes a delay.")
 
 
 def _read(obj: Any, attr: str) -> Any:
@@ -97,6 +101,29 @@ def is_disabled(dev: Any) -> bool:
     return _read(dev, "enabled") is False
 
 
+def is_zwave(dev: Any) -> bool:
+    """False only when Indigo says the device is another kind: one that does
+    not say is let through. The protocol may be an enum, its number or its name."""
+    protocol = _read(dev, "protocol")
+    zwave = getattr(getattr(indigo, "kProtocol", None), "ZWave", None)
+    return (protocol is None or protocol == zwave
+            or str(protocol).rsplit(".", 1)[-1].strip().lower() == "zwave")
+
+
+def zwave_refusal(dev: Any) -> Optional[Dict[str, Any]]:
+    """The reply for a Z-Wave command that would go nowhere, or None. Only the
+    device's own switch is asked: Indigo's Z-Wave interface sends these itself,
+    so a stopped plugin does not stand in the way."""
+    why = None
+    if not is_zwave(dev):
+        why = (f"{_named(dev)} is not one of Indigo's own Z-Wave devices. Nothing was sent. If a "
+               f"plugin made it for a Z-Wave module, use the Z-Wave device itself.")
+    elif is_disabled(dev):
+        why = (f"{_named(dev)} is disabled in Indigo. Nothing was sent. Enable it first "
+               f"(enable_device), then ask again.")
+    return {"success": False, "error": why} if why else None
+
+
 def refusal(dev: Any) -> Optional[str]:
     """Why a command to this device would go nowhere, or None."""
     if is_disabled(dev):
@@ -134,8 +161,29 @@ def switch_refusal(dev: Any) -> Optional[str]:
             f"was sent. If its plugin has actions of its own, list_plugin_actions shows them.")
 
 
-def refused(dev: Any, switching: bool = False) -> Optional[Dict[str, Any]]:
+# Indigo's lock and unlock are for relay devices alone.
+_NEVER_A_LOCK = {"DimmerDevice", "SensorDevice", "SpeedControlDevice", "SprinklerDevice",
+                 "ThermostatDevice", "MultiIODevice"}
+
+
+def lock_refusal(dev: Any) -> Optional[str]:
+    """Why this device takes no lock or unlock, or None. Only a class that
+    cannot be a lock is refused, or a plugin's custom device that says it has
+    no on/off state. A relay that does not say it is a lock is let through."""
+    if lock_state(dev) is True:
+        return None
+    classes = {c.__name__ for c in type(dev).__mro__}
+    if not classes & _NEVER_A_LOCK and ("RelayDevice" in classes
+                                        or _read(dev, "supportsOnState") is not False):
+        return None
+    return (f"{_named(dev)} is not a lock, so it cannot be locked or unlocked. Nothing was "
+            f"sent. {FIND_IT}")
+
+
+def refused(dev: Any, switching: bool = False, locking: bool = False
+            ) -> Optional[Dict[str, Any]]:
     """The reply for a command that must not be sent, or None to go ahead.
-    `switching` adds the on/off check."""
-    why = refusal(dev) or (switch_refusal(dev) if switching else None)
+    `switching` adds the on/off check, `locking` the one for a lock."""
+    why = (refusal(dev) or (switch_refusal(dev) if switching else None)
+           or (lock_refusal(dev) if locking else None))
     return {"success": False, "error": why} if why else None

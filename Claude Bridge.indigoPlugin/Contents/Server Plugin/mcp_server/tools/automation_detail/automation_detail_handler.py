@@ -6,7 +6,7 @@ Tools:
   - get_schedule_details       : full schedule definition incl. timing + steps
   - get_action_group_details   : full action group definition incl. steps
   - find_automation_references : role-tagged reverse lookup for an entity
-  - investigate_event          : rank likely causes of a device change
+  - explain_one_change         : for explain_device_changes, one change in depth: rank likely causes of a device change
 
 Action steps, conditions and embedded scripts come from the read-only
 .indiDb structure store (the IOM does not expose them); live fields
@@ -30,16 +30,19 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
 from ...adapters.indidb import IndiDbStructureStore
+from ...common.arg_coercion import window_length
 from ...common.delete_effects import server_dependencies
 from ...common.id_text import holds_id
-from ...common import names
+from ...common import names, text_filter
+from ...common.refusals import no_such
 from ...common.script_refs import find_script_references, scripts_dirs, unread_note
-from . import change_engine, detail_renderer
+from ...common.text_safety import short_label
+from . import change_engine, change_words as words, detail_renderer
 
 AUTOMATION_TYPES = ("trigger", "schedule", "action_group")
 REFERENCE_TYPES = ("device", "variable", "action_group")
 
-# Most entries investigate_event holds from one scan. It keeps only the lines
+# Most entries explain_one_change holds from one scan. It keeps only the lines
 # it can use (automation activity and lines naming the target), so this is a
 # guard against a runaway log, not a window: a fortnight of this house's log
 # holds a few thousand such lines.
@@ -47,6 +50,8 @@ INVESTIGATE_MAX_ENTRIES = 50000
 
 # around_time finds a change this near it, or says how far off the nearest is.
 AROUND_WINDOW_HOURS = 12
+# The furthest back a change is looked for, and so the longest look around one.
+SEARCH_MAX_DAYS = 14
 AROUND_NEAR_SECONDS = 300
 
 _LIVE_COLLECTIONS = {
@@ -97,7 +102,7 @@ class AutomationDetailHandler(BaseToolHandler):
         # Injectable so the script scan can be driven against a temp folder in
         # tests; defaults to the real Indigo script folders.
         self.script_dirs_provider = script_dirs_provider or scripts_dirs
-        # The DeviceControlMap, which sets itself here; investigate_event uses
+        # The DeviceControlMap, which sets itself here; explain_one_change uses
         # its readers. One is made when nothing else has.
         self.control_map = None
 
@@ -142,7 +147,7 @@ class AutomationDetailHandler(BaseToolHandler):
                                key=lambda pair: str(pair[1].get("Name", "")))
         try:
             # Read as the tools that act read it: "+12" and "1_2" are names.
-            entity_id = names.as_id(id_or_name)
+            entity_id = names.whole_id(id_or_name)
             if entity_id is None:
                 raise ValueError
             record = structures.get(entity_id)
@@ -235,6 +240,10 @@ class AutomationDetailHandler(BaseToolHandler):
                 # read is a fault, not an answer about the object.
                 failing = getattr(self.structure_store, "current_file_failing", None)
                 not_found = not (callable(failing) and failing())
+                if not not_found:
+                    error = (f"Claude Bridge could not read Indigo's database file just now, so "
+                             f"it cannot say whether there is a {entity_type} "
+                             f"{short_label(str(entity_id))}. Try again in a moment.")
                 return {"success": False, "error": error, "not_found": not_found}
 
             if entity_type == "trigger":
@@ -276,9 +285,8 @@ class AutomationDetailHandler(BaseToolHandler):
                 return {"success": False,
                         "error": f"Invalid entity_type '{entity_type}' — "
                                  f"valid: {', '.join(REFERENCE_TYPES)}"}
-            try:
-                entity_id = int(entity_id)
-            except (ValueError, TypeError):
+            entity_id = names.whole_id(entity_id)
+            if entity_id is None:
                 return {"success": False,
                         "error": "entity_id must be numeric — use "
                                  "search_entities to find the ID first"}
@@ -466,46 +474,52 @@ class AutomationDetailHandler(BaseToolHandler):
                     "source": "server",
                 })
 
-    # ── investigate_event ────────────────────────────────────────────────────
+    # ── One change in depth ──────────────────────────────────────────────────
 
-    def investigate_event(
+    def explain_one_change(
         self,
-        device_id: Optional[Union[int, str]] = None,
+        device_id: Optional[int] = None,
         search_text: Optional[str] = None,
         around_time: Optional[str] = None,
         occurrence: int = 1,
+        between: Optional[str] = None,
+        contains: Optional[str] = None,
         lookback_seconds: int = 60,
         lookahead_seconds: int = 5,
-        search_days: int = 2,
+        search_days: float = 2,
     ) -> Dict[str, Any]:
-        self.log_incoming_request("investigate_event",
+        self.log_incoming_request("explain_device_changes",
                                   {"device_id": device_id,
-                                   "search_text": search_text,
-                                   "around_time": around_time})
+                                   "search_text": search_text, "around_time": around_time,
+                                   "between": between, "contains": contains})
         try:
             if self.log_query_handler is None:
                 return {"success": False,
                         "error": "Event-log reader unavailable"}
 
             if device_id is not None:
-                try:
-                    device_id = int(device_id)
-                except (ValueError, TypeError):
+                device_id = names.whole_id(device_id)
+                if device_id is None:
                     return {"success": False, "error": "device_id must be numeric"}
                 name = self._lookup_name("device", device_id)
                 if name is None:
                     return {"success": False,
-                            "error": f"Device {device_id} not found"}
+                            "error": no_such("device", device_id)}
             elif search_text:
                 name = str(search_text)
             else:
                 return {"success": False,
                         "error": "Provide device_id or search_text"}
 
-            search_days = max(1, min(int(search_days), 14))
+            hours, problem = words.parse_between(between)
+            if problem:
+                return {"success": False, "error": problem}
+            wanted = (contains or "").strip()
+            search_days = window_length(search_days, SEARCH_MAX_DAYS)
             occurrence = max(1, int(occurrence))
-            lookback_seconds = max(1, int(lookback_seconds))
-            lookahead_seconds = max(0, int(lookahead_seconds))
+            longest = SEARCH_MAX_DAYS * 86400
+            lookback_seconds = min(max(1, int(lookback_seconds)), longest)
+            lookahead_seconds = min(max(0, int(lookahead_seconds)), longest)
 
             now = datetime.datetime.now()
             around, start, end = None, now - datetime.timedelta(days=search_days), None
@@ -533,8 +547,12 @@ class AutomationDetailHandler(BaseToolHandler):
                 self._control_map(), device_id, name, start, end,
                 lookback_seconds, lookahead_seconds, INVESTIGATE_MAX_ENTRIES,
                 search_text=None if device_id is not None else name)
-            changes = (inquiry.find_changes(lambda ts, what: True) if device_id is not None
-                       else inquiry.matching_lines())
+            hide = text_filter.hider() if wanted else None
+            changes = (inquiry.find_changes(
+                lambda ts, what: words.in_window(ts, hours)
+                and words.matches_wanted(what, wanted, hide)) if device_id is not None
+                else [c for c in inquiry.matching_lines() if words.in_window(c.ts, hours)
+                      and words.matches_wanted(c.line, wanted, hide)])
             target, refusal = self._choose_change(changes, around, occurrence)
             if refusal:
                 if inquiry.log_unread and not changes:
@@ -551,12 +569,14 @@ class AutomationDetailHandler(BaseToolHandler):
                     refusal["notes"].insert(0, missing)
                 if time_note:
                     refusal["notes"].insert(0, time_note)
-                self.log_tool_outcome("investigate_event", False, refusal["error"])
+                self.log_tool_outcome("explain_device_changes", False, refusal["error"])
                 return refusal
 
             # Oldest first, so that a log line which explains an earlier
             # change is not given as the cause of this one as well.
-            for change in changes[:changes.index(target)]:
+            for change in sorted(changes + inquiry.passed_over, key=lambda c: c.ts):
+                if change is target:
+                    break
                 if (target.ts - change.ts).total_seconds() <= 2 * lookback_seconds:
                     inquiry.explain(change)
             found = inquiry.explain(target)
@@ -585,11 +605,11 @@ class AutomationDetailHandler(BaseToolHandler):
                 result["change_source"] = inquiry.change_source
                 result["hidden_from_event_log"] = inquiry.hidden
             result["log_scan"] = self._scan_summary(inquiry.log_meta)
-            self.log_tool_outcome("investigate_event", True,
+            self.log_tool_outcome("explain_device_changes", True,
                                   f"{len(found['candidates'])} candidates for {name}")
             return result
         except Exception as exc:
-            return self.handle_exception(exc, "investigate_event")
+            return self.handle_exception(exc, "explain_device_changes")
 
     def _control_map(self):
         if self.control_map is None:
@@ -629,7 +649,7 @@ class AutomationDetailHandler(BaseToolHandler):
                        log_unread: bool = False) -> str:
         if not about_a_device:
             return ("No device was given, so what is linked to it was not looked for: give "
-                    "device_id for that. An automation set to stay out of the event log leaves "
+                    "the device for that. An automation set to stay out of the event log leaves "
                     "no line here.")
         possible = found.get("possible_causes") or []
         if possible:

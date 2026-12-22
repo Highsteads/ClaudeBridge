@@ -39,6 +39,7 @@ class _Thermostat:
         self.id, self.name = 11, name
         self.heatSetpoint, self.coolSetpoint = heat, cool
         self.temperatures = list(temps)
+        self.states = {}
 
 
 class _ThermostatNS:
@@ -101,7 +102,9 @@ def test_a_fahrenheit_thermostat_accepts_a_fahrenheit_setpoint(rig):
 
 
 def test_a_celsius_setpoint_outside_the_band_is_refused(rig):
-    provider, ns = rig(_Thermostat(heat=20.0, temps=[19.5]))
+    dev = _Thermostat(heat=20.0, temps=[19.5])
+    dev.states = {"setpointHeat.ui": "20.0 \u00b0C"}
+    provider, ns = rig(dev)
     out = provider.set_heat_setpoint(11, 70)
     assert out["success"] is False and "5-35 degrees C" in out["error"]
     assert ns.calls == []
@@ -205,3 +208,77 @@ def test_the_tool_schema_modes_are_all_accepted(hvac):
     for mode in _HVAC_MODES:
         assert provider.set_hvac_mode(7, mode)["success"] is True, mode
     assert len(thermostat.calls) == len(_HVAC_MODES)
+
+
+# ── The unit: the thermostat's own word for it, and only then a guess ────────
+
+def _shows(dev, **ui):
+    dev.states = {key.replace("_ui", ".ui"): text for key, text in ui.items()}
+    return dev
+
+
+@pytest.mark.parametrize("text, unit, good, bad", [
+    ("66.5 F", "F", 70, 21), ("70.0 \u00b0F", "F", 70, 21), ("20.5 degrees C", "C", 21, 70),
+    ("20.5 \u00b0C", "C", 21, 70), ("66.5 Fahrenheit", "F", 70, 21),
+    ("20.5 degrees Celsius", "C", 21, 70)])
+def test_the_unit_a_thermostat_shows_settles_it(rig, text, unit, good, bad):
+    """Its readings here point the other way, or nowhere."""
+    dev = _shows(_Thermostat(heat=20.0 if unit == "F" else 66.5, temps=[38.0]),
+                 setpointHeat_ui=text)
+    provider, ns = rig(dev)
+    assert provider.set_heat_setpoint(11, bad)["success"] is False and ns.calls == []
+    out = provider.set_heat_setpoint(11, good)
+    assert out["success"] is True and out["unit"] == unit
+
+
+def test_any_room_sensor_may_show_the_unit(rig):
+    dev = _Thermostat(heat=20.0, temps=[38.0])
+    dev.states = {"temperatureInput2.ui": "66.5 F"}
+    provider, ns = rig(dev)
+    assert provider.set_heat_setpoint(11, 21)["success"] is False and ns.calls == []
+
+
+def test_a_step_stays_in_the_band_it_starts_in_when_the_unit_is_a_guess(rig):
+    """20 up by 40 would be 60, which is ordinary only in the other unit."""
+    provider, ns = rig(_Thermostat(heat=20.0, temps=[19.0]))
+    out = provider.increase_heat_setpoint(11, 40)
+    assert out["success"] is False and ns.calls == []
+    assert "5-35 degrees C" in out["error"] and "degrees F" not in out["error"]
+
+
+@pytest.mark.parametrize("states", [
+    {"setpointHeat.ui": "66.5 F", "temperatureInput1.ui": "19.0 C"},       # says both
+    {"setpointHeat.ui": "20.5"}, {"humidityInput1.ui": "40 F"}, {}])
+def test_a_thermostat_that_shows_no_one_unit_is_guessed(rig, states):
+    """And a guess may be wrong, so what is ordinary in either unit goes."""
+    for asked in (70, 21):
+        dev = _Thermostat(heat=20.0, temps=[19.0])
+        dev.states = states
+        provider, ns = rig(dev)
+        out = provider.set_heat_setpoint(11, asked)
+        assert out["success"] is True, out
+        assert out["unit"] == ("C" if asked == 21 else "unknown")
+
+
+@pytest.mark.parametrize("asked", [2, 38, 120])
+def test_a_guess_still_refuses_what_is_ordinary_in_neither_unit(rig, asked):
+    provider, ns = rig(_Thermostat(heat=20.0, temps=[19.0]))
+    out = provider.set_heat_setpoint(11, asked)
+    assert out["success"] is False and ns.calls == []
+    assert "5-35 degrees C or 41-95 degrees F" in out["error"]
+
+
+@pytest.mark.parametrize("heat, temps, unit", [
+    (0.0, [], "unknown"), (0.0, [68.0], "F"), (20.0, [55.0], "C"), (0.0, [36.0], "unknown")])
+def test_a_guess_goes_by_setpoints_and_passes_over_what_says_nothing(rig, heat, temps, unit):
+    """0 is a thermostat that has not reported; a hot sensor may be on a tank."""
+    from mcp_server.adapters.indigo_data_provider import IndigoDataProvider
+    assert IndigoDataProvider._guessed_unit(_Thermostat(heat=heat, temps=temps)) == unit
+
+
+def test_states_that_cannot_be_read_do_not_stop_the_setpoint(rig):
+    class Closed(_Thermostat):
+        states = property(lambda self: (_ for _ in ()).throw(RuntimeError("no")),
+                          lambda self, value: None)
+    provider, ns = rig(Closed(heat=20.0, temps=[19.0]))
+    assert provider.set_heat_setpoint(11, 21)["success"] is True

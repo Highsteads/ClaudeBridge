@@ -3,7 +3,7 @@
 # Filename:    test_dispatch_edges.py
 # Description: The edges of the dispatch pipeline: a request sent without an
 #              id is never run, every early HTTP reply carries content, wrongly
-#              typed arguments are invalid params rather than a traceback, a
+#              typed arguments are refused rather than a traceback, a
 #              failed resource read is an error reply, rate limits cover
 #              resources/read and prompts/get and cannot be escaped by a
 #              made-up session id, initialize cannot push out another key's
@@ -18,6 +18,7 @@ import time
 
 import pytest
 
+from conftest import refusal_of
 from mcp_server import registry
 from mcp_server.mcp_handler import MCPHandler, NO_SCOPES_MESSAGE, ResourceNotFound
 from mcp_server.security import ScopeManager
@@ -119,7 +120,7 @@ def test_a_uri_that_is_not_a_string_is_invalid_params(tmp_path, caplog, uri):
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-def test_a_zwave_action_that_is_not_a_string_is_invalid_params(tmp_path, caplog):
+def test_a_zwave_action_that_is_not_a_string_is_refused(tmp_path, caplog):
     spec = registry.spec_for("zwave")
     ran = []
     h = _handler(tmp_path, tools={"zwave": {"description": "z", "inputSchema": spec.input_schema,
@@ -129,8 +130,7 @@ def test_a_zwave_action_that_is_not_a_string_is_invalid_params(tmp_path, caplog)
                                "params": {"name": "zwave",
                                           "arguments": {"action": ["enter_exclusion"]}}},
                            _auth(ADMIN)))
-    assert body["error"]["code"] == -32602
-    assert "'action' must be a string" in body["error"]["message"]
+    assert "'action' must be a string" in refusal_of(body)
     assert ran == [] and not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 

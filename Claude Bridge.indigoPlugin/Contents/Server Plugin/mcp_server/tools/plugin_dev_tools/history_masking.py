@@ -13,7 +13,8 @@ a weather station's pass key among them, so a state hidden in a device reply
 could be read back from its history. Here what was read is masked by the rule
 device states follow (device_props.is_secret_state_name): a column with a
 credential's name loses its values and is named in masked_columns, a column
-that counts tokens is kept, and a login inside any other text is masked.
+that counts tokens is kept, and a login inside any other text is masked. A
+variable's history follows the rule for variables (device_props.hides_variable).
 
 A value can leave in a row, in a figure, as the value from before the window,
 or inside a note that says what a state has held. So a device's values are
@@ -31,14 +32,20 @@ import re
 from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from ...common.device_props import (MASK, is_secret_state_name, is_token_count, mask_text,
-                                    mask_tree)
+from ...common.device_props import (MASK, hides_variable, holds_a_code, is_secret_state_name,
+                                    is_token_count, names_a_code,
+                                    mask_text, mask_tree)
 
 Row = Dict[str, Any]
 Held = Dict[str, Tuple[Any, Any]]
 # A PIN inside a name in lower case, for a state the device no longer has.
 _PIN_INSIDE = re.compile(r"(?:user|door|lock|keypad|alarm|gate|garage|access|entry|security|disarm)"
                          r"pins?(?!count)")
+
+
+# And a code inside one ("lastusercode"), hidden when it holds one.
+_CODE_INSIDE = re.compile(r"(?:user|lock|keypad|door|gate|garage|alarm|access|entry|arm|bypass"
+                          r"|duress|security|master|guest)codes?(?!count)")
 
 
 def state_names(device: Any) -> Dict[str, str]:
@@ -59,13 +66,22 @@ def is_secret_column(column: Any, own_names: Optional[Dict[str, str]] = None) ->
     return own is None and bool(_PIN_INSIDE.search(str(column or "")))
 
 
+def may_hold_a_code(column: Any, own_names: Optional[Dict[str, str]] = None) -> bool:
+    """Whether a column that is not a credential's by its name alone is about
+    the code of a door, a lock or an alarm: hidden when it holds one."""
+    own = (own_names or {}).get(str(column or "").lower())
+    return names_a_code(column) or (names_a_code(own) if own is not None
+                                    else bool(_CODE_INSIDE.search(str(column or ""))))
+
+
 def _is_hidden(name: Any, values: Iterable[Any],
                own_names: Optional[Dict[str, str]] = None) -> bool:
     """Whether a column's values are to be hidden: its name is a credential's
-    and what it holds is not all counts of tokens. The name is asked first,
-    since there can be a great many values."""
+    and what it holds is not all counts of tokens, or it holds the code of a
+    door, a lock or an alarm. The name is asked first, since there can be a
+    great many values."""
     if not is_secret_column(name, own_names):
-        return False
+        return may_hold_a_code(name, own_names) and any(holds_a_code(v) for v in values)
     held = [v for v in values if v is not None and v != ""]
     return bool(held) and not all(is_token_count(name, v) for v in held)
 
@@ -110,6 +126,32 @@ def note_hidden(reply: Dict[str, Any], names: List[str]) -> Dict[str, Any]:
     return reply
 
 
+def note_columns_to_be_hidden(reply: Dict[str, Any], columns: Iterable[Any],
+                              own_names: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Say in a list of (name, kind) columns which will come back hidden, by
+    the names mask_read hides them for. A column that counts tokens is hidden
+    only when it turns out to hold something else, which text can."""
+    columns = list(columns)
+    named = [(name, kind) for name, kind in columns if is_secret_column(name, own_names)]
+    codes = [name for name, kind in columns if (name, kind) not in named
+             and may_hold_a_code(name, own_names)]
+    sure = [name for name, _ in named if not is_token_count(name, 1)]
+    doubtful = [name for name, kind in named if name not in sure and kind == "text"]
+    said = []
+    if sure:
+        reply["masked_columns"] = sure
+        said.append(f"The values of {', '.join(sure)} will be hidden, because the name reads as "
+                    f"a credential.")
+    if doubtful:
+        said.append(f"Those of {', '.join(doubtful)} will be shown only while they are counts.")
+    if codes:
+        said.append(f"Those of {', '.join(codes)} will be hidden if one of them is a code of "
+                    f"four digits or more.")
+    if said:
+        reply["masked_note"] = " ".join(said)
+    return reply
+
+
 def mask_variable_history(reply: Any, name: Any) -> Any:
     """A variable_history reply with credentials masked, in place, judged by
     the variable's name (None when it has been deleted: then only a login
@@ -120,7 +162,8 @@ def mask_variable_history(reply: Any, name: Any) -> Any:
     entries = [e for e in [before, *(reply.get("rows") or []), *(reply.get("values") or [])] if e]
     # A variable with nothing on record is given with the value it has now.
     now = reply.get("current_value")
-    hidden = _is_hidden(name, [now, *(e.get("value") for e in entries)])
+    hidden = any(hides_variable(name, value) for value in
+                 [now, *(e.get("value") for e in entries)])
     was = before.get("value")
     for entry in entries:
         entry["value"] = _shown(entry.get("value"), hidden)
@@ -133,5 +176,6 @@ def mask_variable_history(reply: Any, name: Any) -> Any:
         reply.pop("numeric", None)
         reply["masked"] = True
         reply["masked_note"] = (f"The values of {name} are hidden, because the name reads as a "
-                                f"credential.")
+                                f"credential. A key with admin can read its value now with "
+                                f"get_variable_by_id.")
     return reply

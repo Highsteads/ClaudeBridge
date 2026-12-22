@@ -158,6 +158,21 @@ def required_scope_for(tool_name: str, tool_args: Optional[Dict] = None) -> str:
     return "admin"
 
 
+def scopes_offering(tool_name: str) -> Set[str]:
+    """Every scope that lets a key call *tool_name* at all: the tool's own, and
+    those its actions ask for. Used to leave out of a key's tool list what the
+    key could never run; an unknown tool counts as admin only. confirm is
+    offered to every key, since each may have a call held."""
+    from .. import registry
+    spec = registry.spec_for(tool_name)
+    out = {required_scope_for(tool_name)}
+    if spec is not None:
+        out.update(scope for _, scope in spec.action_scopes)
+    if tool_name in registry.CARRIES_OUT_OTHER_CALLS:
+        out.update(registry.SCOPES)
+    return out
+
+
 # ─── Errors ──────────────────────────────────────────────────────────────────
 
 class ScopeDenied(Exception):

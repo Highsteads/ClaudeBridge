@@ -24,7 +24,7 @@ READS_IT = f"import indigo\nlit = indigo.devices[{mh.LAMP}].onState\n"
 def _asked(tmp_path, monkeypatch, automations, log, scripts=None):
     """Both tools' answer for the change asked about, which must agree."""
     house = mh.House("opens a file", None, log, automations, scripts=scripts or {})
-    one = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    one = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     wanted = house.when.strftime("%Y-%m-%d %H:%M:%S")
     many = [e for e in mh.ask(house, "explain_device_changes", tmp_path, monkeypatch)["events"]
             if e["time"].startswith(wanted)]
@@ -80,7 +80,7 @@ def test_who_controls_says_that_the_automation_opens_the_file(tmp_path, monkeypa
                       mh.auto("schedule", "No Folder", ("code", {"source": NO_FOLDER}))],
                      scripts={FILE: mh.ONLY_OFF, "Nobody.py": mh.ONLY_OFF})
     out = mh.ask(house, "who_controls", tmp_path, monkeypatch, device=mh.LAMP, days=None,
-                 device_id=None, around_time=None)
+                 around_time=None)
     said = {c["name"]: c["matched"] for c in out["controls"]}
     assert "own script opens that file" in said["Lamp Job"]
     assert "file name only" not in said["Lamp Job"]
@@ -97,7 +97,7 @@ def test_a_house_with_one_script_folder_is_followed_too(step, tmp_path, monkeypa
     house = mh.House("one folder", None, [mh.lamp("off")], [mh.auto("trigger", "Lamp Job", step)],
                      scripts={FILE: mh.ONLY_OFF})
     out = mh.ask(house, "who_controls", tmp_path, monkeypatch, device=mh.LAMP, days=None,
-                 device_id=None, around_time=None,
+                 around_time=None,
                  setup=lambda h: setattr(h.device_control_map, "script_dirs_provider",
                                          lambda: [str(tmp_path / "Python Scripts")]))
     assert [s["run_by"] for s in out["scripts"]] == [["Lamp Job"]]

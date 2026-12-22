@@ -197,8 +197,9 @@ def test_device_dict_marks_a_genuinely_empty_device():
     assert data["pluginPropsSource"] == "empty"
 
 
-def test_device_dict_returns_empty_dict_rather_than_raising():
-    assert device_dict(object()) == {}
+def test_device_dict_raises_rather_than_giving_an_empty_device():
+    with pytest.raises(Exception):
+        device_dict(object())
 
 
 # The two wiring guards below used to grep the modules' source for

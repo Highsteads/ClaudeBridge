@@ -39,6 +39,12 @@ def reset_secrets(token: "contextvars.Token") -> None:
     _SECRETS.reset(token)
 
 
+def sees_all() -> bool:
+    """Whether the caller may see a secret: a key with admin, or a call made
+    inside the plugin."""
+    return _SECRETS.get() is None
+
+
 class Hider:
     """Blanks the known secrets in text."""
 

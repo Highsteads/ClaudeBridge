@@ -93,11 +93,13 @@ def test_disable_trigger_refuses_a_shared_name(ind):
 
 
 def test_action_execute_group_refuses_a_shared_name(ind):
+    from mcp_server.tools.action_control import ActionControlHandler
     ctx = _ctx()
+    ctx.action_control_handler = ActionControlHandler(MagicMock(), logging.getLogger("t"))
     reply = call_tool(ctx, "action_execute_group", action_group_id="All Off")
     assert reply["success"] is False
     assert "81234567" in reply["error"]
-    ctx.action_control_handler.execute.assert_not_called()
+    ctx.action_control_handler.data_provider.execute_action_group.assert_not_called()
 
 
 def test_remove_delayed_actions_refuses_a_shared_schedule_name(ind):

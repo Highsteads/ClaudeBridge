@@ -35,13 +35,14 @@ def _types(prop):
     return found
 
 
-def test_the_surface_is_the_agreed_75():
+def test_the_surface_is_the_agreed_74():
     # 69 at 3.0; change_log (read) added in 3.4.0, variable_history (read) in 3.5.0,
     # who_controls and explain_device_changes (read) in 3.10.0,
-    # list_plugin_actions (read) in 3.11.0, confirm (read) in 3.12.0.
-    assert len(REG) == 75
+    # list_plugin_actions (read) in 3.11.0, confirm (read) in 3.12.0; investigate_event
+    # became part of explain_device_changes in 3.15.0.
+    assert len(REG) == 74
     by_scope = {sc: len(registry.names_in_scope(sc)) for sc in registry.SCOPES}
-    assert by_scope == {"read": 34, "write": 20, "admin": 21}
+    assert by_scope == {"read": 33, "write": 20, "admin": 21}
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -243,17 +244,17 @@ def _warm(cache, *tools):
 
 def test_a_mutator_drops_exactly_the_reads_it_changes():
     cache = tool_cache.ToolCache(default_ttl=60)
-    _warm(cache, "list_action_groups", "list_variables", "energy_history")
+    _warm(cache, "list_action_groups", "get_variable_by_id", "energy_history")
     dropped = cache.invalidate_for_tool("update_automation")
     assert dropped == 1
     assert cache.get_or_compute("list_action_groups", {}, lambda: "fresh")[1] is False
-    assert cache.get_or_compute("list_variables", {}, lambda: "x")[1] is True
+    assert cache.get_or_compute("get_variable_by_id", {}, lambda: "x")[1] is True
     assert cache.get_or_compute("energy_history", {}, lambda: "x")[1] is True
 
 
 def test_the_code_runners_clear_everything_and_a_read_drops_nothing():
     cache = tool_cache.ToolCache(default_ttl=60)
-    _warm(cache, "list_action_groups", "list_variables")
+    _warm(cache, "list_action_groups", "get_variable_by_id")
     assert cache.invalidate_for_tool("list_devices") == 0
     assert cache.invalidate_for_tool("execute_indigo_python") == 2
     assert cache.stats()["entries"] == 0

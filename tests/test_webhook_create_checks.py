@@ -59,6 +59,15 @@ def test_a_refused_regex_is_explained_through_the_dispatcher(tmp_path):
     assert "event log" not in reply["error"]
 
 
+@pytest.mark.parametrize("bent", [f"{_DEVICE:_}", f"+{_DEVICE}", _DEVICE + 0.5, True])
+def test_a_mangled_id_makes_no_webhook(tmp_path, bent):
+    plugin, manager = _plugin()
+    reply = _create(tmp_path, plugin, entity_id=bent)
+    assert reply["success"] is False
+    assert "entity_id" in reply["error"] and "must be" in reply["error"]
+    assert manager.list_all() == []
+
+
 def test_a_refusal_never_carries_a_known_secret(tmp_path):
     plugin, _ = _plugin()
     secret = "sk-test-0123456789abcdef"

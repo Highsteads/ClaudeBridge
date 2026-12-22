@@ -45,6 +45,8 @@ registered at runtime and keep their own dynamic-scope mechanism.
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Optional, Tuple
 
+from .common.arg_coercion import coerce_to_schema
+
 SCOPES = ("read", "write", "admin")
 
 # Every cache bucket a tool may read or invalidate. A typo in a decorator is
@@ -66,6 +68,13 @@ CARRIES_OUT_OTHER_CALLS = frozenset({"confirm"})
 # The buckets the plugin's Indigo change callbacks track (see ToolCache): a
 # device, variable or action group changed by anything, not only a tool.
 CHANGE_DOMAINS = frozenset({"device", "variable", "action_group"})
+
+# Tools that are gone, and what does their work now: a client that remembers the
+# old name is told.
+REPLACED = {
+    "investigate_event": "It is part of explain_device_changes now: give that the device, and "
+                         "around_time or occurrence for one change in depth.",
+}
 
 
 @dataclass(frozen=True)
@@ -89,17 +98,25 @@ class ToolSpec:
     # the actions behind the delete gate.
     action_scopes: Tuple[Tuple[str, str], ...] = ()
     destructive_actions: FrozenSet[str] = frozenset()
+    # Or, for a tool with no `action`, a test of its arguments: True for a call
+    # that belongs behind the delete gate. It is given them as the tool will
+    # get them (see is_destructive_call).
+    destructive_when: Optional[Callable[[Dict[str, Any]], bool]] = None
     # What a call can move in the house: "device" for a tool that switches,
     # locks or sets a device, "automation" for one that runs an action group,
     # trigger or schedule. A tool that declares it goes through the confirm
     # step (security/confirm_gate.py), so a new one cannot skip it unnoticed.
     actuates: Optional[str] = None
+    # Arguments the tool used to take, as (name, why it is refused) pairs. A
+    # client that read the old schema may still send one (see drop_retired).
+    retired: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def gated(self) -> bool:
         """True if some call of this tool goes through the delete gate, so the
         tool carries the `confirm` argument."""
-        return self.destructive or bool(self.destructive_actions)
+        return (self.destructive or bool(self.destructive_actions)
+                or self.destructive_when is not None)
 
     def scope_for(self, args: Optional[Dict[str, Any]] = None) -> str:
         """The scope this call needs: an action's own, or else the tool's."""
@@ -111,8 +128,30 @@ class ToolSpec:
 
     def is_destructive_call(self, args: Optional[Dict[str, Any]] = None) -> bool:
         """True if this call goes through the delete gate."""
+        if self.destructive_when is not None and self.destructive_when(self._as_used(args or {})):
+            return True
         action = (args or {}).get(ACTION_ARG)
         return self.destructive or (isinstance(action, str) and action in self.destructive_actions)
+
+    def drop_retired(self, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+        """(the arguments without those the tool no longer takes, None), or
+        (the arguments, why) when one of them asks for something. Null, blank,
+        false and zero ask for nothing."""
+        for name, why in self.retired:
+            if name in args and not _asks_for_nothing(args[name]):
+                return args, why
+        gone = {name for name, _ in self.retired}
+        return {k: v for k, v in args.items() if k not in gone}, None
+
+    def _as_used(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """The arguments as the tool will get them: a client may send a list or
+        a true as text, and the same text can be spelt many ways. `confirm` is
+        left out: the gate reads it itself, as it was sent."""
+        try:
+            return coerce_to_schema({k: v for k, v in args.items() if k != "confirm"},
+                                    self.properties)
+        except Exception:       # noqa: BLE001 - the dispatcher then refuses the call for this
+            return args
 
     @property
     def input_schema(self) -> Dict[str, Any]:
@@ -122,14 +161,32 @@ class ToolSpec:
         return schema
 
 
+def _asks_for_nothing(value: Any) -> bool:
+    try:
+        return not value or not str(value).strip() or float(value) == 0
+    except (TypeError, ValueError):
+        return False
+
+
 REGISTRY: Dict[str, ToolSpec] = {}
 
 _ALLOWED_META = {"cacheable", "reads", "invalidates", "sensitive", "redact",
                  "destructive", "refresh_search", "redact_output", "action_scopes",
-                 "destructive_actions", "actuates"}
+                 "destructive_actions", "destructive_when", "actuates", "retired"}
 
 # The values `actuates` may take (see ToolSpec.actuates).
 ACTUATES = ("device", "automation")
+
+# Added to the description of every tool the confirm step may hold, so that a
+# reply which only asks to confirm is not read as the action done.
+HELD_NOTE = ("May be held: a reply with confirmationRequired: true means nothing has "
+             "happened yet.")
+
+
+def with_held_note(description: str) -> str:
+    """A tool's description with HELD_NOTE after it, as a sentence of its own."""
+    return f"{description.rstrip('.')}. {HELD_NOTE}"
+
 
 # The argument a multi-action tool chooses its action with. action_scopes and
 # destructive_actions are keyed on its value.
@@ -191,15 +248,23 @@ def tool(name: str, *, description: str, scope: str,
         raise ValueError(f"tool {name!r}: actuates must be one of {ACTUATES}, got {actuates!r}")
     if actuates is not None and scope == "read":
         raise ValueError(f"tool {name!r}: a read tool cannot actuate anything")
+    if actuates is not None:
+        desc = with_held_note(desc)
+
+    retired = tuple(sorted((meta.get("retired") or {}).items()))
+    still_taken = sorted({arg for arg, _ in retired} & set(props))
+    if still_taken:
+        raise ValueError(f"tool {name!r}: {still_taken} cannot be both taken and retired")
 
     if meta.get("destructive"):
         from .security import delete_gate
         props["confirm"] = {"type": "boolean",
                             "description": delete_gate.CONFIRM_ARG_DESCRIPTION}
         desc = desc.rstrip() + delete_gate.CONFIRM_DESCRIPTION_SUFFIX
-    elif destructive_actions:
+    elif destructive_actions or meta.get("destructive_when"):
         from .security import delete_gate
-        listed = ", ".join(sorted(destructive_actions))
+        listed = (", ".join(sorted(destructive_actions)) if destructive_actions
+                  else meta["destructive_when"][0])
         props["confirm"] = {"type": "boolean",
                             "description": (f"Only for {listed}: "
                                             + delete_gate.CONFIRM_ARG_DESCRIPTION)}
@@ -226,7 +291,9 @@ def tool(name: str, *, description: str, scope: str,
             redact_output=bool(meta.get("redact_output", False)),
             action_scopes=action_scopes,
             destructive_actions=destructive_actions,
+            destructive_when=(meta.get("destructive_when") or (None, None))[1],
             actuates=actuates,
+            retired=retired,
         )
         return func
     return _register
@@ -305,3 +372,8 @@ def invalidation_map() -> Dict[str, FrozenSet[str]]:
         if victims:
             out[name] = victims
     return out
+
+
+def unknown_tool(name: str) -> str:
+    """What a call to a tool that is not there is told."""
+    return " ".join([f"Unknown tool: {name}"] + ([f"({REPLACED[name]})"] if name in REPLACED else []))

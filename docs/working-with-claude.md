@@ -138,6 +138,8 @@ possible. If Claude Bridge itself did it, it says so and when.
   read them straight out of Indigo's own database, embedded scripts
   included. Editing them still goes through `update_automation`, which
   covers names, descriptions and what a trigger watches rather than every step.
+  A trigger can only be pointed at a state its device has. Indigo itself takes
+  any text there, and a trigger given the wrong one never fires.
 - **Vibe coding speeds you up, it doesn't think for you.** Read what
   has been written. Test the changes. The point of Claude Bridge is
   that checking is one tool call away — so use it.

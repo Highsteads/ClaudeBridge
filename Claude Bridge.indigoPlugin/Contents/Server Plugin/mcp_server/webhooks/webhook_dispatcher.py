@@ -57,7 +57,6 @@ import http.client
 import io
 import json
 import logging
-import math
 import queue
 import socket
 import ssl
@@ -68,6 +67,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence
 from urllib.parse import urlsplit
 
+from ..common.json_encoder import finite_only
 from ..security.egress_guard import (EgressDenied, EgressUnresolved, display_url, scrub_url,
                                      vet_url)
 from .blanking import blank
@@ -173,18 +173,6 @@ class _TimedSocket:
     def close(self) -> None:
         """Nothing yet. http.client closes as soon as it reads "Connection:
         close", with the reply still coming; _post_pinned closes it after."""
-
-
-def _finite_only(value: Any) -> Any:
-    """A copy with every infinity or NaN replaced by None. JSON has no word for
-    either, so a receiver that is not Python refuses the whole event."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {k: _finite_only(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_finite_only(v) for v in value]
-    return value
 
 
 def host_header(url: str) -> str:
@@ -668,7 +656,7 @@ class WebhookDispatcher:
         payload["state"] = blank(payload.get("state") or {})
         if self._redact is not None:
             payload = self._redact(payload)
-        return _finite_only(payload)
+        return finite_only(payload)
 
     @staticmethod
     def _name(sub: Any) -> str:

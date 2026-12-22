@@ -173,8 +173,8 @@ MASK = "********"
 #
 # The rule has one home, here. Every reply, log line and history column that
 # can carry somebody's settings asks one of four questions:
-#   is_secret_name         a setting or prop
-#   is_secret_state_name   a device state, a history column, a variable
+#   is_secret_name         a setting, a prop or a variable
+#   is_secret_state_name   a device state, or its history column
 #   is_secret_action_name  a field of an action, where a code is a door code
 #   is_secret_message_name anything in a webhook message, which leaves the house
 # tests/masking_table.py lists names and values with the expected answers, and
@@ -308,6 +308,44 @@ def is_secret_state_name(name: Any) -> bool:
     return _secret_state(str(name or ""))
 
 
+# Four digits or more, with spaces or hyphens between them or not.
+_FOUR_DIGITS = re.compile(r"(?<!\d)\d(?:[ -]?\d){3,}")
+
+
+def names_a_code(name: Any) -> bool:
+    """Whether a state's name says it is about the code of a door, a lock or an
+    alarm: "userCode1", "guestPin", "pin". The number of a slot goes by such a
+    name as often as the code itself ("lastUserCode" at 3)."""
+    text = str(name or "")
+    if text.lower().endswith("count"):
+        return False
+    words = _name_words(text)
+    return _tells_a_code(text) or _is_joined(_JOINED_CODE, text, words) or any(
+        word in ("pin", "pins") and (not i or words[i - 1] not in _HARDWARE_PIN)
+        for i, word in enumerate(words))
+
+
+def holds_a_code(value: Any) -> bool:
+    """Whether a value has a code in it: four digits or more that are not a date."""
+    mapping, sequence = as_mapping(value), as_sequence(value)
+    if mapping is not None or sequence is not None:
+        return any(holds_a_code(v) for v in (mapping.values() if mapping is not None else sequence))
+    if value is None or isinstance(value, bool):
+        return False
+    text = str(value).strip()
+    return not _A_DATE.match(text) and bool(_FOUR_DIGITS.search(text))
+
+
+def hides_state(name: Any, value: Any) -> bool:
+    """Whether a device state's value is a credential: its name is an
+    unmistakable one and it is no count of tokens, or it holds the code of a
+    door, a lock or an alarm. Replies, history and the value a trigger
+    compares with all ask here."""
+    if is_secret_state_name(name):
+        return not is_token_count(name, value)
+    return names_a_code(name) and holds_a_code(value)
+
+
 def is_secret_action_name(name: Any) -> bool:
     """Whether a field of an ACTION holds a credential: as for a setting, and
     also a code with no more to its name than that ("code", "newCode"), which
@@ -430,12 +468,48 @@ _ODD_LOGIN = re.compile(
 # Elsewhere (ssh://user@host) it is only a user.
 _LONE_LOGIN = ("http://", "https://", "rtsp://", "rtsps://")
 # ?token=..., &api_key=..., "Server=x; Password=y" in a connection string (or
-# "Password=y" at its start), and --password=... in a command.
+# "Password=y" at its start), and --password=... in a command. A value that
+# starts with a quote is left to _HELD, though a backslash comes first.
 _QUERY = re.compile(r"([?&#]|;[ \t]{0,4}|\A[ \t]{0,4}|(?<=\s)--)"
-                    r"([A-Za-z0-9_.\-]{1,64})=([^&;\s#\"'<>]+)")
+                    r"([A-Za-z0-9_.\-]{1,64})=(?!\\[\"'])([^&;\s#\"'<>]+)")
 _QUERY_ONLY = frozenset({"appid", "app_id", "sig", "authkey"})
+# A backslash before a quote that ends the value: another setting or flag follows.
+_LAST_SLASH = r"\\(?=[\"'](?:[ \t]{0,4};[ \t]{0,4}[\w.\-]{1,64}=|[ \t]{1,4}--?[A-Za-z])|\n|\Z)"
+# A value in quotes (group 3), which can hold a blank, a ";" and its own quote:
+# doubled in a connection string, after a backslash in a command, and '\'' in a
+# shell. No two of the choices can start alike, so a long text is read once.
+# The closing quote may have been cut off.
+_QUOTED = (r"(\\?[\"'])((?:\3(?:\\\3)?\3|(?!\3)(?:\\{3}[\"']|(?!\\{3}[\"'])(?:" + _LAST_SLASH
+           + r"|(?!" + _LAST_SLASH + r")\\[^\n]|[^\\\n]))){1,512})(?:\3|\Z)")
+# The same as _QUERY with a value in quotes, or in the braces ODBC uses for one.
+_HELD = re.compile(
+    r"(;[ \t]{0,4}|\A[ \t]{0,4}|(?<=\s)--)([A-Za-z0-9_.\-]{1,64})="
+    r"(?:" + _QUOTED + r"|(\{(?:[^}\n]|\}\}){1,256}\}))")
+# --password y in a command, with a blank before the value.
+_FLAG = re.compile(
+    r"((?:\A|(?<=\s))--([A-Za-z0-9_.\-]{1,64})[ \t]{1,4})"
+    r"(?:" + _QUOTED + r"|([^\s\"'<>|;&(\-][^\s\"'<>|;&]*))")
+# A flag that takes no password after it, or the name of something that holds one.
+_PLAIN_FLAG = re.compile(r"(?i)(?:no|ask)[_-].*|.*[_-](?:stdin|file|path|prompt|limit|name)")
+# What follows a flag in a sentence about it ("use --password to set one").
+_FLAG_WORDS = frozenset({
+    "a", "an", "and", "are", "argument", "as", "at", "but", "by", "can", "does", "flag", "for",
+    "from", "has", "if", "in", "instead", "is", "it", "may", "means", "must", "not", "of", "on",
+    "option", "or", "parameter", "setting", "should", "so", "that", "the", "then", "this", "to",
+    "value", "was", "when", "which", "will", "with", "without"})
+# "Pwd" is a password in a connection string, and the working folder elsewhere.
+_CONNECTION = re.compile(
+    r"(?i)(?:\A|[;\"'\s])(?:server|data source|host|uid|user id|user|username|dsn|driver"
+    r"|database|initial catalog)[ \t]{0,4}=")
 # A place kept for a value the script puts in holds no credential.
 _FILLED_IN = re.compile(r"\{|%s|%\(")
+# The same where braces can also hold a real value: {password}, {self.pwd},
+# {0} and $PASSWORD name one, {ab} is one. $(...) and `...` are commands that
+# fetch one.
+_NAMES_ONE = re.compile(r"%s|%\(|\$\(|`|\{\d*\}|\{([A-Za-z_][\w.]*)[^{}]*\}$|\$\{?([A-Za-z_]\w*)\}?$")
+# Between two strings of a script that joins them: "...;Password=" + word + ";...",
+# after the quotes the script puts round the word, if it does.
+_JOIN = re.compile(r"[\"']*[ \t]*(?:[+%&][ \t]|[,)\]](?:[\s,)\]:]|$)|\.format\b)")
 # The header that carries a login. Its value has blanks, commas and quotes of
 # its own (Digest, AWS), so where it ends is worked out in _mask_authorization.
 _AUTHORIZATION = re.compile(
@@ -507,14 +581,59 @@ def _mask_authorization(value: str) -> str:
     return "".join(out) + value[done:]
 
 
+def _names_one(held: str) -> bool:
+    """Whether a value only says where the credential will be put in."""
+    match = _NAMES_ONE.match(held)
+    if not match:
+        return False
+    name = match.group(1) or match.group(2)
+    return name is None or is_secret_name(name)
+
+
 def _mask_shapes(value: str, is_secret: Callable[[Any], bool]) -> str:
     """A string with every credential of a known shape masked."""
+    # Searched for once: a text can hold any number of them.
+    connection = "pwd" in value.lower() and bool(_CONNECTION.search(value))
+
+    def held_value(m: "re.Match") -> str:
+        mark, name, quote, quoted, braced = m.groups()
+        if braced and mark == "--":
+            return m.group(0)
+        # A login header has been seen to already, and "Bearer " + key holds none.
+        if _AUTHORIZATION.search(f"{name}=") and MASK not in (quoted or ""):
+            return m.group(0)
+        if not (is_secret_state_name(name) or ((connection or braced) and name.lower() == "pwd")) \
+                or _names_one(braced or quoted) or (quoted and _JOIN.match(quoted)) \
+                or is_token_count(name, quoted):
+            return m.group(0)
+        return f"{mark}{name}={MASK}"
+
+    def flag(m: "re.Match") -> str:
+        start, name, quote, quoted, word = m.groups()
+        held = quoted or word
+        if not is_secret_state_name(name) or _PLAIN_FLAG.fullmatch(name) or _names_one(held) \
+                or (quoted and _JOIN.match(quoted)) or is_token_count(name, held):
+            return m.group(0)
+        # In a sentence, or "--password PASSWORD" in a list of the options.
+        said = _name_words(word) if word and word.isupper() else []
+        if word and (word.rstrip(".,:)!?").lower() in _FLAG_WORDS
+                     or (said and set(said) <= set(_name_words(name)))):
+            return m.group(0)
+        return f"{start}{MASK}"
+
     def query(m: "re.Match") -> str:
         mark, name, held = m.groups()
         # Only in an address are the short names meant: the rest is also Python.
         secret = is_secret_state_name(name) if mark not in ("?", "&", "#") else (
             is_secret(name) or is_secret_name(name) or name.lower() in _QUERY_ONLY)
         if not secret or _FILLED_IN.match(held) or is_token_count(name, held):
+            return m.group(0)
+        return f"{mark}{name}={MASK}"
+
+    def pwd(m: "re.Match") -> str:
+        """The "Pwd=" of a connection string, asked only when there is one."""
+        mark, name, held = m.groups()
+        if name.lower() != "pwd" or _FILLED_IN.match(held):
             return m.group(0)
         return f"{mark}{name}={MASK}"
 
@@ -542,6 +661,13 @@ def _mask_shapes(value: str, is_secret: Callable[[Any], bool]) -> str:
         value = _BEARER.sub(lambda m: m.group(1) + MASK, value)
     if "curl" in lower:
         value = _CURL_USER.sub(lambda m: m.group(1) + MASK, value)
+    # Last, because these take out quotes and names the others look for. Here
+    # they can only hide more.
+    if "=" in value:
+        value = _HELD.sub(held_value, value)
+        value = _QUERY.sub(pwd, value) if connection else value
+    if "--" in value:
+        value = _FLAG.sub(flag, value)
     return value
 
 
@@ -604,7 +730,8 @@ def mask_tree(value: Any, secure: FrozenSet[str] = frozenset(), path: str = "",
         out = {}
         for key, item in mapping.items():
             name = f"{path}{key}"
-            named = is_secret(key) and not is_token_count(key, item)
+            named = hides_state(key, item) if is_secret is is_secret_state_name \
+                else is_secret(key) and not is_token_count(key, item)
             if (named or str(key) in secure) and _worth_masking(item):
                 out[key] = _hidden(item)
                 hidden.append(name)
@@ -864,12 +991,68 @@ def redact_states(states: Any) -> Any:
         # The state itself says whether it is a count. Its twin only repeats
         # it, in words ("4 tokens"), and is judged only when it stands alone.
         base = _state_base(key)
-        return is_secret_state_name(base) \
-            and not is_token_count(base, plain[base] if base in plain else plain[key])
+        return hides_state(base, plain[base] if base in plain else plain[key])
 
     return {k: _hidden(v) if _worth_masking(v) and secret(k)
             else mask_tree(v, is_secret=is_secret_state_name)
             for k, v in plain.items()}
+
+
+# A variable is always text, so a plain yes or no in one is a word.
+_YES_OR_NO = frozenset({"true", "false", "yes", "no", "on", "off"})
+_SMALL_NUMBER = re.compile(r"-?\d{1,3}(?:\.\d+)?")
+
+
+def hides_variable(name: Any, value: Any) -> bool:
+    """Whether a variable's name marks this value of it as a credential. Its
+    owner chose the name, as with a setting, so the setting's rule is used and
+    not the narrower one of states: "alarm_code" and "PIN" are hidden. A count
+    of tokens, the yes or no of "wifi_password_set", and a number too small to
+    be a code under a name that says no more than key ("key_light_level"), are
+    not."""
+    if not _worth_masking(value) or not is_secret_name(name) or is_token_count(name, value):
+        return False
+    text = str(value).strip()
+    return text.lower() not in _YES_OR_NO and not (
+        _SMALL_NUMBER.fullmatch(text) and _says_no_more_than_key(str(name or "")))
+
+
+def shown_variable_value(name: Any, value: Any) -> Any:
+    """A variable's value as a reply, the event log or the search index may
+    show it: hidden when its name marks it as a credential (hides_variable),
+    and otherwise without the login inside it. Only a key with admin is given
+    the value itself, and only by asking for that variable by id (the
+    dispatcher puts it back)."""
+    if hides_variable(name, value):
+        return _hidden(value)
+    return mask_text(value, is_secret_state_name)
+
+
+def shown_state_value(name: Any, value: Any) -> Any:
+    """What a trigger or a condition compares a device state with, as a reply
+    may show it: for a state that holds a credential it is the credential
+    itself. A count of tokens is shown. It is device_history's rule."""
+    if value and hides_state(name, value):
+        return MASK
+    return mask_tree(value, is_secret=is_secret_state_name)
+
+
+VARIABLE_HIDDEN = ("The value is hidden, because the variable's name reads as a credential or the "
+                   "value holds a login. A key with admin can read it with get_variable_by_id.")
+
+
+def variable_dict(var: Any, say_so: bool = True) -> Dict[str, Any]:
+    """dict(var) with its credentials hidden, its value among them. `masked`
+    and `masked_note` say so when the value was hidden, unless `say_so` is
+    off (the search index)."""
+    data = redact_entity_data(dict(var))
+    value = data.get("value")
+    shown = shown_variable_value(data.get("name"), value)
+    if shown != value:
+        data["value"] = shown
+        if say_so:
+            data.update(masked=True, masked_note=VARIABLE_HIDDEN)
+    return data
 
 
 # dict(dev) repeats one state, the one shown in the client's list, under these.
@@ -881,13 +1064,13 @@ def _redact_display(data: Dict[str, Any], raw_states: Any) -> None:
     raw, shown = as_mapping(raw_states) or {}, as_mapping(data.get("states")) or {}
     base = _state_base(data.get("displayStateId") or "")
     held = {str(v) for k, v in raw.items() if shown.get(k) != v and _worth_masking(v)
-            and is_secret_state_name(_state_base(k))}
+            and hides_state(_state_base(k), raw.get(_state_base(k), v))}
     for key in _DISPLAY_VALUES:
         value = data.get(key)
         if not _worth_masking(value):
             continue
         if base:
-            secret = is_secret_state_name(base) and not is_token_count(base, raw.get(base, value))
+            secret = hides_state(base, raw.get(base, value))
         else:
             secret = str(value) in held
         data[key] = _hidden(value) if secret else mask_tree(value, is_secret=is_secret_state_name)
@@ -934,11 +1117,9 @@ def device_dict(dev) -> Dict[str, Any]:
     Drop-in replacement for `dict(dev)` anywhere a device is serialised for a
     tool response or the entity index. Adds `pluginPropsSource` so an empty
     result is explicit rather than being read as "this device has no props".
+    Raises when the device cannot be read: {} would look like a device.
     """
-    try:
-        data = dict(dev)
-    except Exception:
-        return {}
+    data = dict(dev)
 
     props, source = device_props_with_source(dev)
     data["pluginProps"] = props

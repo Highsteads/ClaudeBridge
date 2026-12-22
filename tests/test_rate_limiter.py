@@ -116,6 +116,42 @@ def test_snapshot_gives_each_key_the_limits_it_is_held_to():
     assert exc.value.limit == 20 and exc.value.scope == "admin"
 
 
+def test_the_snapshot_counts_the_last_minute_and_the_last_day_as_of_now(monkeypatch):
+    from mcp_server.security import rate_limiter as mod
+    clock = [1_000_000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    rl = RateLimiter(per_minute=100, per_day=5000, logger=_LOG)
+    for wait in (0, 30, 40):                      # calls at 0 s, 30 s and 70 s
+        clock[0] += wait
+        rl.check("phone-key", {"read"})
+
+    def counts():
+        return [(v["minute"], v["day"]) for v in rl.snapshot().values()]
+
+    assert counts() == [(2, 3)]
+    clock[0] += 45                                # no call since: only time has passed
+    assert counts() == [(1, 3)]
+    clock[0] += 3600
+    assert counts() == [(0, 3)]
+    clock[0] += 86_400
+    assert counts() == [], "a key with no call in the last day is left out"
+
+
+def test_a_call_exactly_a_minute_old_is_counted_as_the_limit_counts_it(monkeypatch):
+    from mcp_server.security import rate_limiter as mod
+    clock = [1_000_000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    rl = RateLimiter(per_minute=1, logger=_LOG)
+    rl.check("phone-key", {"read"})
+    clock[0] += 60
+    assert [v["minute"] for v in rl.snapshot().values()] == [1]
+    with pytest.raises(RateLimitExceeded):
+        rl.check("phone-key", {"read"})
+    clock[0] += 0.001
+    assert [v["minute"] for v in rl.snapshot().values()] == [0]
+    rl.check("phone-key", {"read"})
+
+
 def test_the_count_is_per_key_not_per_session(tmp_path):
     """A client that opens a new session keeps its key's count: the dispatcher
     keys on the bearer, so two sessions with one key share one allowance."""

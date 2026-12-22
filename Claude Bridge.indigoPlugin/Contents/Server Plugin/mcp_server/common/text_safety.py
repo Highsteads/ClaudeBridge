@@ -36,6 +36,12 @@ _PAIR = re.compile("[\ud800-\udbff][\udc00-\udfff]")
 REPLACEMENT = "\ufffd"
 INDENT = "  "
 MAX_WHERE_CHARS = 200
+# The most a tool writes to the log in one line; a fault that needs looking into
+# gets MAX_FAULT_CHARS. A caller's own text can be as long as the caller likes.
+MAX_LINE_CHARS = 250
+# The most of a fault's own words in one log line. Indigo may repeat a caller's
+# text in them, and that can be as long as the caller likes.
+MAX_FAULT_CHARS = 1000
 
 
 def half_character_in(value: Any) -> Optional[str]:
@@ -107,6 +113,16 @@ def one_entry(text: Any) -> str:
     return "\n".join([lines[0]] + rest)
 
 
+def exception_text(exc: BaseException) -> str:
+    """"ValueError: what it says". An exception's own text can itself raise,
+    and then only the name of its kind is given."""
+    name = type(exc).__name__
+    try:
+        return f"{name}: {exc}"
+    except BaseException:                       # noqa: BLE001 - it is a caller's code
+        return f"{name}: (its text could not be read)"
+
+
 def short_label(text: Any, limit: int = 80) -> str:
     """A name somebody else chose (a client, a prop, a log source) on one line,
     with no control characters and at most `limit` characters."""
@@ -114,6 +130,11 @@ def short_label(text: Any, limit: int = 80) -> str:
     text = "".join(c if c.isprintable() else " " for c in " ".join(text.splitlines()))
     text = text.strip()
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+def fault_text(exc: Any) -> str:
+    """What an exception says, on one line and cut to MAX_FAULT_CHARS."""
+    return short_label(exc, MAX_FAULT_CHARS)
 
 
 def server_log(message: Any, **kwargs: Any) -> None:

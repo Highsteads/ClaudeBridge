@@ -282,8 +282,11 @@ def test_the_sources_can_be_switched_off(rig):
 
 def test_an_unknown_device_is_refused(rig):
     cmap, _ = rig
-    out = cmap.who_controls(999999999)
-    assert out["success"] is False and "not found" in out["error"]
+    for out in (cmap.who_controls(999999999), cmap.explain_device_changes(999999999),
+                cmap.detail.explain_one_change(device_id=999999999)):
+        assert out["success"] is False
+        assert out["error"] == ("No device has id 999999999. search_entities finds the right "
+                                "one.")
 
 
 def test_the_notes_say_what_is_not_covered(rig):
@@ -341,8 +344,8 @@ def test_each_change_gets_its_cause_and_the_summary_groups_them(rig):
     top = out["by_cause"][0]
     assert top["count"] == 3 and top["cause"] == "trigger Motion Turns On Lamp"
     assert top["earliest"] == top["latest"] == "20:00"
-    manual = [g for g in out["by_cause"] if g["cause"].startswith("nothing logged")]
-    assert manual and manual[0]["count"] == 1
+    manual = [g for g in out["by_cause"] if g["cause"].startswith("the device itself")]
+    assert manual and manual[0]["count"] == 1     # reported, and nothing sent before it
     assert out["events"][0]["likely_cause"]["id"] == TRIG_MOTION
     assert out["events"][0]["day"] in dcm._WEEKDAYS
 
@@ -400,7 +403,7 @@ def _switched_on(at):
                        "rows": [{"ts": stored, "onoffstate": True}]}
 
 
-@pytest.mark.parametrize("tool", ["explain_device_changes", "investigate_event"])
+@pytest.mark.parametrize("tool", ["explain_device_changes", "one change"])
 def test_changes_in_the_history_are_kept_when_there_is_no_log(rig, tool):
     cmap, _ = rig                       # an empty Logs folder
     at = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=1)
@@ -410,7 +413,7 @@ def test_changes_in_the_history_are_kept_when_there_is_no_log(rig, tool):
         assert out["change_count"] == 1
         assert out["events"][0]["time"] == at.strftime("%Y-%m-%d %H:%M:%S")
     else:
-        out = cmap.detail.investigate_event(device_id=DEV_LAMP)
+        out = cmap.detail.explain_one_change(device_id=DEV_LAMP)
         assert out["target_event"]["timestamp"] == at.strftime("%Y-%m-%d %H:%M:%S")
     assert out["success"] is True and out["change_source"] == "SQL Logger history"
     said = " ".join(out["notes"])
@@ -426,7 +429,7 @@ def test_what_history_said_goes_with_the_refusal_when_there_is_no_log(rig):
     out = cmap.explain_device_changes(DEV_LAMP)
     assert out["success"] is False and "could not be searched" in out["error"]
     assert "no such table" in out["error"]
-    out = cmap.detail.investigate_event(device_id=DEV_LAMP)
+    out = cmap.detail.explain_one_change(device_id=DEV_LAMP)
     assert out["success"] is False and "could not be searched" in out["error"]
     assert any("no such table" in n for n in out["notes"])
     assert out["error"] not in out["notes"]         # said once

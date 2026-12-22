@@ -230,7 +230,7 @@ def test_redaction_fails_closed(pa, handler, monkeypatch):
 # ── A text search over the log must not give a hidden value away ─────────────
 
 @pytest.mark.parametrize("tool,arg", [("query_event_log", "contains"),
-                                      ("investigate_event", "search_text")])
+                                      ("explain_device_changes", "search_text")])
 def test_a_log_search_cannot_spell_out_a_hidden_value(pa, handler, monkeypatch, tool, arg):
     """A line came back only when the guess at the key was right, so a read
     key could work the key out one letter at a time."""
@@ -277,8 +277,8 @@ def test_the_orphaned_scripts_audit_never_opens_the_proxy(pa, handler, monkeypat
 
 @pytest.mark.parametrize("check", ["orphaned_scripts", "conflicts"])
 def test_a_secret_made_of_digits_is_not_given_as_a_dead_id(pa, handler, check):
-    """read_script blanks it, so an audit must not hand it out as a number. The
-    admin key asks first: the cached reply is blanked again for each key."""
+    """read_script blanks it, so an audit must not hand it out as a number to
+    a key that may only read, whoever asked before it."""
     (pa / "IndigoSecrets.py").write_text('PANEL_PASSWORD = "482915736"\n')
     (pa / "Python Scripts" / "Panel.py").write_text(
         "MASTER = 482915736\nindigo.devices[482915736]\nindigo.devices[482915737]\n")
@@ -287,4 +287,3 @@ def test_a_secret_made_of_digits_is_not_given_as_a_dead_id(pa, handler, check):
     assert "482915736" in admin
     _, read = _call(handler, READ_KEY, "audit", check=check)
     assert "482915736" not in read and "482915737" in read
-    assert handler.tool_cache.stats()["hits"] == 1

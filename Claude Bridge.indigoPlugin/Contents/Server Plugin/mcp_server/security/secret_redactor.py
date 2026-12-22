@@ -34,20 +34,22 @@ secret values from three places:
 
 Values shorter than MIN_SECRET_LENGTH are skipped: replacing a four-character
 string everywhere would mangle ordinary output and hide nothing worth hiding.
-A value is found as it is, and as a web address, JSON text or Python's repr
-would spell it.
+A value is found as it is, as a web address, JSON text or Python's repr would
+spell it, as base64 of the value alone, and as a number.
 
 ``load()`` raises when a source exists but cannot be read, so the caller can
 fall back to the old whole-payload scrub rather than ship an unredacted error.
 """
 
 import ast
+import base64
 import json
 import os
 import re
 import threading
+from collections import ChainMap
 from functools import lru_cache
-from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, MutableMapping, Optional, Set, Tuple
 from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 from ..common.device_props import (_HARDWARE_PIN, _KEYBOARD, _name_words, as_mapping, as_sequence,
@@ -90,10 +92,20 @@ def is_credential_name(name: str) -> bool:
         or any(_is_run_on(word) for word in _name_words(text))
 
 
+def _bytes_text(value: bytes) -> str:
+    """Bytes as the text they hold, "" when they hold none."""
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
 def _leaf_strings(value: Any) -> Iterable[str]:
-    """Every string (or int rendered as text) inside a literal value."""
+    """Every string (or bytes or int rendered as text) inside a literal value."""
     if isinstance(value, bool):
         return
+    if isinstance(value, bytes):
+        value = _bytes_text(value)
     if isinstance(value, (str, int)):
         yield str(value)
     elif isinstance(value, dict):
@@ -129,34 +141,50 @@ def _credential_leaves(value: Any, secret: bool, label: str) -> Iterable[Tuple[s
             yield unquote(password), label
 
 
-def _statements(body: list) -> Iterable[ast.stmt]:
-    """Top-level statements, and those inside if, try and with blocks, which
-    run when the file is loaded. Function and class bodies do not."""
+def _statements(body: list, names: MutableMapping) -> Iterable[Tuple[ast.stmt, MutableMapping]]:
+    """Top-level statements, and those inside if, try and with blocks and
+    classes, which run when the file is loaded, each with the names it can use.
+    Function bodies do not run. A name set in a class is not the file's."""
     for node in body:
-        yield node
-        if isinstance(node, (ast.If, ast.Try, ast.With)) or (
+        yield node, names
+        inside = ChainMap({}, names) if isinstance(node, ast.ClassDef) else names
+        if isinstance(node, (ast.If, ast.Try, ast.With, ast.ClassDef)) or (
                 hasattr(ast, "TryStar") and isinstance(node, getattr(ast, "TryStar"))):
             for attr in ("body", "orelse", "finalbody"):
-                yield from _statements(getattr(node, attr, None) or [])
+                yield from _statements(getattr(node, attr, None) or [], inside)
             for handler in getattr(node, "handlers", None) or []:
-                yield from _statements(handler.body)
+                yield from _statements(handler.body, inside)
 
 
-def _pairs(target: ast.AST, value: Any) -> Iterable[Tuple[str, Any]]:
-    """(name, value) for a plain name, or for each name of a tuple target
-    unpacked from a literal of the same length."""
-    if isinstance(target, ast.Name):
-        yield target.id, value
+def _named(target: ast.AST) -> Tuple[str, bool]:
+    """(label, whether it names a credential) for what a value is given to: a
+    name, an attribute, or an entry (HUB["password"], where either name can
+    say so)."""
+    if isinstance(target, ast.Subscript):
+        label, secret = _named(target.value)
+        key = target.slice.value if isinstance(target.slice, ast.Constant) else ""
+        if isinstance(key, str) and is_credential_name(key):
+            return key, True
+        return label, secret
+    label = getattr(target, "attr", None) or getattr(target, "id", None) or "a setting"
+    return label, is_credential_name(label)
+
+
+def _pairs(target: ast.AST, value: Any) -> Iterable[Tuple[ast.AST, Any]]:
+    """(target, value) for one name, attribute or entry, or for each of a
+    tuple target unpacked from a literal of the same length."""
+    if isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
+        yield target, value
     elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (tuple, list)) \
             and len(target.elts) == len(value):
         for elt, item in zip(target.elts, value):
             yield from _pairs(elt, item)
 
 
-def _node_pairs(target: ast.AST, node: ast.AST) -> Iterable[Tuple[str, ast.AST]]:
+def _node_pairs(target: ast.AST, node: ast.AST) -> Iterable[Tuple[ast.AST, ast.AST]]:
     """As _pairs, for a value that is not a literal."""
-    if isinstance(target, ast.Name):
-        yield target.id, node
+    if isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
+        yield target, node
     elif isinstance(target, (ast.Tuple, ast.List)):
         items = node.elts if isinstance(node, (ast.Tuple, ast.List)) \
             and len(node.elts) == len(target.elts) else [node] * len(target.elts)
@@ -172,8 +200,15 @@ _TEXT_CALLS = frozenset({"str", "bytes", "bytearray", "b64decode", "b64encode",
                          "urlsafe_b64decode", "standard_b64decode", "unhexlify", "fromhex",
                          "quote", "quote_plus", "unquote", "unquote_plus"})
 # Calls whose second argument is used when there is nothing to find.
-_WITH_DEFAULT = frozenset({"get", "getenv", "pop"})
+_WITH_DEFAULT = frozenset({"get", "getenv", "pop", "setdefault"})
 _PLACE = re.compile(r"/|~/|\.\.?/|[a-z][a-z0-9+.\-]*://|(?:bearer|basic)\s*$", re.I)
+
+
+def _joins_text(node: ast.AST) -> bool:
+    """"-".join(...), and not os.path.join(...)."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+        and node.func.attr == "join" and len(node.args) == 1 and not node.keywords \
+        and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
 
 
 def _constants(node: Optional[ast.AST]) -> Iterable[str]:
@@ -184,8 +219,9 @@ def _constants(node: Optional[ast.AST]) -> Iterable[str]:
     taking them would blank those words everywhere."""
     parts: Iterable[Optional[ast.AST]] = ()
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, str) and not _PLACE.match(node.value):
-            yield node.value.strip()
+        text = _bytes_text(node.value) if isinstance(node.value, bytes) else node.value
+        if isinstance(text, str) and not _PLACE.match(text):
+            yield text.strip()
     elif isinstance(node, ast.BinOp):
         parts = (node.left, node.right)
     elif isinstance(node, (ast.BoolOp, ast.JoinedStr, ast.Dict)):
@@ -206,13 +242,15 @@ def _constants(node: Optional[ast.AST]) -> Iterable[str]:
             parts = [*node.args[1:], *(k.value for k in node.keywords if k.arg == "default")]
         elif called == "dict":
             parts = [k.value for k in node.keywords]
+        elif _joins_text(node):
+            parts = node.args
     for part in parts:
         yield from _constants(part)
 
 
-def _joined(node: ast.AST, literals: Dict[str, Any]) -> Any:
+def _joined(node: ast.AST, literals: MutableMapping) -> Any:
     """The value of a literal, an earlier name, or text put together from
-    those with + or an f-string. Raises ValueError for anything else."""
+    those with +, join() or an f-string. Raises ValueError for anything else."""
     if isinstance(node, ast.Name) and node.id in literals:
         return literals[node.id]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -228,78 +266,135 @@ def _joined(node: ast.AST, literals: Dict[str, Any]) -> Any:
                 part = part.value
             parts.append(str(_joined(part, literals)))
         return "".join(parts)
+    if _joins_text(node) and isinstance(node.args[0], (ast.List, ast.Tuple)):
+        return node.func.value.value.join(
+            [_joined(item, literals) for item in node.args[0].elts])
     return ast.literal_eval(node)
 
 
-def _worked_out(node: ast.AST, name: str, secret: bool, literals: Dict[str, Any],
-                found: Dict[str, str], unread: Set[str]) -> None:
-    """Collect what can be known of a value that is not a plain literal:
-    `found` gets the text constants under a credential name, and `unread` the
-    name of a credential setting whose real value is only known when the file
-    runs."""
+class _Reading:
+    """What one reading of the file found: `found` maps each value to its
+    setting's name. The other three hold names only: of the settings that gave
+    a value, of those worked out when the file runs, so not known in full, and
+    of those with a value too short to blank."""
+
+    def __init__(self) -> None:
+        self.found: Dict[str, str] = {}
+        self.read: Set[str] = set()
+        self.unread: Set[str] = set()
+        self.short: Set[str] = set()
+
+    def keep(self, leaves: Iterable[Tuple[str, str]]) -> None:
+        for text, label in leaves:
+            if len(text) >= MIN_SECRET_LENGTH:
+                self.found[text] = label
+                self.read.add(label)
+            elif text:
+                self.short.add(label)
+
+    def counts(self) -> Tuple[int, int]:
+        """(settings read, settings skipped)."""
+        read = self.read - self.unread
+        return len(read), len((self.unread | self.short) - read)
+
+
+def _worked_out(node: ast.AST, name: str, secret: bool, literals: MutableMapping,
+                reading: _Reading) -> None:
+    """Collect what can be known of a value that is not a plain literal: the
+    text constants under a credential name, and the name of a credential
+    setting whose real value is only known when the file runs."""
     if isinstance(node, ast.Dict):
         for key, item in zip(node.keys, node.values):
             inner = key.value if isinstance(key, ast.Constant) else ""
-            _worked_out(item, name, secret or is_credential_name(str(inner)), literals,
-                        found, unread)
+            _worked_out(item, name, secret or is_credential_name(str(inner)), literals, reading)
         return
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         for item in node.elts:
-            _worked_out(item, name, secret, literals, found, unread)
+            _worked_out(item, name, secret, literals, reading)
         return
     if isinstance(node, ast.Call) and not secret:
         for keyword in node.keywords:
             # key= says which entry to look up, or how to sort.
             _worked_out(keyword.value, name,
                         keyword.arg != "key" and is_credential_name(keyword.arg or ""), literals,
-                        found, unread)
+                        reading)
         return
     try:
         leaves = _credential_leaves(_joined(node, literals), secret, name)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         if not secret:
             return
-        unread.add(name)
-        leaves = ((text, name) for text in _constants(node))
-    for text, label in leaves:
-        if len(text) >= MIN_SECRET_LENGTH:
-            found[text] = label
+        reading.unread.add(name)
+        # A piece of the value may be short; that says nothing of the whole.
+        leaves = ((text, name) for text in _constants(node) if len(text) >= MIN_SECRET_LENGTH)
+    reading.keep(leaves)
 
 
-def credential_values_from_source(source: str, unread: Optional[Set[str]] = None) -> Dict[str, str]:
+def _given(node: ast.stmt) -> Tuple[list, Optional[ast.AST]]:
+    """(targets, value) of a statement that gives something a value: X = v,
+    X: str = v, X += v (as X = X + v), D.setdefault("X", v), and the entries of
+    D.update({...}) and D.update(X=v). The value is None for any other statement."""
+    if isinstance(node, ast.Assign):
+        return node.targets, node.value
+    if isinstance(node, ast.AnnAssign):
+        return [node.target], node.value
+    if isinstance(node, ast.AugAssign):
+        return [node.target], ast.BinOp(left=node.target, op=node.op, right=node.value)
+    call = node.value if isinstance(node, ast.Expr) else None
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+        return [], None
+    holder = call.func.value
+    if call.func.attr == "setdefault" and len(call.args) == 2:
+        return [ast.Subscript(value=holder, slice=call.args[0])], call.args[1]
+    if call.func.attr == "update":
+        given = [a for a in call.args if isinstance(a, ast.Dict)]
+        named = [k for k in call.keywords if k.arg]
+        entries = ast.Dict(
+            keys=[*(k for d in given for k in d.keys), *(ast.Constant(k.arg) for k in named)],
+            values=[*(v for d in given for v in d.values), *(k.value for k in named)])
+        if entries.keys:
+            # An entry of the holder, not the holder: the rest of it stands.
+            return [ast.Subscript(value=holder, slice=ast.Constant(None))], entries
+    return [], None
+
+
+def credential_values_from_source(source: str) -> Dict[str, str]:
     """Map secret value -> setting name for the credential settings in a
-    Python source file, at the top level or inside if, try and with blocks,
-    tuple unpacking included; a name assigned from an earlier name
+    Python source file (see read_source)."""
+    return read_source(source).found
+
+
+def read_source(source: str) -> _Reading:
+    """Read the credential settings of a Python source file without running
+    it, at the top level or inside if, try and with blocks and classes, tuple
+    unpacking included; a name assigned from an earlier name
     (``UNIFI_PASSWORD = SMLIGHT_PASSWORD``) is followed. A value nested under
     a credential key counts even when the setting's own name does not
-    (CAMERA_LOGINS). `unread` collects the names of credential settings whose
-    value is worked out when the file runs, so cannot be known here."""
+    (CAMERA_LOGINS)."""
     tree = ast.parse(source)
-    unread = set() if unread is None else unread
     literals: Dict[str, Any] = {}
-    found: Dict[str, str] = {}
-    for node in _statements(tree.body):
-        if isinstance(node, ast.Assign):
-            targets, value_node = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value_node = [node.target], node.value
-        else:
+    reading = _Reading()
+    for node, names in _statements(tree.body, literals):
+        targets, value_node = _given(node)
+        if value_node is None:
             continue
         try:
-            value = _joined(value_node, literals)
+            value = _joined(value_node, names)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             for target in targets:
-                for name, item in _node_pairs(target, value_node):
-                    literals.pop(name, None)
-                    _worked_out(item, name, is_credential_name(name), literals, found, unread)
+                for part, item in _node_pairs(target, value_node):
+                    if isinstance(part, ast.Name):
+                        names.pop(part.id, None)
+                    label, secret = _named(part)
+                    _worked_out(item, label, secret, names, reading)
             continue
         for target in targets:
-            for name, item in _pairs(target, value):
-                literals[name] = item
-                for text, label in _credential_leaves(item, is_credential_name(name), name):
-                    if len(text) >= MIN_SECRET_LENGTH:
-                        found[text] = label
-    return found
+            for part, item in _pairs(target, value):
+                if isinstance(part, ast.Name):
+                    names[part.id] = item
+                label, secret = _named(part)
+                reading.keep(_credential_leaves(item, secret, label))
+    return reading
 
 
 def _iws_values(text: str) -> Dict[str, str]:
@@ -315,13 +410,19 @@ def _iws_values(text: str) -> Dict[str, str]:
 @lru_cache(maxsize=2048)
 def _spellings(secret: str) -> Tuple[str, ...]:
     """The ways one value is written in output: as it is, in a web address
-    (%2B, or "+" for a space), in JSON text, and in Python's repr."""
+    (%2B, or "+" for a space), in JSON text, in Python's repr, and in base64,
+    in either alphabet and with its "=" or without."""
     in_address = [quote(secret, safe=""), quote(secret), quote_plus(secret)]
     in_json = json.dumps(secret)[1:-1]
     forms = [secret, *in_address,
              *(re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), f) for f in in_address),
              in_json, json.dumps(in_json)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1],
              repr(secret)[1:-1]]
+    for coded in (base64.b64encode(secret.encode()), base64.urlsafe_b64encode(secret.encode())):
+        padded = coded.decode("ascii")
+        in_address = quote(padded, safe="")
+        forms += [padded, padded.rstrip("="), in_address,
+                  re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), in_address)]
     return tuple(dict.fromkeys(forms))
 
 
@@ -333,6 +434,14 @@ def _spelt(known: Tuple[Tuple[str, str], ...]) -> Tuple[Tuple[str, str], ...]:
     forms.update(known)
     return tuple((form, f"[redacted {forms[form]}]")
                  for form in sorted(forms, key=len, reverse=True))
+
+
+@lru_cache(maxsize=8)
+def _numbers(known: Tuple[Tuple[str, str], ...]) -> Dict[int, str]:
+    """The known values that are numbers, as numbers: 73519024.0 finds one as
+    73519024 does, and so does a PIN that lost its leading nought."""
+    return {int(secret): label for secret, label in known
+            if re.fullmatch(r"-?0*[1-9][0-9]{5,4000}|-[1-9][0-9]{4}", secret)}
 
 
 def _blank(text: str, spelt: Tuple[Tuple[str, str], ...]) -> str:
@@ -358,14 +467,16 @@ class SecretRedactor:
             iws_secrets_path: Indigo's Preferences/secrets.json. Absent = none.
             extra_values:     Callable returning {setting name: value}; only
                               credential-named settings are used.
-            logger:           Told once, by name only, of credential settings
-                              whose value could not be read.
+            logger:           Told how many credential settings were read and
+                              how many skipped, when that changes, and once,
+                              by name only, of those worked out when it runs.
         """
         self._secrets_py_path  = secrets_py_path
         self._iws_secrets_path = iws_secrets_path
         self._extra_values     = extra_values
         self._logger           = logger
         self._told: Set[str]   = set()
+        self._counted: Optional[Tuple[int, int]] = None
         self._lock             = threading.Lock()
         self._cache: Dict[str, Tuple[Tuple[float, int], Dict[str, str]]] = {}
 
@@ -384,16 +495,22 @@ class SecretRedactor:
         return values
 
     def _secrets_file(self, source: str) -> Dict[str, str]:
-        unread: Set[str] = set()
-        values = credential_values_from_source(source, unread)
-        new = sorted(unread - self._told)
+        reading = read_source(source)
+        counts = reading.counts()
+        if counts != self._counted and self._logger is not None:
+            self._counted = counts
+            self._logger.info(
+                f"IndigoSecrets.py: {counts[0]} credential setting{'' if counts[0] == 1 else 's'} "
+                f"read, to be blanked in replies and logs, and {counts[1]} skipped (worked out "
+                f"when the file runs, or shorter than {MIN_SECRET_LENGTH} characters)")
+        new = sorted(reading.unread - self._told)
         if new and self._logger is not None:
             self._told.update(new)
             self._logger.warning(
                 f"IndigoSecrets.py works out {', '.join(new)} when it runs, so Claude Bridge "
                 f"cannot tell what to blank for {'it' if len(new) == 1 else 'them'} in replies "
                 f"and logs. A plain quoted value there would be hidden.")
-        return values
+        return reading.found
 
     def load(self) -> Dict[str, str]:
         """Return {secret value: label}. Raises if a source that exists
@@ -427,17 +544,25 @@ class SecretRedactor:
             return text
         return _blank(text, _spelt(tuple(values.items())))
 
+    @staticmethod
+    def redact_number(number: Any, values: Dict[str, str]) -> Any:
+        """A number, or its marker when it is itself a known value (a PIN held
+        as one)."""
+        numbers = _numbers(tuple(values.items()))
+        return f"[redacted {numbers[number]}]" if number in numbers else number
+
     @classmethod
     def redact_obj(cls, obj: Any, values: Dict[str, str]) -> Any:
         """Redact every string inside a JSON-shaped object, keys included, and
         a number that is itself a known value (a PIN held as one)."""
-        spelt = _spelt(tuple(values.items()))    # once for the whole reply
+        known = tuple(values.items())            # once for the whole reply
+        spelt, numbers = _spelt(known), _numbers(known)
 
         def redact(item: Any) -> Any:
             if isinstance(item, str):
                 return _blank(item, spelt)
-            if isinstance(item, int) and not isinstance(item, bool):
-                return f"[redacted {values[str(item)]}]" if str(item) in values else item
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                return f"[redacted {numbers[item]}]" if item in numbers else item
             # By behaviour, not type: indigo.Dict and indigo.List are not dict
             # or list subclasses, and a reply can still hold one.
             mapping = as_mapping(item)

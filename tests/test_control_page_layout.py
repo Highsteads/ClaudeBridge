@@ -20,6 +20,7 @@ from mcp_server.common.control_page import (
 )
 from mcp_server.tools.extended_tools.extended_tools_handler import ExtendedToolsHandler
 
+from conftest import FakeIndigoDict
 from test_dispatch import _LOGGER
 
 
@@ -319,6 +320,24 @@ def test_get_control_page_degrades_without_the_raw_api(monkeypatch):
     assert page["name"] == "Test page"
     assert page["elements"] == []
     assert "rawServerRequest" in page["elements_note"]
+
+
+@pytest.mark.parametrize("raw, note", [({"Name": "x"}, True), ({"PageElemList": []}, False)])
+def test_a_page_whose_elements_were_not_listed_is_not_called_empty(monkeypatch, raw, note):
+    ind = _fake_pages(monkeypatch)
+    for reply in (raw, FakeIndigoDict(raw)):
+        monkeypatch.setattr(ind, "rawServerRequest", lambda *a, **k: reply, raising=False)
+        page = _handler().get_control_page(1735784515)["control_page"]
+        assert page["elements"] == []
+        assert ("listed no elements" in page.get("elements_note", "")) is note
+
+
+def test_a_page_the_server_gives_no_answer_for_says_so(monkeypatch):
+    ind = _fake_pages(monkeypatch)
+    monkeypatch.setattr(ind, "rawServerRequest", lambda *a, **k: None, raising=False)
+    result = _handler().get_control_page(1735784515)
+    assert result["success"] is True and result["control_page"]["elements"] == []
+    assert "listed no elements" in result["control_page"]["elements_note"]
 
 
 def test_get_control_page_survives_a_failing_raw_call(monkeypatch):

@@ -15,7 +15,7 @@ going off comes from common/security_picture.py and from nowhere else.
 import logging
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import indigo
@@ -31,7 +31,8 @@ from ..energy_tools.energy_tools_handler import SIGEN_PLUGIN_ID
 from ...common.battery import LOW_BATTERY_RULE_ENABLED, ZERO_NOTE, battery_pct, battery_sweep
 from ...common import device_roles
 from ...common.device_errors import brief, could_not_read, errors_among
-from ...common.device_props import redact_states
+from ...common.device_props import redact_states, shown_variable_value
+from ...common.walk import having, note_counts, note_unreadable, walk
 from ...common.security_picture import (alarm_sentences, matters, names_text, not_known_sentence,
                                         security_in_words, security_picture)
 
@@ -103,24 +104,19 @@ def _words(name: str) -> set:
     return set(re.findall(r"[a-z]+", split.lower()))
 
 
-def _every(collection) -> List[Any]:
-    """The objects of an Indigo collection, whichever way it iterates (Indigo
-    hands out the objects; indexing takes either)."""
-    return [collection[item] for item in collection]
-
-
 def _clip(text: Any, size: int = 60) -> str:
     text = str(text)
     return text if len(text) <= size else text[:size - 1] + "…"
 
 
-def _short(entries: List[Dict[str, Any]], name: str, cut: Dict[str, str],
-           where: str, cap: int = SUMMARY_CAP) -> List[Dict[str, Any]]:
+def _short(entries: List[Any], name: str, cut: Dict[str, str],
+           where: str, cap: int = SUMMARY_CAP) -> List[Any]:
     """The first `cap` entries. A list that was cut says so in `cut`, with how
     many there are and the call that gives the rest."""
     if len(entries) > cap:
         cut[name] = f"{cap} of {len(entries)} shown; {where} gives them all"
-    return [{k: _clip(v, 60 if k == "name" else 40) if isinstance(v, str) else v
+    return [_clip(e) if isinstance(e, str) else
+            {k: _clip(v, 60 if k == "name" else 40) if isinstance(v, str) else v
              for k, v in e.items()}
             for e in entries[:cap]]
 
@@ -273,9 +269,33 @@ class HomeStatusHandler(BaseToolHandler):
         self,
         data_provider: "IndigoDataProvider",
         logger: Optional[logging.Logger] = None,
+        plugins: Optional[Callable[[], Dict[str, Any]]] = None,
     ):
+        """plugins: list_plugins, which works out what is enabled and not running."""
         super().__init__(tool_name="home_status", logger=logger)
         self.data_provider = data_provider
+        self._plugins = plugins
+
+    def _every(self, collection, noun: str, *attributes: str):
+        """Every object of a collection that these can be read from."""
+        return walk(collection, having(*attributes), noun, self.logger)
+
+    def _devices(self):
+        return self._every(indigo.devices, "device", "id", "name", "enabled", "pluginId")
+
+    def _plugins_down(self) -> Tuple[Optional[List[str]], List[str]]:
+        """(plugins enabled and not running, plugins that could not be judged),
+        from one look at the plugin folders. (None, []) when that look failed."""
+        if self._plugins is None:
+            return [], []
+        try:
+            reply = self._plugins()
+        except Exception as exc:
+            self.logger.debug(f"home_status: plugins could not be listed: {exc}")
+            return None, []
+        if not reply.get("success"):
+            return None, []
+        return list(reply.get("not_running") or []), list(reply.get("running_not_known") or [])
 
     # ────────────────────────────────────────────────────────────────────────
     # home_status — full snapshot
@@ -299,9 +319,10 @@ class HomeStatusHandler(BaseToolHandler):
                 "switches":  [],
                 "heating":   [],
                 "energy":    [],
+                "door_openers": [],
                 "other":     [],
             }
-            all_devices  = _every(indigo.devices)
+            all_devices  = self._devices()
             enabled_devs = [d for d in all_devices if d.enabled]
             lights_on    = []
             switches_on  = 0
@@ -315,7 +336,9 @@ class HomeStatusHandler(BaseToolHandler):
                 # was never a light.
                 cls = type(dev).__name__
                 pid = dev.pluginId.lower()
-                if device_roles.is_light(dev) and not (
+                if device_roles.is_door_opener(dev):
+                    groups["door_openers"].append(dev)      # its on or off is a door
+                elif device_roles.is_light(dev) and not (
                         cls == "RelayDevice" and device_roles.only_feeds_a_light(dev, dimmers)):
                     groups["lights"].append(dev)
                     if device_roles.on_state(dev):
@@ -329,8 +352,7 @@ class HomeStatusHandler(BaseToolHandler):
                 elif cls == "RelayDevice":
                     groups["switches"].append(dev)
                     switches_on += bool(device_roles.on_state(dev)
-                                        and not device_roles.is_lock(dev)
-                                        and not device_roles.is_door_opener(dev))
+                                        and not device_roles.is_lock(dev))
                 else:
                     groups["other"].append(dev)
 
@@ -345,8 +367,10 @@ class HomeStatusHandler(BaseToolHandler):
             zero_batt = [{"id": dev.id, "name": dev.name} for dev in sweep["zero"]]
 
             # ── Key variables ─────────────────────────────────────────────
-            key_vars = sorted(({"id": v.id, "name": v.name, "value": v.value}
-                               for v in _every(indigo.variables)
+            variables = self._every(indigo.variables, "variable", "id", "name", "value")
+            key_vars = sorted(({"id": v.id, "name": v.name,
+                                "value": shown_variable_value(v.name, v.value)}
+                               for v in variables
                                if _words(v.name) & _KEY_VARIABLE_WORDS),
                               key=lambda x: x["name"].lower())
 
@@ -357,10 +381,9 @@ class HomeStatusHandler(BaseToolHandler):
             full_view = "home_status section='security'"
 
             # ── Automation summary ────────────────────────────────────────
-            enabled_triggers  = sum(1 for t in indigo.triggers
-                                    if indigo.triggers[t].enabled)
-            enabled_schedules = sum(1 for s in indigo.schedules
-                                    if indigo.schedules[s].enabled)
+            triggers  = self._every(indigo.triggers, "trigger", "enabled")
+            schedules = self._every(indigo.schedules, "schedule", "enabled")
+            groups_   = walk(indigo.actionGroups, None, "action group", self.logger)
 
             alerts: Dict[str, Any] = {
                 "alarms_going_off":        _short(picture["active_alerts"], "alarms_going_off",
@@ -377,7 +400,16 @@ class HomeStatusHandler(BaseToolHandler):
                                                   "audit check='low_battery'"),
                 "low_battery_rule":        LOW_BATTERY_RULE_ENABLED,
             }
-            energy = self._energy_in_brief(self._sigen_snapshot())
+            down, not_judged = self._plugins_down()
+            if down is None:
+                alerts["plugins_note"] = "Whether every plugin is running could not be read."
+            else:
+                alerts["plugins_not_running"] = _short(down, "plugins_not_running", cut,
+                                                       "list_plugins")
+                if not_judged:
+                    alerts["plugins_not_judged"] = _short(not_judged, "plugins_not_judged", cut,
+                                                          "list_plugins")
+            energy = self._energy_in_brief(self._sigen_snapshot(all_devices))
             if energy.get("not_live"):
                 alerts["energy_figures"] = energy["not_live"]
 
@@ -406,13 +438,15 @@ class HomeStatusHandler(BaseToolHandler):
                 "key_variables_total": len(key_vars),
                 "energy":  energy,
                 "automation": {
-                    "enabled_triggers":  enabled_triggers,
-                    "enabled_schedules": enabled_schedules,
-                    "total_triggers":    len(list(indigo.triggers)),
-                    "total_schedules":   len(list(indigo.schedules)),
-                    "total_action_groups": len(list(indigo.actionGroups)),
+                    "enabled_triggers":  sum(1 for t in triggers if t.enabled),
+                    "enabled_schedules": sum(1 for s in schedules if s.enabled),
+                    "total_triggers":    len(triggers) + triggers.unreadable,
+                    "total_schedules":   len(schedules) + schedules.unreadable,
+                    "total_action_groups": len(groups_) + groups_.unreadable,
                 },
             }
+            note_counts(result, devices=all_devices, variables=variables, triggers=triggers,
+                        schedules=schedules, action_groups=groups_)
             if switches_on:
                 result["switches_on_total"] = switches_on
                 result["switches_note"] = (
@@ -472,17 +506,20 @@ class HomeStatusHandler(BaseToolHandler):
             # section that iterates devices (alerts, heating, security, devices).
             # Iterating the live indigo.devices collection separately per
             # section meant several full passes over the whole estate per call.
-            all_devices  = _every(indigo.devices)
+            all_devices  = self._devices()
             enabled_devs = [d for d in all_devices if d.enabled]
             picture = security_picture(all_devices) if {"alerts", "security"} & set(active) else {}
-            snap    = self._sigen_snapshot() if {"alerts", "energy"} & set(active) else {}
+            snap    = self._sigen_snapshot(all_devices) if {"alerts", "energy"} & set(active) else {}
+
+            read: Dict[str, Any] = {"devices": all_devices}     # what the sections read
 
             ts    = datetime.now().strftime("%A %-d %B %Y, %H:%M")
             lines: List[str] = [f"# Home Status Report\n*{ts}*\n"]
 
             # ── Alerts section ─────────────────────────────────────────────
             if "alerts" in active:
-                lines += ["## Alerts", *self._alert_lines(enabled_devs, picture, snap), ""]
+                lines += ["## Alerts", *self._alert_lines(enabled_devs, picture, snap,
+                                                          all_devices.unreadable), ""]
 
             # ── Energy section ─────────────────────────────────────────────
             if "energy" in active:
@@ -507,25 +544,28 @@ class HomeStatusHandler(BaseToolHandler):
                     f"{enabled} enabled"
                     + (f", {disabled} disabled." if disabled else ".")
                 )
+                if all_devices.unreadable:
+                    lines.append(f"{_count(all_devices.unreadable, 'more device')} could not "
+                                 f"be read.")
                 lines.append("")
 
             # ── Automation section ─────────────────────────────────────────
             if "automation" in active:
-                enabled_trigs  = sum(
-                    1 for t in indigo.triggers if indigo.triggers[t].enabled
-                )
-                enabled_scheds = sum(
-                    1 for s in indigo.schedules if indigo.schedules[s].enabled
-                )
-                total_trigs    = len(list(indigo.triggers))
-                total_scheds   = len(list(indigo.schedules))
-                total_ags      = len(list(indigo.actionGroups))
+                triggers  = self._every(indigo.triggers, "trigger", "enabled")
+                schedules = self._every(indigo.schedules, "schedule", "enabled")
+                total_ags = len(walk(indigo.actionGroups))
+                read.update(triggers=triggers, schedules=schedules)
                 lines.append("## Automation")
                 lines.append(
-                    f"Running **{enabled_trigs} of {total_trigs} triggers**, "
-                    f"**{enabled_scheds} of {total_scheds} schedules**, "
-                    f"and **{total_ags} action groups**."
+                    f"Running **{sum(1 for t in triggers if t.enabled)} of {len(triggers)} "
+                    f"triggers**, **{sum(1 for s in schedules if s.enabled)} of "
+                    f"{len(schedules)} schedules**, and **{total_ags} action groups**."
                 )
+                missed = triggers.unreadable + schedules.unreadable
+                if missed:
+                    lines.append(f"{_count(missed, 'trigger or schedule', 'triggers or schedules')}"
+                                 f" could not be read and {'is' if missed == 1 else 'are'} "
+                                 f"not counted.")
                 lines.append("")
 
             report = "\n".join(lines)
@@ -540,6 +580,8 @@ class HomeStatusHandler(BaseToolHandler):
             }
             if " more" not in report:
                 del result["full_lists"]
+            # Beside the prose too: what says so there is never cached.
+            note_counts(result, **read)
             self.log_tool_outcome("home_status_report", True,
                                   f"Report generated ({', '.join(active)})")
             return result
@@ -548,7 +590,7 @@ class HomeStatusHandler(BaseToolHandler):
 
     # ── The report's sentences ───────────────────────────────────────────────
 
-    def _alert_lines(self, enabled_devs, picture, snap) -> List[str]:
+    def _alert_lines(self, enabled_devs, picture, snap, unreadable: int = 0) -> List[str]:
         """Alarms first, then what could not be read, errors and batteries. The
         all-clear says only what was looked at."""
         in_error, unread_errors = errors_among(enabled_devs)
@@ -575,6 +617,16 @@ class HomeStatusHandler(BaseToolHandler):
             zero = [dev.name for dev in sweep["zero"]]
             lines.append(f"**{_count(len(zero), 'device reports', 'devices report')} a battery "
                          f"of 0%** ({ZERO_NOTE}): {names_text(zero, REPORT_CAP)}.")
+        if unreadable:
+            lines.append(f"**{_count(unreadable, 'device')} could not be read** at all, so "
+                         f"nothing here covers {'it' if unreadable == 1 else 'them'}.")
+        down, not_judged = self._plugins_down()
+        if down:
+            lines.append(f"**{_count(len(down), 'plugin is', 'plugins are')} switched on but not "
+                         f"running**: {names_text(down, REPORT_CAP)}.")
+        if down is None or not_judged:
+            lines.append("Whether every plugin is running could not be read"
+                         + (f": {names_text(not_judged, REPORT_CAP)}" if not_judged else "") + ".")
         for devs, what in ((unread_errors, "errors"), (sweep["unusable"], "a low battery")):
             if devs:
                 lines.append(f"**{_count(len(devs), 'device')} could not be checked** for {what}: "
@@ -712,7 +764,9 @@ class HomeStatusHandler(BaseToolHandler):
         """Return SigenEnergyManager device states as an energy snapshot."""
         self.log_incoming_request("energy_status", {})
         try:
-            snap = self._sigen_snapshot()
+            devices   = self._devices()
+            variables = self._every(indigo.variables, "variable", "id", "name", "value")
+            snap = self._sigen_snapshot(devices, variables)
             result: Dict[str, Any] = {"success": True}
             for name, section in snap.items():
                 if name == "variables":
@@ -731,18 +785,19 @@ class HomeStatusHandler(BaseToolHandler):
                                   "Sigenergy Energy Manager plugin's inverter, battery and "
                                   "manager devices; for any other meter use get_device_by_id "
                                   "or device_history.")
+            note_counts(result, devices=devices, variables=variables)
             self.log_tool_outcome("energy_status", True, "Energy snapshot complete")
             return result
         except Exception as exc:
             return self.handle_exception(exc, "energy_status")
 
-    def _sigen_snapshot(self) -> Dict[str, Any]:
+    def _sigen_snapshot(self, devices=None, variables=None) -> Dict[str, Any]:
         """SigenEnergyManager's enabled devices by section name, each with its
         states, error and last change. Empty in a house without them: then the
         energy-sounding variables are left out too, since nothing says what
         they mean."""
         snap: Dict[str, Any] = {}
-        for dev in _every(indigo.devices):
+        for dev in self._devices() if devices is None else devices:
             if not dev.enabled or getattr(dev, "deviceTypeId", "") not in _SIGEN_SECTIONS \
                     or getattr(dev, "pluginId", "") != SIGEN_PLUGIN_ID:
                 continue
@@ -758,7 +813,9 @@ class HomeStatusHandler(BaseToolHandler):
                 section["error"] = device_roles.error_text(dev)
             snap[_SIGEN_SECTIONS[dev.deviceTypeId]] = section
         if snap:
-            energy_vars = {v.name: v.value for v in _every(indigo.variables)
+            if variables is None:
+                variables = self._every(indigo.variables, "variable", "id", "name", "value")
+            energy_vars = {v.name: shown_variable_value(v.name, v.value) for v in variables
                            if _words(v.name) & _ENERGY_VARIABLE_WORDS}
             if energy_vars:
                 snap["variables"] = energy_vars
@@ -790,7 +847,8 @@ class HomeStatusHandler(BaseToolHandler):
         whether it is heating or cooling (null where it cannot be told)."""
         self.log_incoming_request("heating_status", {})
         try:
-            zones = [_zone(dev) for dev in _thermostats(_every(indigo.devices))]
+            devices = self._devices()
+            zones = [_zone(dev) for dev in _thermostats(devices)]
             zones.sort(key=lambda x: x["name"].lower())
             result = {
                 "success": True,
@@ -800,13 +858,14 @@ class HomeStatusHandler(BaseToolHandler):
                 "not_judged_count": sum(1 for z in zones if z["heating"] is None),
                 "zones":   zones,
             }
+            note_unreadable(result, devices.unreadable, "device")
             guessed = sum(1 for z in zones if z.get("heating_from_setpoint"))
             if guessed:
                 result["heating_note"] = (
                     f"{guessed} of the {len(zones)} do not say whether they call for heat "
                     f"(heating_from_setpoint). Those are taken as heating where the set point is "
                     f"above the room, which is likely and not certain.")
-            disabled = _disabled_thermostats(_every(indigo.devices))
+            disabled = _disabled_thermostats(devices)
             if disabled:
                 result["disabled"] = disabled
             self.log_tool_outcome("heating_status", True, f"{len(zones)} zones")
@@ -823,7 +882,8 @@ class HomeStatusHandler(BaseToolHandler):
         and in words, with how many of each kind were looked at."""
         self.log_incoming_request("security_status", {})
         try:
-            snap = security_picture(_every(indigo.devices))
+            devices = self._devices()
+            snap = security_picture(devices)
             cut: Dict[str, str] = {}
             result = {
                 "success": True,
@@ -835,6 +895,7 @@ class HomeStatusHandler(BaseToolHandler):
             }
             if cut:
                 result["cut_lists"] = cut
+            note_unreadable(result, devices.unreadable, "device")
             self.log_tool_outcome("security_status", True,
                                   f"{len(snap['open_contacts'])} open contacts, "
                                   f"{len(snap['unlocked_locks'])} unlocked")

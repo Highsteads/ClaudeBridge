@@ -10,6 +10,7 @@
 from typing import Any, Dict
 
 from ..common.exec_lock import MAX_WAIT_SECONDS
+from ..common.outcome import succeeded
 from ..registry import tool
 from ._schema import boolean, coerce_bool, id_or_name, number, refuse, string
 
@@ -106,7 +107,7 @@ def plugin_check(ctx, plugin_name, checks=None):
         except Exception as exc:                 # one check must not sink the rest
             outcome = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
         results[check] = outcome
-        if not isinstance(outcome, dict) or outcome.get("success") is False:
+        if not isinstance(outcome, dict) or not succeeded(outcome):
             failed.append(check)
     reply = {"success": len(failed) < len(results),
              "plugin_name": plugin_name, "checks": results}

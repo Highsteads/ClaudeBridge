@@ -2,8 +2,8 @@
 TTL cache for read-only MCP tool results.
 
 When Claude is iterating on a problem it often calls the same read tool many
-times in quick succession (``list_devices``, ``audit``,
-``home_status``, etc.). Caching those results for a short TTL — keyed by
+times in quick succession (``list_devices``, ``get_device_by_id``,
+``search_entities``, etc.). Caching those results for a short TTL — keyed by
 (tool_name, arguments) — saves Indigo round-trips without making the data
 meaningfully stale.
 
@@ -34,7 +34,11 @@ from typing import Any, Callable, Dict, Optional, Tuple
 # the whole TTL.
 #
 #   cacheable=True, reads={...}   a read tool whose answer may be cached; reads
-#                                 names the buckets that answer depends on
+#                                 names the buckets that answer depends on. An
+#                                 answer that shows anything Indigo sends no
+#                                 change for (folders, triggers, schedules,
+#                                 scripts) is not cached: it could be wrong for
+#                                 the whole TTL with nothing to say so
 #   invalidates={...}             a mutating tool drops every cached answer whose
 #                                 reads meet these buckets; {"*"} drops them all
 #
@@ -87,9 +91,15 @@ class ToolCache:
         self,
         default_ttl: int = DEFAULT_TTL,
         logger: Optional[logging.Logger] = None,
+        folder_names: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.default_ttl = max(0, min(int(default_ttl), self.MAX_TTL))
         self.logger      = logger or logging.getLogger("Plugin")
+
+        # {device folder id: name} as Indigo has it now. Indigo sends no change
+        # for a renamed folder, and an answer about devices may turn on one, so
+        # the names are part of what such an answer was worked out under.
+        self._folder_names = folder_names
 
         # key = (tool_name, args_json) → (expires_at, result_str)
         self._store: Dict[Tuple[str, str], Tuple[float, Any]] = {}
@@ -144,6 +154,13 @@ class ToolCache:
             return ()
         return tuple(sorted((d, self._domain_gen.get(d, 0)) for d in domains))
 
+    def _folders_now(self, tool_name: str) -> Any:
+        """The folder names an answer about devices depends on, else None. Not
+        called with _lock held: it reads Indigo."""
+        if self._folder_names is None or "device" not in _registry().reads_of(tool_name):
+            return None
+        return self._folder_names()
+
     def note_external_change(self, domain: str) -> None:
         """Record that the real world changed under us.
 
@@ -174,9 +191,11 @@ class ToolCache:
         cache_ok: Optional[Callable[[Any], bool]] = None,
     ) -> Tuple[Any, bool]:
         """
-        Return ``(value, cache_hit)``. If the tool is not cacheable or the
-        client requested ``Cache-Control: no-cache``, ``compute()`` runs and
-        the result is *not* stored.
+        Return ``(value, cache_hit)``. If the tool is not cacheable,
+        ``compute()`` runs and the result is *not* stored. When the client
+        requested ``Cache-Control: no-cache``, ``compute()`` runs and its
+        result takes the place of the stored one, so that a later plain read
+        never goes back to an older answer.
 
         ``cache_ok`` is an optional predicate on the computed value: when it
         returns False the value is returned to the caller but NOT stored. The
@@ -184,22 +203,26 @@ class ToolCache:
         return an ``{"error": ...}`` payload instead of raising) is never cached
         and re-served as a "hit" for the full TTL.
         """
-        if no_cache or not self.is_cacheable(tool_name) or self.default_ttl == 0:
+        if not self.is_cacheable(tool_name) or self.default_ttl == 0:
             return compute(), False
 
         key = self.make_key(tool_name, args)
+        # A folder renamed while this is worked out is seen by the next call: the
+        # answer is kept under the names as they were before it.
+        folders_at_start = self._folders_now(tool_name)
 
         with self._lock:
             now = time.monotonic()
             self._sweep_expired_locked(now)
             entry = self._store.get(key)
-            stamp_at_start = self._domain_stamp_locked(tool_name)
-            if entry and entry[0] > now and entry[2] == stamp_at_start:
+            stamp_at_start = (self._domain_stamp_locked(tool_name), folders_at_start)
+            if entry and not no_cache and entry[0] > now and entry[2] == stamp_at_start:
                 self.hits += 1
                 return entry[1], True
             elif entry:
-                # Expired, or a device/variable changed since it was computed.
-                if entry[0] > now:
+                # Expired, a device/variable/folder changed since it was computed, or
+                # the client asked for a fresh one.
+                if entry[0] > now and entry[2] != stamp_at_start:
                     self.stale_drops += 1
                 self._store.pop(key, None)
             gen_at_start = self._generation
@@ -218,7 +241,7 @@ class ToolCache:
                 store_it = False
             # Same reasoning for real-world changes: if a device or variable
             # moved WHILE we were computing, the result is already pre-change.
-            stamp_now = self._domain_stamp_locked(tool_name)
+            stamp_now = (self._domain_stamp_locked(tool_name), folders_at_start)
             if stamp_now != stamp_at_start:
                 store_it = False
             if store_it:

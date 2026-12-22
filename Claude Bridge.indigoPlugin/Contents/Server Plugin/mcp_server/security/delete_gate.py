@@ -34,6 +34,7 @@ adding a special case at the call site.
 from typing import Any, Dict, Optional, Set
 
 from .. import runtime_config
+from ..common.text_safety import short_label
 
 # Which tools are gated is declared on each tool (destructive=True in its
 # @tool decorator, mcp_server/registry.py): delete_device, variable_delete,
@@ -41,7 +42,9 @@ from .. import runtime_config
 # can cascade into their contents, which is strictly worse than one object.
 # One action of a multi-action tool can be gated on its own
 # (destructive_actions): zwave's enter_exclusion removes hardware from the
-# Z-Wave network, and re-including it means pairing it again by hand.
+# Z-Wave network, and re-including it means pairing it again by hand. So can one
+# kind of call to a tool with no actions (destructive_when): clicking that same
+# command, or Edit > Delete, in the Indigo client's menus.
 # DESTRUCTIVE_TOOLS stays importable, derived on access.
 
 
@@ -70,8 +73,8 @@ def unregister_dynamic_destructive(tool_names) -> None:
 
 
 class DeleteArgumentError(ValueError):
-    """An argument the gate reads has the wrong type: the call is refused as
-    invalid params (-32602), never let through or answered with a traceback."""
+    """An argument the gate reads has the wrong type: the call is refused with
+    this text, never let through or answered with a traceback."""
 
 
 def is_gated(tool_name: str, tool_args: Optional[Dict[str, Any]] = None) -> bool:
@@ -151,7 +154,7 @@ def check(tool_name: str, tool_args: Dict[str, Any]) -> None:
         # but the caller DID pass something, so the stale-tool-list advice
         # below would send them round in a circle. Say what is wrong instead.
         reasons.append(
-            f"confirm was the string {raw_confirm!r}; it must be the JSON boolean true "
+            f"confirm was the string '{short_label(raw_confirm)}'; it must be the JSON boolean true "
             f"(confirm: true, not confirm: \"true\")"
         )
     elif not confirmed:

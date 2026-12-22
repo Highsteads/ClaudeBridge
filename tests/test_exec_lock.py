@@ -100,9 +100,9 @@ def test_a_slow_run_hands_back_a_job_and_frees_the_caller(_clean_jobs):
     assert done["stdout"] == "released\n"
     assert "status" not in done
 
-    # Collected once, forgotten: a second collect is a clear error.
-    gone = shell.execute_indigo_python(job_id=job_id, wait_seconds=0)
-    assert gone["success"] is False and job_id in gone["error"]
+    # Collected twice, given twice: two sessions may share one key.
+    assert shell.execute_indigo_python(job_id=job_id, wait_seconds=0) == done
+    assert exec_lock.status()["uncollected"] == []
 
 
 def test_an_unknown_job_id_is_a_clear_error():
@@ -226,7 +226,7 @@ def test_health_is_ok_with_nothing_running(tmp_path):
 # ── The pieces ───────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("given,expected", [
-    (None, 5.0), (3, 3.0), ("2.5", 2.5), (-4, 0.0), (999, 20.0), ("soon", 5.0), (True, 5.0),
+    (None, 3.0), (4, 4.0), ("2.5", 2.5), (-4, 0.0), (999, 20.0), ("soon", 3.0), (True, 3.0),
 ])
 def test_wait_seconds_is_clamped(given, expected):
     assert exec_lock.clamp_wait(given) == expected

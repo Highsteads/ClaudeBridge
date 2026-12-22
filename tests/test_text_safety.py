@@ -220,7 +220,7 @@ def test_half_an_emoji_inside_json_text_is_refused_too(tmp_path):
                         {"plugin_id": "com.example.lamp", "action_type_id": "say",
                          "props": '{"text": "hi \\ud83d"}'},
                         plugin_control_handler=control)
-    assert "half of an emoji" in out["message"] and "'props'" in out["message"]
+    assert "half of an emoji" in out["error"] and "'props'" in out["error"]
     assert control.mock_calls == []
 
 

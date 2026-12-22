@@ -139,7 +139,7 @@ def test_enabled_and_confirmed_reaches_the_handler(tmp_path):
         2, {"name": "delete_automation", "arguments": {"kind": "trigger", "id": 7, "confirm": True}},
         headers={"authorization": "Bearer root"},
     )
-    assert "error" not in resp, resp
+    assert resp["result"]["isError"] is False, resp
     assert called == [{"kind": "trigger", "id": 7}], "confirm must be consumed, not forwarded"
 
 
@@ -155,7 +155,7 @@ def test_confirm_is_declared_on_every_gated_tool():
         assert "confirm" in props, f"{name} would reject its own confirm argument"
         assert props["confirm"]["type"] == "boolean"
         assert "confirm" not in spec.input_schema.get("required", []), \
-            "a missing confirm must reach the gate's explanation, not -32602"
+            "a missing confirm must reach the gate's explanation, not be called missing"
         assert "confirm=true" in spec.description
 
 

@@ -11,7 +11,8 @@ from typing import Any, Callable, Dict, Optional
 
 from .text_safety import whole_text
 
-# Set by the MCP handler: replaces every known secret value in a text. A
+# Set by the MCP handler: replaces every known secret value in a text, or
+# raises when it cannot tell what they are. A
 # failed run's output is redacted whole BEFORE it is cut, because a secret
 # that straddles the cut would lose its end and no longer match the value the
 # dispatcher's redaction looks for.
@@ -21,6 +22,18 @@ _failure_redactor: Optional[Callable[[str], str]] = None
 def set_failure_redactor(redactor: Optional[Callable[[str], str]]) -> None:
     global _failure_redactor
     _failure_redactor = redactor
+
+
+def without_secrets(text: str) -> Optional[str]:
+    """The whole text with every known secret value replaced, for a text that
+    is about to be cut. None when it could not be checked: leave it out."""
+    text = whole_text(text)
+    if _failure_redactor is None or not text:
+        return text
+    try:
+        return _failure_redactor(text)
+    except Exception:                           # noqa: BLE001
+        return None
 
 
 def clip_into(result: Dict[str, Any], key: str, text: str, limit: int,
@@ -36,12 +49,9 @@ def clip_into(result: Dict[str, Any], key: str, text: str, limit: int,
     text = text or ""
     # Compared before anything changes the length.
     more = total is not None and total > len(text)
-    text = whole_text(text)
-    if failed and _failure_redactor is not None and text:
-        try:
-            text = _failure_redactor(text)
-        except Exception:                       # noqa: BLE001
-            text = "[withheld: could not check it for credentials; see the event log]"
+    text = without_secrets(text) if failed else whole_text(text)
+    if text is None:
+        text = "[withheld: could not check it for credentials; see the event log]"
     if len(text) <= limit and not more:
         result[key] = text
         return

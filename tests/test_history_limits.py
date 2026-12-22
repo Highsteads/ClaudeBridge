@@ -486,6 +486,19 @@ def test_a_column_of_real_numbers_with_a_word_keeps_its_huge_ones_out(world, clo
     assert out["columns"]["w"] == {"rows_with_value": 4, "min": 5.0, "max": 7.0, "not_counted": 2}
 
 
+@pytest.mark.parametrize("stored, end, other", [(float("-inf"), "min", ("max", 7.0)),
+                                                (float("inf"), "max", ("min", 5.0))])
+def test_a_lowest_or_highest_that_is_no_number_is_shown_as_null(
+        world, clock, stored, end, other):  # noqa: F811
+    world.table("device_history_9", "w REAL", [(3, 5.0), (2, stored), (1, 7.0)])
+    world.use("sqlite")
+    # Asked directly: the way out of the server drops such a number as well.
+    out = world.handler.device_history(9, summary=True)
+    figures = out["columns"]["w"]
+    assert figures[end] is None and figures[other[0]] == other[1]
+    assert "w was not a number" in out["not_a_number_note"]
+
+
 # ── What switched a device: many reads, one budget ──────────────────────────
 
 def test_reads_share_one_budget_and_are_made_once(monkeypatch):

@@ -17,7 +17,7 @@ import made_up_houses as mh
 from mcp_server.tools.automation_detail import change_words as words
 from test_history_postgres import fake_pg
 
-TOOLS = ("explain_device_changes", "investigate_event")
+TOOLS = ("explain_device_changes", mh.ONE)
 HOUSES = {house.name: n for n, house in enumerate(mh.houses())}
 
 
@@ -222,7 +222,7 @@ def test_a_history_not_read_in_time_is_never_no_change(tool, change, words_used,
     out = mh.ask(_house("one change, and it is the first row in the window"), tool, tmp_path,
                  monkeypatch, _reads(mh.LAMP, change))
     assert any(words_used in n and "Ask again in a moment" in n for n in out["notes"]), out["notes"]
-    if tool == "investigate_event":
+    if tool == mh.ONE:
         assert out["success"] is False
     else:
         assert out["change_count"] == 0 and out["change_source"] == "not checked"
@@ -312,7 +312,7 @@ def test_a_flood_of_readings_is_not_a_list_of_changes(tmp_path, monkeypatch):
 # ── The cause ────────────────────────────────────────────────────────────────
 
 def test_a_linked_script_is_named(tmp_path, monkeypatch):
-    out = mh.ask(_house("a visible schedule runs a script file"), "investigate_event",
+    out = mh.ask(_house("a visible schedule runs a script file"), mh.ONE,
                  tmp_path, monkeypatch)
     assert out["candidates"][0]["relationship"]["role"] == "linked_script"
     assert any("Reading_Lamp_On.py" in e for e in out["likely_cause"]["evidence"])
@@ -320,7 +320,7 @@ def test_a_linked_script_is_named(tmp_path, monkeypatch):
 
 def test_what_is_ruled_out_says_why(tmp_path, monkeypatch):
     out = mh.ask(_house("the off schedule ran, then a person switched it on"),
-                 "investigate_event", tmp_path, monkeypatch)
+                 mh.ONE, tmp_path, monkeypatch)
     assert out["likely_cause"] is None
     assert "does not fit 'sent on'" in out["candidates"][0]["not_the_cause"]
     out = mh.ask(_house("the auto-off reacts to the lamp coming on"), "explain_device_changes",
@@ -340,7 +340,7 @@ def test_two_that_fit_equally_are_both_named(tmp_path, monkeypatch):
     house = mh.House("two at once", "Lamp On One", [
         (-0.4, "Trigger", "Lamp On Two"), (-0.3, "Trigger", "Lamp On One"), mh.lamp("on")],
         [mh.auto("trigger", "Lamp On One", ("on",)), mh.auto("trigger", "Lamp On Two", ("on",))])
-    cause = mh.ask(house, "investigate_event", tmp_path, monkeypatch)["likely_cause"]
+    cause = mh.ask(house, mh.ONE, tmp_path, monkeypatch)["likely_cause"]
     assert cause["name"] == "Lamp On One" and cause["or_possibly"] == ["Lamp On Two"]
 
 
@@ -355,7 +355,7 @@ def test_an_unlinked_automation_that_ran_nearer_is_shown_as_well(tmp_path, monke
 
 def test_the_words_when_nothing_is_found(tmp_path, monkeypatch):
     hidden = _house("a hidden automation and nothing else to go on")
-    out = mh.ask(hidden, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(hidden, mh.ONE, tmp_path, monkeypatch)
     said = " ".join(out["notes"])
     assert "Hidden Lamp On" in out["notes"][0] and "manual" not in said
     assert "change log" in said and "Indigo keeps no record of" in said
@@ -391,7 +391,7 @@ def test_an_unreadable_database_is_said(tool, tmp_path, monkeypatch):
                             lambda kind, ident: "Reading Lamp" if ident == mh.LAMP else None)
     out = mh.ask(_house("a trigger turns it on"), tool, tmp_path, monkeypatch, setup)
     assert any("database file could not be read" in n for n in out["notes"]), out
-    if tool == "investigate_event":
+    if tool == mh.ONE:
         assert out["structure_source"]["available"] is False
         assert "could not be checked" in out["candidates"][0]["evidence"][-1]
     else:
@@ -411,7 +411,7 @@ def test_claude_bridge_owns_up_from_its_real_change_log(tmp_path, monkeypatch):
 
     def setup(h):
         h.device_control_map.change_log_reader = log.read
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, setup)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, setup)
     log.stop()
     assert f"Claude Bridge did this at {house.when:%H:%M:%S}" in out["likely_cause"]["evidence"][0]
 
@@ -419,14 +419,14 @@ def test_claude_bridge_owns_up_from_its_real_change_log(tmp_path, monkeypatch):
 def test_a_failed_or_refused_command_is_not_a_cause(tmp_path, monkeypatch):
     house = _house("Claude Bridge switched it")
     house.claude = [(*call, {"outcome": "failed"}) for call in house.claude]
-    assert mh.ask(house, "investigate_event", tmp_path, monkeypatch)["likely_cause"] is None
+    assert mh.ask(house, mh.ONE, tmp_path, monkeypatch)["likely_cause"] is None
 
 
 def test_an_automation_claude_bridge_ran_is_claude_bridges_doing(tmp_path, monkeypatch):
     house = mh.House("ran a group", "Claude Bridge", [mh.lamp("on")],
                      [mh.auto("action_group", "Lamp Group", ("on",))],
                      claude=[(0, "action_execute_group", {"action_group_id": mh.GROUP})])
-    cause = mh.ask(house, "investigate_event", tmp_path, monkeypatch)["likely_cause"]
+    cause = mh.ask(house, mh.ONE, tmp_path, monkeypatch)["likely_cause"]
     assert cause["name"] == "Claude Bridge" and "ran Lamp Group" in cause["evidence"][0]
 
 
@@ -434,7 +434,7 @@ def test_an_admin_calls_arguments_are_not_given_away(tmp_path, monkeypatch):
     house = mh.House("ran code", "Claude Bridge", [mh.lamp("on")], claude=[
         (0, "execute_indigo_python", {"code": f"indigo.device.turnOn({mh.LAMP})  # private"},
          {"scope": "admin"})])
-    cause = mh.ask(house, "investigate_event", tmp_path, monkeypatch)["likely_cause"]
+    cause = mh.ask(house, mh.ONE, tmp_path, monkeypatch)["likely_cause"]
     assert cause["evidence"] == [f"Claude Bridge did this at {house.when:%H:%M:%S} "
                                  f"(execute_indigo_python)"]
 
@@ -444,7 +444,7 @@ def test_an_automation_that_ran_after_the_command_is_the_cause(tmp_path, monkeyp
         (-0.3, "Trigger", "Porch Lamp On"), mh.lamp("on")],
         [mh.auto("trigger", "Porch Lamp On", ("on",))],
         claude=[(-5, "device_control", {"device": mh.LAMP, "action": "on"})])
-    assert mh.ask(house, "investigate_event", tmp_path, monkeypatch)["likely_cause"][
+    assert mh.ask(house, mh.ONE, tmp_path, monkeypatch)["likely_cause"][
         "name"] == "Porch Lamp On"
 
 
@@ -476,7 +476,7 @@ def _long_ago():
 def test_a_time_outside_the_searched_days_is_found(tmp_path, monkeypatch):
     house = _long_ago()
     near = (house.when + datetime.timedelta(seconds=40)).strftime("%Y-%m-%d %H:%M:%S")
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=near)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=near)
     assert out["likely_cause"]["name"] == "Porch Lamp On", out
     assert out["target_event"]["seconds_from_around_time"] == -40
 
@@ -484,14 +484,14 @@ def test_a_time_outside_the_searched_days_is_found(tmp_path, monkeypatch):
 def test_a_time_with_nothing_near_it_is_refused(tmp_path, monkeypatch):
     house = _house("a trigger turns it on")
     far = (house.when - datetime.timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=far)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=far)
     assert out["success"] is False and "20 minutes away" in out["error"]
     assert out["nearest"]["timestamp"].startswith(house.when.strftime("%Y-%m-%d %H:%M:%S"))
 
 
 def test_a_day_with_no_log_file_is_said(tmp_path, monkeypatch):
     house = _house("a trigger turns it on")
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch,
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch,
                  around_time="2019-03-04 12:00:00")
     assert out["success"] is False
     assert "There is no event log file for 2019-03-04." in out["notes"]
@@ -499,20 +499,20 @@ def test_a_day_with_no_log_file_is_said(tmp_path, monkeypatch):
 
 def test_an_occurrence_beyond_the_count_is_refused_with_the_count(tmp_path, monkeypatch):
     house = _house("one script line is not used twice")
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=None,
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=None,
                  occurrence=4)
     assert out["success"] is False and out["match_count"] == 3 and "only 3" in out["error"]
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=None,
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=None,
                  occurrence=2)
     assert out["target_event"]["what"] == "sent off"
 
 
 def test_a_search_by_text_takes_any_line_and_says_what_it_cannot_link(tmp_path, monkeypatch):
     house = _house("a newer status request is not the change")
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, device_id=None,
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, device=None,
                  search_text="status request", around_time=None)
     assert out["target_event"]["line"].endswith("status request")
-    assert out["likely_cause"] is None and "give device_id" in out["notes"][0]
+    assert out["likely_cause"] is None and "give the device" in out["notes"][0]
 
 
 # ── Counts ───────────────────────────────────────────────────────────────────
@@ -561,7 +561,7 @@ def test_a_narrowed_question_still_counts_what_happened_between(tmp_path, monkey
 def test_an_automation_after_the_change_is_said_to_be_after(tmp_path, monkeypatch):
     house = mh.House("too late", None, [mh.lamp("on"), (2, "Trigger", "Porch Lamp On")],
                      [mh.auto("trigger", "Porch Lamp On", ("on",))])
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert out["likely_cause"] is None
     assert out["candidates"][0]["not_the_cause"] == "it ran after the change"
 
@@ -569,7 +569,7 @@ def test_an_automation_after_the_change_is_said_to_be_after(tmp_path, monkeypatc
 def test_a_hidden_automation_that_only_switches_off_is_not_possible(tmp_path, monkeypatch):
     house = mh.House("wrong way", None, [mh.lamp("on")],
                      [mh.auto("trigger", "Hidden Lamp Off", ("off",), hidden=True)])
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert out["likely_cause"] is None and "possible_causes" not in out
 
 
@@ -638,7 +638,7 @@ def test_no_list_of_devices_still_gives_an_answer(tmp_path, monkeypatch):
 
     def setup(h):
         h.device_control_map.devices_provider = broken
-    out = mh.ask(_house("a trigger turns it on"), "investigate_event", tmp_path, monkeypatch, setup)
+    out = mh.ask(_house("a trigger turns it on"), mh.ONE, tmp_path, monkeypatch, setup)
     assert out["likely_cause"]["name"] == "Porch Lamp On", out
 
 
@@ -672,7 +672,7 @@ def test_the_direction_is_the_values_and_never_the_states_name():
 
 def _cause(house, tmp_path, monkeypatch, **extra):
     """Both tools' answer for the change asked about, which must agree."""
-    found = [mh.ask(house, "investigate_event", tmp_path, monkeypatch, **extra)["likely_cause"]]
+    found = [mh.ask(house, mh.ONE, tmp_path, monkeypatch, **extra)["likely_cause"]]
     wanted = house.when.strftime("%Y-%m-%d %H:%M:%S")
     events = mh.ask(house, "explain_device_changes", tmp_path, monkeypatch, **extra)["events"]
     found += [e["likely_cause"] for e in events if e["time"].startswith(wanted)]
@@ -784,7 +784,7 @@ def test_a_hidden_trigger_whose_name_points_the_other_way_is_only_possible(tmp_p
                       mh.auto("trigger", "Lamp Scene", ("plugin", {"label": "Scene"}),
                               watches=mh.PLUG, hidden=True)],
                      history={mh.SENSOR: [(-3600, {"onoffstate": 0}), (0, {"onoffstate": 1})]})
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert out["likely_cause"] is None
     assert [p["name"] for p in out["possible_causes"]] == ["Lamp Scene", "Lamp Off"]
 
@@ -836,7 +836,7 @@ def test_a_hidden_trigger_needs_the_value_it_fires_on(change, value, now, fits, 
 def test_a_hidden_schedule_and_its_set_time(extra, likely, possible, tmp_path, monkeypatch):
     house = mh.House("its hour", None, [mh.lamp("off")],
                      [mh.auto("schedule", "Hidden Bedtime", ("off",), hidden=True, **extra)])
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert (out["likely_cause"] is not None) is likely
     assert ("possible_causes" in out) is possible
 
@@ -845,7 +845,7 @@ def test_a_hidden_schedule_whose_name_points_the_other_way_is_only_possible(tmp_
     house = mh.House("name against", None, [mh.lamp("on")],
                      [mh.auto("schedule", "Hidden Fade", ("plugin", {"label": "Turn Off Slowly"}),
                               hidden=True, at=0)])
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert out["likely_cause"] is None
     assert [p["name"] for p in out["possible_causes"]] == ["Hidden Fade"]
 
@@ -879,7 +879,7 @@ def test_only_so_many_watched_devices_are_compared_and_that_is_said(tmp_path, mo
     for count, said in ((len(autos), True), (len(autos) - 1, False)):
         asked.clear()
         out = mh.ask(mh.House("many", None, [mh.lamp("on")], autos[:count]),
-                     "investigate_event", tmp_path, monkeypatch, setup)
+                     mh.ONE, tmp_path, monkeypatch, setup)
         watched = [a for a in asked if a[0] != mh.LAMP]        # its own history is read too
         assert len(watched) == change_engine.MAX_WATCHED_SOURCES
         monkeypatch.undo()
@@ -891,7 +891,7 @@ def test_a_sensors_history_cut_short_is_said(cut, tmp_path, monkeypatch):
     def setup(h):
         read = h.device_control_map.history_reader
         h.device_control_map.history_reader = lambda *a: {**read(*a), cut: True}
-    out = mh.ask(_house("a hidden trigger, seen through its sensor"), "investigate_event",
+    out = mh.ask(_house("a hidden trigger, seen through its sensor"), mh.ONE,
                  tmp_path, monkeypatch, setup)
     assert any("history of Porch Sensor could not be read all the way" in n for n in out["notes"]), out["notes"]
 
@@ -1018,7 +1018,7 @@ def test_what_cannot_have_done_it_takes_no_room_in_the_read(tmp_path, monkeypatc
     house.claude += [(13 * 3600 + n, "device_control", command) for n in range(9)]
     house.claude += [(60 + n, "variable_update", {"variable_id": 1}) for n in range(9)]
     house.when -= datetime.timedelta(days=5)
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert out["likely_cause"]["name"] == "Claude Bridge"
 
 
@@ -1028,7 +1028,7 @@ def test_a_change_log_read_cut_short_is_said_and_not_called_looked_at(tmp_path, 
                     + [(60 + n, "device_control", {"device": mh.PLUG, "action": "on"})
                        for n in range(20)])
     monkeypatch.setattr(change_log, "MAX_LINES_SCANNED", 10)
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     said = " ".join(out["notes"])
     assert out["likely_cause"] is None
     assert f"read only back to {house.at(70):%Y-%m-%d %H:%M:%S}" in said
@@ -1041,7 +1041,7 @@ def test_a_change_log_that_cannot_be_read_is_not_called_looked_at(tmp_path, monk
 
     def setup(h):
         h.device_control_map.change_log_reader = broken
-    out = mh.ask(_bridge([]), "investigate_event", tmp_path, monkeypatch, setup)
+    out = mh.ask(_bridge([]), mh.ONE, tmp_path, monkeypatch, setup)
     said = " ".join(out["notes"])
     assert "could not be read (no disk)" in said and "event log, Claude" not in said
 
@@ -1051,7 +1051,7 @@ def test_a_change_log_that_cannot_be_read_is_not_called_looked_at(tmp_path, monk
 def test_stored_history_is_read_only_so_far_back_and_that_is_said(tmp_path, monkeypatch):
     house = _house("one change, and it is the first row in the window")
     house.when -= datetime.timedelta(days=45)
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch)
     assert out["success"] is False
     assert any("read 31 days back at most" in n and "was not checked" in n
                for n in out["notes"]), out["notes"]
@@ -1078,11 +1078,11 @@ def test_a_time_still_to_come_today_was_yesterdays(asked, day, tmp_path, monkeyp
     clock = datetime.datetime.strptime(asked, "%H:%M:%S" if asked.count(":") == 2 else "%H:%M")
     house.when = datetime.datetime.combine(now.date() - datetime.timedelta(days=day), clock.time())
     _at(monkeypatch, now)
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=asked)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=asked)
     assert out["target_event"]["timestamp"].startswith(f"{house.when:%Y-%m-%d %H:%M:%S}"), out
     assert any("still to come today, so yesterday" in n for n in out["notes"]) is bool(day)
     house.log = []
-    out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=asked)
+    out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=asked)
     assert any("still to come today, so yesterday" in n for n in out["notes"]) is bool(day)
 
 
@@ -1090,7 +1090,7 @@ def test_six_minutes_away_is_too_far(tmp_path, monkeypatch):
     house = _house("a trigger turns it on")
     for minutes, found in ((4, True), (6, False)):
         near = (house.when + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
-        out = mh.ask(house, "investigate_event", tmp_path, monkeypatch, around_time=near)
+        out = mh.ask(house, mh.ONE, tmp_path, monkeypatch, around_time=near)
         assert out["success"] is found
 
 
@@ -1129,11 +1129,11 @@ def test_a_guess_at_a_hidden_value_finds_nothing(hidden, tmp_path, monkeypatch):
     def ask(tool, **extra):
         return mh.ask(house, tool, tmp_path, monkeypatch, hidden=hidden, **extra)
     admin = hidden is None
-    out = ask("investigate_event", device_id=None, search_text="by zq7-hid")
+    out = ask(mh.ONE, device=None, search_text="by zq7-hid")
     assert out["success"] is admin and out["log_scan"]["relevant_lines"] == int(admin), out
     assert ask("explain_device_changes", contains="zq7-hid")["change_count"] == int(admin)
     seen = SECRET if admin else "[redacted A_KEY]"
-    out = ask("investigate_event", device_id=None, search_text=f"on by {seen[:12]}")
+    out = ask(mh.ONE, device=None, search_text=f"on by {seen[:12]}")
     assert out["target_event"]["what"].endswith(f"on by {seen}"), out
     out = ask("explain_device_changes", contains=f"on by {seen[:12]}")
     assert out["change_count"] == 1 and out["events"][0]["what"].endswith(f"on by {seen}")
@@ -1153,7 +1153,8 @@ def _without(tmp_path, gone):
 @pytest.mark.parametrize("tool", TOOLS)
 def test_a_day_of_the_log_with_no_file_is_said(tool, tmp_path, monkeypatch):
     house = _house("a trigger turns it on")
-    two_days = {"days": 2} if tool == "explain_device_changes" else {"around_time": None}
+    two_days = {"days": 2} if tool == "explain_device_changes" else {
+        "around_time": None, "occurrence": 1}
     out = mh.ask(house, tool, tmp_path, monkeypatch, **two_days)
     assert "no log file" not in str(out["notes"])
     out = mh.ask(house, tool, tmp_path, monkeypatch,
@@ -1259,7 +1260,7 @@ def test_a_longer_id_in_code_claude_bridge_ran_is_another_device(ident, named, t
 
 @pytest.mark.parametrize("asked", ["-2h", "-120m"])
 def test_a_time_counted_back_from_now_is_taken_as_it_is(asked, tmp_path, monkeypatch):
-    out = mh.ask(_house("a trigger turns it on"), "investigate_event", tmp_path, monkeypatch,
+    out = mh.ask(_house("a trigger turns it on"), mh.ONE, tmp_path, monkeypatch,
                  around_time=asked)
     assert out["likely_cause"]["name"] == "Porch Lamp On", out
     assert abs(out["target_event"]["seconds_from_around_time"]) < 60
@@ -1269,13 +1270,13 @@ def test_a_time_counted_back_from_now_is_taken_as_it_is(asked, tmp_path, monkeyp
 def test_a_full_date_still_to_come_is_not_moved(tmp_path, monkeypatch):
     """Only a time of day alone can mean yesterday's."""
     tomorrow = datetime.datetime.now() + datetime.timedelta(days=1, hours=-2)
-    out = mh.ask(_house("a trigger turns it on"), "investigate_event", tmp_path, monkeypatch,
+    out = mh.ask(_house("a trigger turns it on"), mh.ONE, tmp_path, monkeypatch,
                  around_time=tomorrow.strftime("%Y-%m-%d %H:%M:%S"))
     assert out["success"] is False and "yesterday" not in str(out["notes"]), out
 
 
 def test_a_time_that_cannot_be_read_is_refused_with_the_forms_that_can(tmp_path, monkeypatch):
     from mcp_server.tools.log_query.log_query_handler import TIME_FORMS
-    out = mh.ask(_house("a trigger turns it on"), "investigate_event", tmp_path, monkeypatch,
+    out = mh.ask(_house("a trigger turns it on"), mh.ONE, tmp_path, monkeypatch,
                  around_time="teatime")
     assert out["success"] is False and "'teatime'" in out["error"] and TIME_FORMS in out["error"]

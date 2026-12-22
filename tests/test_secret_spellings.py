@@ -9,6 +9,7 @@
 # Date:        22-12-2026
 # Version:     1.0
 
+import base64
 import json
 import logging
 from urllib.parse import quote, quote_plus
@@ -26,10 +27,34 @@ VALUES = {SECRET: "MY_PASSWORD", "73519024": "DOOR_PIN"}
     quote(SECRET, safe="").replace("%2F", "%2f").replace("%2B", "%2b").lower(),
     json.dumps(SECRET)[1:-1], json.dumps(SECRET, ensure_ascii=False)[1:-1],
     json.dumps({"inner": json.dumps({"a": SECRET})}).split("a\\\": \\\"")[1].split("\\\"}")[0],
+    base64.b64encode(SECRET.encode()).decode(), base64.urlsafe_b64encode(SECRET.encode()).decode(),
+    base64.b64encode(SECRET.encode()).decode().rstrip("="),
 ])
 def test_every_spelling_is_blanked(spelt):
     out = SecretRedactor.redact_text(f"at https://example.com/?a={spelt}&b=1", VALUES)
     assert out == "at https://example.com/?a=[redacted MY_PASSWORD]&b=1"
+
+
+def test_base64_of_the_value_alone_is_blanked_with_its_padding():
+    # Values whose base64 holds "+", "/" and one or two "=".
+    for secret in ("abc>>>?", "abc???>>", "plain-secret-1", "a-longer secret, 22 ch"):
+        for form in (base64.b64encode, base64.urlsafe_b64encode):
+            written = form(secret.encode()).decode()
+            for text in (written, written.rstrip("="), quote(written, safe="")):
+                assert SecretRedactor.redact_text(f"key {text}, end", {secret: "A_KEY"}) \
+                    == "key [redacted A_KEY], end", (secret, text)
+
+
+def test_a_known_number_is_blanked_however_the_number_is_held():
+    values = {"73519024": "DOOR_PIN", "012345678": "GATE_PIN", "12345": "SHORT"}
+    assert SecretRedactor.redact_obj([73519024, 73519024.0, 12345678, 73519025, 7.5], values) == [
+        "[redacted DOOR_PIN]", "[redacted DOOR_PIN]", "[redacted GATE_PIN]", 73519025, 7.5]
+    assert SecretRedactor.redact_obj({"a": 12345, "b": float("inf"), "c": float("nan")}, {})["a"] \
+        == 12345
+    assert SecretRedactor.redact_obj([-12345, 10 ** 100], {"-12345": "A", str(10 ** 100): "B"}) \
+        == ["[redacted A]", "[redacted B]"]
+    odd = [float("inf"), 10 ** 400, -1]
+    assert SecretRedactor.redact_obj(odd, values) == odd
 
 
 def test_a_bare_number_is_blanked_and_others_kept():
@@ -84,6 +109,34 @@ def test_a_bare_number_is_blanked_and_others_kept():
     ('STREAMS = ["http://192.0.2.9:8080/@one:two", "rtsp://someone@192.0.2.9/1", "http://[x@y"]',
      set()),
     ('API_KEY = str("tiny")', set()),
+    # the other common ways of writing one
+    ('API_KEY: str = "one-secret"', {"one-secret"}),
+    ('API_KEY = ("one-"\n           "secret")', {"one-secret"}),
+    ('API_KEY = b"one-secret"', {"one-secret"}),
+    ('API_KEY = b"one-secret".decode()', {"one-secret"}),
+    ('API_KEY = "".join(["one-", "secret"])', {"one-secret"}),
+    ('API_KEY = "-".join(("one", "secret"))', {"one-secret"}),
+    ('API_KEY = "-".join(["one-secret", load()])', {"one-secret"}),
+    ('API_KEY = "one-"\nAPI_KEY += "secret"', {"one-secret"}),
+    ('API_KEY = "one-secret"\nAPI_KEY += load()', {"one-secret"}),
+    ('HUB = {}\nHUB["password"] = "one-secret"\nHUB["host"] = "somewhere"', {"one-secret"}),
+    ('LOGINS = {}\nLOGINS["front"] = "one-secret"', {"one-secret"}),
+    ('hub.password = "one-secret"\nhub.host = "somewhere"', {"one-secret"}),
+    ('HUB["password"] = load() or "one-secret"', {"one-secret"}),
+    ('os.environ["API_KEY"] = "one-secret"', {"one-secret"}),
+    ('os.environ.setdefault("API_KEY", "one-secret")\nos.environ.setdefault("HOST", "somewhere")',
+     {"one-secret"}),
+    ('API_KEY = os.environ.setdefault("NAME_OF_VAR", "one-secret")', {"one-secret"}),
+    ('class Hub:\n    api_key = "one-secret"\n    host = "somewhere"', {"one-secret"}),
+    ('X = "one-secret"\nclass Hub:\n    X = "other-thing"\nAPI_KEY = X', {"one-secret"}),
+    ('class Hub:\n    X = "one-secret"\n    API_KEY = X', {"one-secret"}),
+    ('HUB = {}\nHUB.update({"password": "one-secret", "host": "somewhere"})', {"one-secret"}),
+    ('HUB = {}\nHUB.update(password="one-secret", host="somewhere")', {"one-secret"}),
+    ('KEY_HASH.update(b"some-words")', set()),
+    ('def f():\n    api_key = "one-secret"', set()),
+    ('HUB = {"password": os.environ.get("NAME_OF_VAR", "one-secret")}', {"one-secret"}),
+    ('KEYS = {"front": ["one-secret", "two-secret"]}', {"one-secret", "two-secret"}),
+    ('API_KEY = 73519024', {"73519024"}),
 ])
 def test_the_constants_of_a_setting_that_is_worked_out(line, values):
     assert set(credential_values_from_source("import os\n" + line + "\n")) == values
@@ -100,11 +153,36 @@ def test_a_setting_that_cannot_be_read_is_named_once_and_never_shown(tmp_path, c
         r.load()
         path.write_text(path.read_text() + "# touched\n")
         r.load()
-    assert len(caplog.records) == 1
-    said = caplog.records[0].getMessage()
+    warned = [c for c in caplog.records if c.levelno >= logging.WARNING]
+    assert len(warned) == 1
+    said = warned[0].getMessage()
     assert "CAMS, HUB_TOKEN" in said and "secret\"" not in said
     for hidden in ("half-secret", "plain-secret", "PLAIN_KEY", "HOST"):
         assert hidden not in said
+
+
+def test_the_log_says_how_many_settings_were_read_and_how_many_skipped(tmp_path, caplog):
+    path = tmp_path / "IndigoSecrets.py"
+    path.write_text('PLAIN_KEY = "plain-secret"\nSAME_KEY = "plain-secret"\n'
+                    'CAMS = {"a": {"password": "cam-secret-1"}, "b": {"password": "cam-secret-2"}}\n'
+                    'HUB_TOKEN = load() or "half-secret"\nDOOR_PIN = "4821"\nEMPTY_KEY = ""\n'
+                    'HOST = "somewhere"\n', encoding="utf-8")
+    r = SecretRedactor(str(path), logger=logging.getLogger("spellings"))
+    with caplog.at_level(logging.DEBUG, logger="spellings"):
+        r.load()
+        r.load()
+        path.write_text(path.read_text() + "# touched\n")
+        r.load()
+        said = [c.getMessage() for c in caplog.records if c.levelno == logging.INFO]
+        assert len(said) == 1, "once, not at every reading of the file"
+        # PLAIN_KEY, SAME_KEY and CAMS; HUB_TOKEN (worked out) and DOOR_PIN (too short).
+        assert "3 credential settings read" in said[0] and "2 skipped" in said[0]
+        for hidden in ("secret", "4821", "somewhere", "PLAIN_KEY", "DOOR_PIN"):
+            assert hidden not in said[0]
+        path.write_text('PLAIN_KEY = "plain-secret"\n')
+        r.load()
+    said = [c.getMessage() for c in caplog.records if c.levelno == logging.INFO]
+    assert len(said) == 2 and "1 credential setting read" in said[1] and "0 skipped" in said[1]
 
 
 def test_the_handler_gives_the_redactor_its_log():

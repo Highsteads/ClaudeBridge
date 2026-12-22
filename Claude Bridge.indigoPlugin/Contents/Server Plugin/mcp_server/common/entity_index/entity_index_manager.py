@@ -1,9 +1,9 @@
 """
-Lifecycle of the in-memory entity index: the first load, the periodic
-rebuild (every 300 s by default), the out-of-band refresh after a tool
-changes entity structure, and the rebuild-on-next-search after Indigo tells
-the plugin that a device, variable or action group was added, removed or
-renamed (mark_dirty / refresh_if_dirty).
+Lifecycle of the in-memory entity index: the first load, the rebuild on the
+next search after a tool or Indigo itself says that a device, variable or
+action group was added, removed or renamed (mark_dirty / refresh_if_dirty),
+and a periodic check (every 300 s by default) that rebuilds an index known to
+be out of date or short, and any index once an hour.
 """
 
 import logging
@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:   # type hint only — importing it here would be circular
     from ...adapters.indigo_data_provider import IndigoDataProvider
+from ..walk import read_counts
 from .main import EntityIndex
+
+# How long an index nothing has marked may stand before the periodic check
+# rebuilds it anyway. Only the name of a folder can change unannounced.
+CLEAN_FOR_SECONDS = 3600.0
 
 # The attributes of each Indigo object the index searches or reports. A change
 # to any of them makes the index stale; any other change (a device's states, a
@@ -76,17 +81,6 @@ class EntityIndexManager:
         # Track last update time for optimization
         self._last_update_time = 0
 
-        # Coalesces out-of-band refreshes (refresh_async) so a burst of structural
-        # mutations triggers at most one in-flight rebuild.
-        self._refresh_lock = threading.Lock()
-        self._refresh_pending = False
-        # Handles for out-of-band refreshes, so stop() can join them before
-        # closing the store rather than pulling it out from under them.
-        self._refresh_threads = []
-        # Set when a structural change lands during warmup, when there is no
-        # store to refresh yet. Honoured once warmup completes.
-        self._refresh_requested_during_warmup = False
-
         # Set from Indigo's own change callbacks (deviceCreated, a rename and
         # so on) and honoured by the next search. A plain bool: the callbacks
         # fire constantly on a busy estate, so marking must cost nothing.
@@ -95,8 +89,16 @@ class EntityIndexManager:
         # the index again rather than being lost.
         self._dirty = False
         self._dirty_lock = threading.Lock()
+        # {device folder id: name} at the last load; see _folder_renamed.
+        self._folders: Any = None
+        # True while a rebuild that a change asked for is under way: the index
+        # is not dirty any more, and not yet right either.
+        self._catching_up = False
+        # {kind: objects that could not be read} at the last load.
+        self.unreadable: Dict[str, int] = {}
+        self._loaded_at = 0.0          # time.monotonic() of the last good load
 
-        # One rebuild at a time. Warmup, the interval loop, refresh_async and
+        # One rebuild at a time. Warmup, the interval loop and
         # refresh_if_dirty all call update_now, and two of them overlapping
         # could finish out of order: the rebuild that read Indigo FIRST loaded
         # LAST and put the older picture back. Serialising them makes the
@@ -158,21 +160,12 @@ class EntityIndexManager:
                     self._start_background_updates()
                 self._running = True
                 self.logger.info("\t📊 Entity index: initial warmup complete")
-                # A structural change landed while we were warming up — the
-                # index we just built is already behind. Rebuild once now
-                # rather than leaving search wrong until the next interval.
-                if self._refresh_requested_during_warmup:
-                    self._refresh_requested_during_warmup = False
-                    self.logger.debug("\t📊 Entity index: replaying a refresh "
-                                      "requested during warmup")
-                    self.refresh_async()
             except Exception as exc:
                 self.logger.error(f"\t❌ Entity index warmup failed: {exc}")
                 # Do NOT give up here. Without this, one failed rebuild left
                 # search permanently empty and silent for the life of the plugin:
-                # _running stayed False, no interval loop was ever started, and
-                # any later refresh_async() just set a flag that nothing would
-                # replay. The interval loop already guards each tick, so letting
+                # _running stayed False, and no interval loop was ever started.
+                # The interval loop already guards each tick, so letting
                 # it run means the next tick retries.
                 if self.update_interval > 0 and not self._stop_updates.is_set():
                     try:
@@ -229,21 +222,6 @@ class EntityIndexManager:
             # Stop the periodic background update thread.
             self._stop_background_updates()
 
-            # Join any in-flight out-of-band refresh BEFORE closing the index —
-            # otherwise entity_index is set to None underneath a thread that is
-            # still inside update_now().
-            with self._refresh_lock:
-                refreshers = list(getattr(self, "_refresh_threads", []))
-                self._refresh_threads = []
-                self._refresh_pending = False
-            for t in refreshers:
-                if t.is_alive():
-                    t.join(timeout=3.0)
-                    if t.is_alive():
-                        self.logger.warning(
-                            "EntityIndex refresh did not stop within 3s during shutdown"
-                        )
-
             # Close the index.
             if self.entity_index:
                 self.entity_index.close()
@@ -287,12 +265,19 @@ class EntityIndexManager:
         if not index:
             raise RuntimeError("entity index closed during rebuild")
         try:
+            self._catching_up = self._dirty     # before the mark is cleared
             self._dirty = False
             update_start = time.time()
 
-            # Get all entity data
+            # Get all entity data. A walk that broke off raises, so the old
+            # index stays and the next search tries again. Single objects that
+            # could not be read are counted instead: one that never can be
+            # would otherwise force a rebuild on every search.
             self.logger.debug("\t📊 Entity index: synchronising...")
             entities = self.data_provider.get_all_entities_for_index()
+            unreadable = read_counts(devices=entities["devices"],
+                                     variables=entities["variables"],
+                                     actions=entities["actions"])
 
             # Count entities
             device_count = len(entities["devices"])
@@ -308,6 +293,9 @@ class EntityIndexManager:
                 folders=entities.get("folders"),
             )
 
+            self._folders = entities.get("folders")
+            self.unreadable = unreadable
+            self._loaded_at = time.monotonic()
             self._last_update_time = time.time()
             elapsed = self._last_update_time - update_start
 
@@ -316,11 +304,22 @@ class EntityIndexManager:
         except Exception as e:
             self.logger.error(f"\t❌ Entity index update failed: {e}")
             raise
+        finally:
+            self._catching_up = False
     
     def mark_dirty(self) -> None:
         """Note that the index no longer matches Indigo. O(1) and never raises:
-        it runs on the plugin's device and variable callbacks."""
+        it runs on the plugin's device and variable callbacks, and after a
+        tool that adds, removes or renames something. The next search does the
+        one rebuild that covers them all."""
         self._dirty = True
+
+    def _folder_renamed(self) -> bool:
+        """Whether the device folders are not as the index has them. Indigo
+        sends no change for a folder, so they are looked at before a search.
+        No names at all means they could not be read, which says nothing."""
+        now = self.data_provider.device_folder_names()
+        return isinstance(now, dict) and bool(now) and now != self._folders
 
     @property
     def is_dirty(self) -> bool:
@@ -334,8 +333,18 @@ class EntityIndexManager:
         Concurrent searches share one rebuild: the second waits on the lock
         and then finds the flag already clear. Before warmup has finished
         there is nothing to rebuild yet; warmup reads everything anyway."""
-        if not self._dirty or not self._running or not self.entity_index:
+        if not self._running or not self.entity_index:
             return False
+        if not self._dirty and not self._catching_up and self._folder_renamed():
+            self.mark_dirty()
+        if not self._dirty:
+            if self._catching_up:
+                # Another thread is reading the change in now. Wait for it,
+                # or this search would answer from before the change.
+                with self._rebuild_lock:
+                    pass
+            if not self._dirty:
+                return False
         with self._dirty_lock:
             if not self._dirty:
                 return False
@@ -347,49 +356,6 @@ class EntityIndexManager:
                 self._dirty = True
                 return False
             return True
-
-    def refresh_async(self) -> None:
-        """Trigger an out-of-band search-index rebuild WITHOUT blocking the caller.
-
-        Called after a tool changes entity structure (create/delete/rename a
-        device/variable/action) so search reflects the change immediately
-        instead of waiting up to update_interval seconds. A
-        whole-index rebuild is simple and cheap. Coalesced: a burst of
-        mutations spawns at most one in-flight rebuild.
-        """
-        # A refresh requested DURING warmup used to be dropped outright
-        # (_running only goes True after warmup completes), so a device created
-        # in that window stayed invisible to search until the next periodic
-        # rebuild. Remember it instead and let warmup pick it up.
-        if self._stop_updates.is_set():
-            return
-        if not self._running or not self.entity_index:
-            self._refresh_requested_during_warmup = True
-            return
-        with self._refresh_lock:
-            if self._refresh_pending:
-                return
-            self._refresh_pending = True
-
-        def _run():
-            try:
-                if self._stop_updates.is_set():
-                    return
-                self.update_now()
-            except Exception:
-                self.logger.exception("async search refresh failed (contained)")
-            finally:
-                with self._refresh_lock:
-                    self._refresh_pending = False
-
-        # Track the handle. It used to be discarded, so stop() could set
-        # entity_index = None while this thread was still inside update_now().
-        t = threading.Thread(target=_run, daemon=True, name="EntityIndex-Refresh")
-        with self._refresh_lock:
-            self._refresh_threads = [x for x in getattr(self, "_refresh_threads", [])
-                                     if x.is_alive()]
-            self._refresh_threads.append(t)
-        t.start()
 
     def _start_background_updates(self) -> None:
         """Start background update thread."""
@@ -433,13 +399,21 @@ class EntityIndexManager:
                 if self._stop_updates.wait(timeout=self.update_interval):
                     break  # Stop signal received
                 
-                # Perform update
-                self.update_now()
+                if self._due():
+                    self.update_now()
                 
             except Exception as e:
                 self.logger.error(f"Background update error: {e}")
                 # Continue loop even if update fails
     
+    def _due(self) -> bool:
+        """Whether the periodic check should rebuild: the index is marked, or
+        short of something, or has stood for an hour. An index that nothing has
+        touched is as good as a new one, and rebuilding it reads the house."""
+        return (self._dirty or bool(self.unreadable)
+                or time.monotonic() - self._loaded_at >= CLEAN_FOR_SECONDS
+                or not self.is_ready())
+
     def get_entity_index(self) -> Optional[EntityIndex]:
         """Get the entity index instance."""
         return self.entity_index
@@ -452,6 +426,8 @@ class EntityIndexManager:
             "update_interval": self.update_interval,
             "dirty": self._dirty,
         }
+        if self.unreadable:
+            stats["unreadable"] = dict(self.unreadable)
 
         if self.entity_index:
             try:

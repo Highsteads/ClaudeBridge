@@ -2,7 +2,7 @@
 
 **Ask Claude about your Indigo house in plain English, and have it check, switch and fix things for you.**
 
-**Version:** 3.14.2
+**Version:** 3.15.0
 | **Author:** CliveS & Claude | **Needs:** Indigo 2023.2 or later, Claude Code and a paid Claude account
 
 **[Read the full guide](https://highsteads.github.io/ClaudeBridge/)** — setting up, what everything means, and what to do when something goes wrong.
@@ -11,7 +11,7 @@
 
 ## What it does
 
-This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assistant, see and control your [Indigo](https://www.indigodomo.com) system from an ordinary conversation. You ask "which lights are on?", "turn the fan on for ten minutes" or "why didn't the bathroom light go off last night?", and Claude looks at the real state of your house, does what you asked, and reads the result back to check it worked. It gives Claude **75 tools** to do that with.
+This plugin lets [Claude](https://www.anthropic.com/claude), Anthropic's AI assistant, see and control your [Indigo](https://www.indigodomo.com) system from an ordinary conversation. You ask "which lights are on?", "turn the fan on for ten minutes" or "why didn't the bathroom light go off last night?", and Claude looks at the real state of your house, does what you asked, and reads the result back to check it worked. It gives Claude **74 tools** to do that with.
 
 - **Answers questions about your house** from the live state of every device, variable, trigger, schedule and action group, and from the event log, including entries older than the Indigo window shows.
 - **Controls your devices** — on, off, brightness, colour, thermostats, fans, sprinklers and locks — by name, and can switch something on for a set time and off again.
@@ -52,6 +52,49 @@ The [full guide](https://highsteads.github.io/ClaudeBridge/) goes through each s
 
 The three most recent releases, word for word. Every release before these is in
 **[the version history](https://highsteads.github.io/ClaudeBridge/changelog.html)**.
+
+### 3.15.0 (2026-12-22)
+The third part of the error check, and the first new features to come out of it. The rule for commands is now the same everywhere: the reply says what was asked, what the thing read before and after, and whether it was seen to change.
+
+**Commands that tell the truth**
+- **Every command is read back.** Devices, thermostats, blinds, fans, sprinklers, locks, triggers, schedules and variables all answer in the same shape. "Sent, but not seen to change" is said as that, never as done.
+- **Editing an automation** fails plainly when Indigo kept the old values, and names the part that did not take. A blank name is refused. A trigger cannot be pointed at a state its device does not have, and the reply lists the states it does have.
+- **Lamps and sprinklers.** A lamp's white level or colour temperature can be set by itself. Running a sprinkler without giving minutes repeats its last schedule, as Indigo does, and the reply says which zones that is. Pausing one that is not running says so.
+- **Locks.** `lock_control` refuses a device that cannot be a lock, such as a dimmer or a sensor. It used to send the command and call that done.
+- **Thermostats in Fahrenheit** that read cold, or have never reported, no longer refuse ordinary temperatures.
+- **Pushover's sound is yours to choose.** Claude Bridge used to ask for "vibrate" every time. It now uses the sound set in Configure under Notifications, and the Pushover plugin's own when that is blank. **To keep what you had, type vibrate there.**
+
+**What switched it?**
+- **At the switch itself.** Indigo logs every command its Z-Wave, INSTEON and X10 interfaces send. So when a device reports a change and nothing was sent to it before, the answer now says that it was changed at the device: its own switch, its own timer, or a controller it listens to. In a week of one real house that was right every time, 134 changes in all.
+- **One tool in place of two.** `explain_device_changes` lists every change, and now takes a single one in depth as well, picked by `around_time` or `occurrence`. `investigate_event` is gone, and a call to it says where it went.
+
+**Finding things**
+- **`list_devices` can be asked for just what you want**: a list of ids, part of a name, a folder by its name, a plugin by its name, and only the fields you need, one plugin setting included. A filter on a state that nothing has says so, and gives any names like it. A plugin that is not installed is refused, where it used to give an empty list.
+- **Search results are shorter**, with `detail=full` for the rest, and a search for "door" no longer finds a contact sensor whose name has no door in it.
+- **Blank is not a value.** A state that is blank no longer passes a filter such as "not on". The same goes for a webhook's condition, those you have already made included: "not equal" no longer fires when a state goes blank, and does when it comes back with another value.
+- **Folders by name.** Moving things and creating variables take a folder's name as well as its id, and check it before anything is made.
+
+**Longer jobs**
+- **Python runs and scripts** answer after 3 seconds with a job to collect, and the result can be collected more than once. What a run changes in the plugin (its search path, its output, its working folder) is put back afterwards, and the reply says what.
+- **A script saved with a mistake in it** is still saved, and the reply gives the line. One with nothing in it is refused, as is an email or a notification with no text.
+- **Tasks.** A client that knows the newest MCP rules can follow a long run as a task.
+
+**Clearer to the assistant**
+- **A short guide on connecting.** Claude Bridge now tells an assistant how it is best used when it connects.
+- **A wrong argument** is answered in words the assistant can act on, and nothing is run. An id with a fraction is refused, never rounded down to a different device.
+- **Fresh answers.** A folder renamed or a trigger switched off in the Indigo client shows in the next answer. Something Indigo cannot read is named as that, in place of "does not exist".
+- **Smaller replies.** The same answers take nearly a fifth less room.
+
+**Keys and passwords**
+- **A limited key sees only the tools it may call.** A read or write key no longer sees the value of a variable whose name reads as a password, nor a credential in an automation's reply.
+- **Ask me each time.** A new setting, off by default, makes Claude Code put every held action in front of you and wait for your click, even one you have told it to always allow. Other clients take no notice of it yet.
+- **Door, lock and alarm codes** that a plugin keeps in a device's states are hidden too, there and in the history. The number of a slot is not.
+- **The change log keeps the old value** of a variable that was changed or deleted (never a password), so it can be made again.
+
+**Seeing it**
+- **The tool explorer page** (`/explorer` under Claude Bridge's address) has a search box, a mark for what each tool may do, and fits a phone.
+
+There are 74 tools now: 33 read, 20 write, 21 admin. A client must reconnect to see the new wording.
 
 ### 3.14.2 (2026-12-22)
 The second part of the error check: the answers that could mislead. The rule throughout is that a check which could not look says so, and never answers "none".
@@ -130,10 +173,6 @@ The first part of a full error check: the faults that could do harm in a house, 
 - **Claude can no longer click Stop Server** or anything in the Apple menu.
 
 Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new wording.
-
-### 3.14.0 (2026-12-17)
-- **Another plugin's tool can ask for an admin key.** A plugin that gives Claude its own tools could only ask for a read or a write key. With `"admin": true` in its manifest a tool is now offered to, and run for, an admin key alone, whether it reads or writes. Tools that do not ask are as they were. See [Letting your plugin add tools](https://highsteads.github.io/ClaudeBridge/providers.html).
-- **A plugin's tools can only be run as tools.** `execute_device_action` could run the hidden action behind another plugin's tools directly, which went round the confirm step those tools ask for. It now refuses that action and names the tools to call instead.
 
 ## Authors & licence
 

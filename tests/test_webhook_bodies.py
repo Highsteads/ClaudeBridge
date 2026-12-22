@@ -18,7 +18,10 @@ from mcp_server.webhooks import blanking
 from webhook_rig import Rig
 
 _ID = 503918274                            # made up
-PIN, NEW_PIN = "4821", "7306"
+# Long enough that no random part of a body (its id, its time, the keyed stand-in
+# for a hidden value) holds the same digits by chance: with four, one run of
+# this file in twelve failed.
+PIN, NEW_PIN = "48210573", "73064918"
 
 
 class _IndigoDict:

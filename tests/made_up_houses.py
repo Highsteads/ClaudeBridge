@@ -303,7 +303,7 @@ def houses():
                               (0, {"setpointheat": 21.0}),
                               (90, {"temperatureinput1": 16.5})]},
               device=STAT, plugin=ZWAVE, changes=1),
-        House("locking is not unlocking", None,
+        House("locking is not unlocking", "the device itself",
               [(-6, "Schedule", "Lock Up"), (0, "Z-Wave", 'received "Side Gate Lock" unlocked')],
               [auto("schedule", "Lock Up", ("lock",), device=GATE)],
               device=GATE, plugin=ZWAVE, changes=1),
@@ -463,7 +463,8 @@ def open_house(house, tmp_path, monkeypatch):
     monkeypatch.setattr(MCPHandler, "_get_db_file_path", staticmethod(lambda: str(db)))
 
     h = object.__new__(MCPHandler)
-    h.data_provider, h.logger, h.plugin = None, _LOG, None
+    h.data_provider = SimpleNamespace(device_folder_names=dict)
+    h.logger, h.plugin = _LOG, None
     h.entity_index_manager = SimpleNamespace(
         get_entity_index=lambda: None, refresh_if_dirty=lambda: None, is_ready=lambda: True)
     h._sessions, h._sessions_lock = {}, threading.Lock()
@@ -521,8 +522,12 @@ def _change_log(house, folder):
     return log
 
 
+ONE = "one change in depth"
+
+
 def ask(house, tool, tmp_path, monkeypatch, setup=None, hidden=None, **extra):
-    """The reply of explain_device_changes or investigate_event. `setup` is
+    """The reply of explain_device_changes, or with ONE of the same tool about
+    one change in depth. `setup` is
     given the plugin's handlers before the question is put; an extra argument
     of None takes that argument out. `hidden` ({value: its name}) asks with a
     key that has no admin, from which those secret values are kept."""
@@ -530,7 +535,7 @@ def ask(house, tool, tmp_path, monkeypatch, setup=None, hidden=None, **extra):
     from mcp_server.security import ScopeManager
     h = open_house(house, tmp_path, monkeypatch)
     args = ({"device": house.device, "days": 1} if tool == "explain_device_changes" else
-            {"device_id": house.device,
+            {"device": house.device,
              "around_time": house.when.strftime("%Y-%m-%d %H:%M:%S")})
     if setup is not None:
         setup(h)
@@ -543,7 +548,8 @@ def ask(house, tool, tmp_path, monkeypatch, setup=None, hidden=None, **extra):
         keys.chmod(0o600)
         caller = {"scope_manager": ScopeManager(scopes_file=str(keys), logger=_LOG),
                   "_secret_redactor": SimpleNamespace(load=lambda: dict(hidden))}
-    return dispatch_tool(tmp_path, tool, args, device_control_map=h.device_control_map,
+    return dispatch_tool(tmp_path, "explain_device_changes" if tool == ONE else tool, args,
+                         device_control_map=h.device_control_map,
                          automation_detail_handler=h.automation_detail_handler, **caller)
 
 

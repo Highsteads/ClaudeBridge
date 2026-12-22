@@ -170,7 +170,9 @@ def test_thermostat_control_stops_at_the_first_failure():
     assert [c[0] for c in dc.calls] == ["set_heat_setpoint", "set_cool_setpoint"]
 
 
-@pytest.mark.parametrize("args,needle", [({}, "at least one"), ({"heat_delta": 0}, "must not be 0")])
+@pytest.mark.parametrize("args,needle", [({}, "at least one"), ({"heat_delta": 0}, "other than 0"),
+                                         ({"cool_delta": True}, "must be a number"),
+                                         ({"heat_delta": "warmer"}, "must be a number")])
 def test_thermostat_control_refusals(args, needle):
     ctx = _ctx()
     out = call_tool(ctx, "thermostat_control", device=9, **args)
@@ -199,11 +201,21 @@ def test_speed_control_refusals(args):
     _nothing_called(ctx)
 
 
-@pytest.mark.parametrize("action", ["run", "stop", "pause", "resume", "next_zone", "previous_zone"])
+@pytest.mark.parametrize("action", ["stop", "pause", "resume", "next_zone", "previous_zone"])
 def test_sprinkler_control_routes(action):
     ctx = _ctx()
     call_tool(ctx, "sprinkler_control", device=4, action=action)
     assert _only_call(ctx.extended_tools_handler) == (f"sprinkler_{action}", (4,), {})
+
+
+def test_only_run_takes_a_schedule():
+    ctx = _ctx()
+    call_tool(ctx, "sprinkler_control", device=4, action="run", schedule=[5, 0])
+    assert _only_call(ctx.extended_tools_handler) == ("sprinkler_run", (4, [5, 0]), {})
+    ctx = _ctx()
+    refused = call_tool(ctx, "sprinkler_control", device=4, action="stop", schedule=[5, 0])
+    assert "schedule" in refused["error"]
+    _nothing_called(ctx)
 
 
 def test_sprinkler_set_zone_needs_a_zone_and_nothing_else_takes_one():
@@ -335,12 +347,7 @@ def test_update_and_delete_automation_route(kind):
     assert _only_call(ctx.extended_tools_handler) == (f"delete_{kind}", (6,), {})
 
 
-def test_remove_delayed_actions_routes_and_refuses(monkeypatch):
-    from mcp_server.toolsets import automations
-    monkeypatch.setattr(automations, "_resolve_schedule",
-                        lambda i: SimpleNamespace(id=int(i)) if str(i) == "6" else None)
-    monkeypatch.setattr(automations, "_resolve_trigger",
-                        lambda i: SimpleNamespace(id=71) if i == "Porch motion" else None)
+def test_remove_delayed_actions_routes_and_refuses():
     ctx = _ctx()
     call_tool(ctx, "remove_delayed_actions", kind="device", id=5)
     call_tool(ctx, "remove_delayed_actions", kind="schedule", id=6)
@@ -348,10 +355,7 @@ def test_remove_delayed_actions_routes_and_refuses(monkeypatch):
     call_tool(ctx, "remove_delayed_actions", kind="all")
     assert [c[:2] for c in ctx.extended_tools_handler.calls] == [
         ("device_remove_delayed_actions", (5,)), ("schedule_remove_delayed_actions", (6,)),
-        ("trigger_remove_delayed_actions", (71,)), ("remove_all_delayed_actions", ())]
-    ctx = _ctx()
-    assert "No trigger matches" in call_tool(ctx, "remove_delayed_actions", kind="trigger",
-                                             id="nope")["error"]
+        ("trigger_remove_delayed_actions", ("Porch motion",)), ("remove_all_delayed_actions", ())]
     ctx = _ctx()
     assert "does not apply" in call_tool(ctx, "remove_delayed_actions", kind="all", id=5)["error"]
     assert "needs id" in call_tool(ctx, "remove_delayed_actions", kind="device")["error"]

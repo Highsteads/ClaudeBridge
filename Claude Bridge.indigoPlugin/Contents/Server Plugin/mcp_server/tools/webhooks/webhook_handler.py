@@ -18,6 +18,7 @@ Original ClaudeBridge implementation.
 from typing import Any, Callable, Dict, Optional
 
 from ..base_handler import BaseToolHandler
+from ...common.names import whole_id
 from ...security.egress_guard import EgressDenied, display_url, vet_url
 from ...webhooks.blanking import SETTINGS_BLOCKS
 from ...webhooks.subscription_model import (
@@ -262,6 +263,12 @@ class WebhookHandler(BaseToolHandler):
         """Coerce an optional int; return None if absent, or an error dict if bad."""
         if value is None or value == "":
             return None
+        if name.endswith("_id"):
+            oid = whole_id(value)
+            if oid is not None:
+                return oid
+            return {"success": False, "argument_refused": True,
+                    "error": f"{name} must be an integer — give the numeric ID, not a name, got {value!r}"}
         # bool is an int subclass: a JSON true became id 1 / one fire / one
         # second. And int(2.7) is 2, silently. Both are refused.
         if isinstance(value, bool):
@@ -273,5 +280,4 @@ class WebhookHandler(BaseToolHandler):
         try:
             return int(str(value).strip())
         except (TypeError, ValueError):
-            hint = (" — give the numeric ID, not a name" if name.endswith("_id") else "")
-            return {"success": False, "argument_refused": True, "error": f"{name} must be an integer{hint}, got {value!r}"}
+            return {"success": False, "argument_refused": True, "error": f"{name} must be an integer, got {value!r}"}

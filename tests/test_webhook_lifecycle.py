@@ -196,6 +196,21 @@ def test_a_subscription_off_for_another_reason_is_not_re_enabled():
     assert corrupt.enabled is False
 
 
+@pytest.mark.parametrize("stored", [12.7, True, "1_2", float("inf")])
+def test_a_stored_id_that_is_mangled_switches_the_webhook_off(stored):
+    """Cut down to a whole number it would report on another device."""
+    sub = Subscription.from_dict({"webhook_url": "https://x", "entity_type": "device",
+                                  "entity_id": stored})
+    assert sub.entity_id is None and sub.enabled is False
+
+
+@pytest.mark.parametrize("stored", [12, 12.0, "12"])
+def test_a_stored_whole_id_is_kept(stored):
+    sub = Subscription.from_dict({"webhook_url": "https://x", "entity_type": "device",
+                                  "entity_id": stored})
+    assert sub.entity_id == 12 and sub.enabled is True
+
+
 def test_a_4xx_is_not_retried_and_is_one_failure(receiver):
     receiver["status"] = 404
     d = _dispatcher(retry_base_delay=0.0)

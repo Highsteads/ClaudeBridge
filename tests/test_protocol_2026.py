@@ -67,18 +67,21 @@ def test_discover_advertises_both_eras_and_mints_no_session(tmp_path):
     r = body["result"]
     assert r["resultType"] == "complete"
     assert r["supportedVersions"] == ["2026-07-28", "2025-06-18"]
-    assert r["capabilities"] == {"prompts": {}, "resources": {"subscribe": False}, "tools": {}}
+    assert r["capabilities"] == {"prompts": {}, "resources": {"subscribe": False}, "tools": {},
+                                 "extensions": {era.TASKS_EXTENSION: {}}}
     assert r["_meta"][era.META_SERVER_INFO]["name"] == "Indigo Claude Bridge"
     assert r["ttlMs"] == 300_000 and r["cacheScope"] == "private"
     assert h._sessions == {}
     assert "Mcp-Session-Id" not in resp.get("headers", {})
 
 
-def test_discover_and_initialize_offer_the_same_capabilities(tmp_path):
+def test_initialize_offers_the_same_but_for_the_tasks_extension(tmp_path):
     h = _make_handler(tmp_path)
     _, body = _modern(h, "server/discover")
     init = json.loads(_post(h, {"jsonrpc": "2.0", "id": 9, "method": "initialize",
                                 "params": {"protocolVersion": "2025-06-18"}})["content"])
+    extensions = body["result"]["capabilities"].pop("extensions")
+    assert extensions == {era.TASKS_EXTENSION: {}}
     assert body["result"]["capabilities"] == init["result"]["capabilities"]
     assert body["result"]["_meta"][era.META_SERVER_INFO] == init["result"]["serverInfo"]
 

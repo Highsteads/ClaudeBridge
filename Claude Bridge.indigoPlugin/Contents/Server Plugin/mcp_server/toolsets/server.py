@@ -10,6 +10,7 @@
 
 from typing import Any, Dict
 
+from ..common.outcome import succeeded
 from ..registry import tool
 from ._schema import (bad_choice, boolean, coerce_bool, enum, id_or_name, integer, number,
                       refuse, string, unused_args)
@@ -18,11 +19,11 @@ _REPORT_SECTIONS = ["energy", "heating", "security", "devices", "alerts", "autom
 _HOME_SECTIONS = ("summary", "energy", "heating", "security", "report")
 
 
-@tool("home_status", scope="read", cacheable=True, redact_output=True,
-      reads={"device", "variable", "trigger", "schedule", "action_group"},
+@tool("home_status", scope="read", redact_output=True,
+      reads={"device", "variable", "trigger", "schedule", "action_group", "plugin"},
       description=(
           "The state of the house. section='summary' (default): alarms, devices in error, low "
-          "batteries, what is open or unlocked, lights on, energy, key variables, and counts; "
+          "batteries, plugins switched on but not running, what is open or unlocked, lights on, energy, key variables, and counts; "
           "include_devices=true adds every enabled device. 'energy': Sigenergy Energy Manager's "
           "battery, solar, grid and tariff. 'heating': every thermostat with mode, setpoints, "
           "temperatures and whether it is heating. 'security': doors, windows, garage doors "
@@ -68,9 +69,9 @@ def home_status(ctx, section="summary", report_sections=None, include_devices=No
           "and returns kWh deltas and percentage changes, by the average day where one period "
           "has days missing. Needs that plugin; for any other meter use device_history."),
       properties={
-          "days": number("Complete days to cover (default 14, max 90)"),
+          "days": integer("Complete days to cover (default 14, max 90)"),
           "compare": boolean("Compare with an earlier period instead (default false)"),
-          "compare_offset_days": number("compare=true only: how many days before the recent "
+          "compare_offset_days": integer("compare=true only: how many days before the recent "
                                         "period ends the earlier one ends (default = days)"),
       })
 def energy_history(ctx, days=14, compare=False, compare_offset_days=None):
@@ -98,7 +99,7 @@ def server_info(ctx, date_iso=None):
     errors: Dict[str, str] = {}
 
     def _part(label, result, *keys):
-        if not isinstance(result, dict) or result.get("success") is False:
+        if not isinstance(result, dict) or not succeeded(result):
             errors[label] = (result or {}).get("error", "unavailable") \
                 if isinstance(result, dict) else str(result)
             return None
@@ -151,7 +152,7 @@ def system_health(ctx):
           "(ignoring case, all must hold) before line_count trims, so you get the newest N "
           "that match. With no after/before, a filter searches the last 24 hours."),
       properties={
-          "line_count": number("Max entries to return (default: 20)"),
+          "line_count": integer("Max entries to return (default: 20)"),
           "show_timestamp": boolean("Include timestamps in entries (default: true)"),
           "after": string("Only entries from this time on: 'HH:MM:SS' today, "
                           "'YYYY-MM-DDTHH:MM:SS', or back from now, e.g. '-10m'"),
@@ -222,7 +223,7 @@ _AUDITS = {
 # audit(check="home") counts disabled triggers and schedules, so it reads
 # those buckets too: set_enabled must drop it, or the check after an enable
 # served the pre-change count for the whole TTL.
-@tool("audit", scope="read", cacheable=True, redact_output=True,
+@tool("audit", scope="read", redact_output=True,
       reads={"device", "variable", "trigger", "schedule", "script", "external"},
       description=(
           "Run one health check, chosen by check. home: the overview — devices in error, low "
@@ -243,12 +244,12 @@ _AUDITS = {
           "largest first, up to max_results (default 50)."),
       properties={
           "check": enum(list(_AUDITS), "Which check to run"),
-          "threshold": number("low_battery: battery % threshold (default 20)"),
+          "threshold": integer("low_battery: battery % threshold (default 20)"),
           "days": number("stale: inactivity threshold in days (default 7)"),
           "include_warnings": boolean("deprecated: also list warning-level items"),
           "path": string("large_files: directory to scan (default the install folder)"),
           "min_mb": number("large_files: minimum size in MB (default 10)"),
-          "max_results": number("large_files: most files to return (default 50)"),
+          "max_results": integer("large_files: most files to return (default 50)"),
       },
       required=["check"])
 def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=None,
@@ -273,11 +274,12 @@ def audit(ctx, check, threshold=None, days=None, include_warnings=None, path=Non
           "limit, once per key and tool a minute). Each "
           "entry gives the time, the access key's NAME (never the key), the tool, its "
           "arguments with every known secret blanked (including the full Python or script "
-          "it ran), the outcome (ok, failed, refused, running for a background job, "
+          "it ran), the object it changed as it was just before (object: kind, id, name and, "
+          "under was, the old value or state), the outcome (ok, failed, refused, running for a background job, "
           "whose end has its own 'job finished' entry, or awaiting confirmation for a call "
           "the confirm step held; a `confirm` that was refused is kept too) and how long it "
           "took. Newest first. A key without admin scope sees every entry, but an admin "
-          "call's arguments and error text are left out for it (args_withheld says so). "
+          "call's arguments, object and error text are left out for it (args_withheld says so). "
           "Filters match exactly, ignoring case. Argument text is cut to 200 characters "
           "unless full=true. A search reads at most 20,000 entries; if it stops there the "
           "reply says scan_limit_reached, so narrow it with since. Kept in monthly files in "

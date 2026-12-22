@@ -21,18 +21,17 @@ Tools:
   - log_message(message, level)     : write a message to the Indigo on-screen log
 """
 
+import io
 import logging
 import os
 import re
 import shutil
-import socket
 import stat as _stat
-import sys
 import tempfile
-import traceback as _traceback
+import tokenize
+import warnings
 from datetime import datetime, timedelta
-from collections import Counter
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 try:
     import indigo
@@ -40,9 +39,8 @@ except ImportError:
     pass
 
 from ...client_setup import PROXY_NAME, scripts_dir_for
-from ...common import exec_lock
-from ...common.output_clip import clip_into
-from ...common.text_safety import server_log
+from ...common import exec_lock, run_host
+from ...common.text_safety import exception_text, server_log
 from ..base_handler import BaseToolHandler, CallerError
 from typing import TYPE_CHECKING
 
@@ -58,15 +56,22 @@ KEEP_BACKUP_DAYS = 30
 NEW_SCRIPT_MODE = 0o644
 
 
+# How a backup's name says which script folder it came from. The two folders
+# share one _backups folder, and may each hold a script of the same name.
+_FOLDER_TAGS = {"Python Scripts": "python-scripts", "Scripts": "scripts"}
+
+
 def _backup_name_re(stem: str) -> "re.Pattern":
-    """Matches ONLY "<stem>.<timestamp>.py", the names _make_backup writes.
+    """Matches ONLY "<stem>.<timestamp>.<folder>.py", the names _make_backup
+    writes, and "<stem>.<timestamp>.py", as it wrote them before 22-12-2026.
 
     One pattern for pruning and listing: a plain startswith("<stem>.") also
     matches a SIBLING script whose name starts with this one plus a dot (e.g.
     'foo' would sweep up 'foo.bar' backups)."""
     # Case-blind, like the disk (APFS): backups written under two spellings
     # of one script's name are one script's backups (finding 90).
-    return re.compile(r"^" + re.escape(stem) + r"\.(\d{8}_\d{6}(?:_\d+)?)\.py$", re.IGNORECASE)
+    return re.compile(r"^" + re.escape(stem) + r"\.(\d{8}_\d{6}(?:_\d+)?)(?:\.("
+                      + "|".join(_FOLDER_TAGS.values()) + r"))?\.py$", re.IGNORECASE)
 
 
 def _script_stem(name: str) -> str:
@@ -74,113 +79,6 @@ def _script_stem(name: str) -> str:
     also cut it out of the MIDDLE of a name ('a.py_old.py' -> 'a_old')."""
     base = os.path.basename((name or "").strip())
     return base[:-3] if base.endswith(".py") else base
-
-
-def _exit_failure(exc: SystemExit) -> Optional[str]:
-    """None when sys.exit() meant success (no code, None or 0), else the
-    failure text. sys.exit(1) and sys.exit("message") are failures, and used to
-    be reported as a clean run."""
-    code = exc.code
-    if code is None or code == 0:
-        return None
-    return f"SystemExit: {code}"
-
-
-
-class _RunPath(list):
-    """sys.path while one run_script run goes on. It notes what the run's own
-    threads add and remove, so that afterwards only those changes are undone:
-    an entry another part of the plugin host adds meanwhile stays (audit C12).
-    """
-
-    def __init__(self, items, is_run_thread: Callable[[], bool]):
-        super().__init__(items)
-        self._is_run_thread = is_run_thread
-        self.added: Counter = Counter()
-        self.removed: Counter = Counter()
-
-    def _note(self, before: list) -> None:
-        after = Counter(self)
-        was = Counter(before)
-        self.added.update(after - was)
-        self.removed.update(was - after)
-
-
-def _tracked(name: str):
-    plain = getattr(list, name)
-
-    def method(self, *args, **kwargs):
-        if not self._is_run_thread():
-            return plain(self, *args, **kwargs)
-        before = list(self)
-        out = plain(self, *args, **kwargs)
-        self._note(before)
-        return out
-
-    method.__name__ = name
-    return method
-
-
-for _name in ("append", "insert", "extend", "remove", "pop", "clear", "sort", "reverse",
-              "__setitem__", "__delitem__", "__iadd__"):
-    setattr(_RunPath, _name, _tracked(_name))
-
-
-def _watch_path(is_run_thread: Callable[[], bool]) -> Tuple[list, "_RunPath"]:
-    """Put a _RunPath in place of sys.path; returns (the original list, the watch)."""
-    original = sys.path
-    watch = _RunPath(original, is_run_thread)
-    sys.path = watch
-    return original, watch
-
-
-def _restore_path(original: list, watch: "_RunPath", saved_path: list) -> None:
-    """Undo only what the run added to or removed from sys.path, keeping
-    anything else changed meanwhile, and put the original list object back."""
-    if sys.path is not watch and isinstance(sys.path, list):
-        # The run replaced sys.path outright: everything it holds now that the
-        # run started without is the run's.
-        watch.added.update(Counter(sys.path) - Counter(saved_path))
-        watch.removed.update(Counter(saved_path) - Counter(sys.path))
-    current = sys.path if sys.path is not watch and isinstance(sys.path, list) else watch
-    net_added = watch.added - watch.removed
-    net_removed = watch.removed - watch.added
-    # The run's changes went to the watch, never to the original list, so the
-    # original needs none of them undone. What it does need is any change
-    # another part of the host made meanwhile through the watch (sys.path).
-    # Changes made straight to the original object, by code that kept a
-    # reference to it, are already there and are kept (audit D10). Applied
-    # in place, so the original list object is the one put back.
-    others_added = (Counter(current) - Counter(saved_path)) - net_added
-    others_removed = (Counter(saved_path) - Counter(current)) - net_removed
-    for entry, count in others_removed.items():
-        for _ in range(count):
-            if entry in original:
-                original.remove(entry)
-    for entry, count in others_added.items():
-        for _ in range(count):
-            where = current.index(entry) if entry in current else len(original)
-            original.insert(min(where, len(original)), entry)
-    sys.path = original
-
-
-def _restore_host(saved_path: list, saved_cwd: str, saved_timeout: Any,
-                  path_watch: Optional[Tuple[list, "_RunPath"]] = None) -> None:
-    """Put back what a script run changed in the shared plugin host: the
-    module search path (only what the run itself changed), the working folder
-    and the default socket timeout. Imported modules are left cached (see
-    run_script's description)."""
-    if path_watch is not None:
-        _restore_path(path_watch[0], path_watch[1], saved_path)
-    elif sys.path != saved_path:
-        sys.path[:] = saved_path
-    try:
-        if os.getcwd() != saved_cwd:
-            os.chdir(saved_cwd)
-    except OSError:
-        pass
-    if socket.getdefaulttimeout() != saved_timeout:
-        socket.setdefaulttimeout(saved_timeout)
 
 
 def _scripts_dir() -> str:
@@ -294,6 +192,35 @@ def _folder_for(folder: str, name: str, allow_backups: bool = False) -> str:
         f"Give the script's name on its own, or with one of those folders.")
 
 
+def _checked_name(name: str) -> Tuple[str, str]:
+    """(folder part, file name ending in .py) of a caller's script name."""
+    folder, base = _split_name(name)
+    if not base or base in (".", "..") or "\0" in folder + base:
+        raise ScriptFolderError("That is not a script's name: give a file name such as "
+                                "'MyScript.py'. Nothing was done.")
+    return folder, base if base.endswith(".py") else base + ".py"
+
+
+def _within_reach(path: str) -> bool:
+    """Whether the file a path really leads to is inside a script folder, at
+    any depth. The one rule for a link, however the script was named."""
+    full = os.path.realpath(path)
+    return any(full == home or full.startswith(home + os.sep)
+               for home in map(os.path.realpath, _all_scripts_dirs() + [_scripts_dir()]))
+
+
+def _also_in(name: str, path: str) -> Dict[str, str]:
+    """{"also_in": the other script} when a script named without its folder is
+    in both script folders, so the caller can see which one was used."""
+    if _split_name(name)[0]:
+        return {}
+    for folder in _all_scripts_dirs():
+        other = os.path.join(folder, _on_disk_name(folder, os.path.basename(path)))
+        if not _same_folder(folder, os.path.dirname(path)) and os.path.isfile(other):
+            return {"also_in": other}
+    return {}
+
+
 def _resolve(name: str, allow_backups: bool = False) -> str:
     """
     Return full path for a script name (adds .py if missing).
@@ -305,49 +232,46 @@ def _resolve(name: str, allow_backups: bool = False) -> str:
     file name instead. Either way the real path is asserted to live inside an
     allowed folder, which catches a symlink pointing outside.
     """
-    folder, name = _split_name(name)
-    if not name or name in (".", "..") or "\0" in name:
-        raise ValueError("Invalid script name")
-    if not name.endswith(".py"):
-        name = name + ".py"
+    folder, name = _checked_name(name)
     if is_protected_script(name):
         raise ProtectedScriptError(name)
     if folder:
         return _resolve_in(folder, name, allow_backups)
 
-    allowed = [os.path.realpath(d) for d in (_all_scripts_dirs() + [_scripts_dir()])]
-
-    def _contained(path: str) -> bool:
-        full = os.path.realpath(path)
-        return any(full == a or full.startswith(a + os.sep) for a in allowed)
-
     for folder in _all_scripts_dirs():
         candidate = os.path.join(folder, _on_disk_name(folder, name))
-        if os.path.isfile(candidate) and _contained(candidate):
-            if is_protected_script(candidate):
+        if os.path.isfile(candidate) and _within_reach(candidate):
+            if is_protected_script(candidate) or _is_proxy_backup(candidate):
                 raise ProtectedScriptError(name)
             return candidate
     # Not found in any folder — return path in primary folder for creation
     target = os.path.join(_scripts_dir(), name)
-    if not _contained(target):
-        raise ValueError("Resolved script path escapes the scripts folder")
+    if not _within_reach(target):
+        raise ScriptFolderError(_LINK_REFUSAL.format(name=name, home=os.path.dirname(target)))
     if is_protected_script(target):
         raise ProtectedScriptError(name)
     return target
+
+
+_LINK_REFUSAL = ("'{name}' in '{home}' is a link that leads outside the script folders, so the "
+                 "script tools leave it alone. Nothing was done.")
+
+
+def _is_proxy_backup(path: str) -> bool:
+    """Whether a path leads to a backup of the proxy, which holds the access
+    key as the proxy does."""
+    return os.path.basename(os.path.realpath(path)).casefold().startswith(
+        PROXY_NAME.casefold()[:-3] + ".")
 
 
 def _resolve_in(folder: str, name: str, allow_backups: bool) -> str:
     """The path of a script named together with its folder."""
     home = _folder_for(folder, os.path.join(folder, name), allow_backups)
     path = os.path.join(home, _on_disk_name(home, name))
-    # A backup of the proxy would hold the access key as the proxy does.
-    if is_protected_script(path) or \
-            name.casefold().startswith(PROXY_NAME.casefold()[:-3] + "."):
+    if is_protected_script(path) or _is_proxy_backup(path) or _is_proxy_backup(name):
         raise ProtectedScriptError(name)
-    if not _same_folder(os.path.dirname(os.path.realpath(path)), home):
-        raise ScriptFolderError(f"'{name}' in '{home}' is a link that leads to another "
-                                f"folder, so the script tools leave it alone. Nothing was "
-                                f"done.")
+    if not _within_reach(path):
+        raise ScriptFolderError(_LINK_REFUSAL.format(name=name, home=home))
     return path
 
 
@@ -381,6 +305,61 @@ def _content_problem(content: Any) -> Optional[str]:
     return None
 
 
+def _python_problem(content: str, path: str) -> Dict[str, Any]:
+    """What is wrong with the saved text as Python, found by compiling it as
+    Python would read the file, without running it. Fields for the reply, or
+    {} for none. The text is saved all the same: it may be half finished."""
+    data = content.encode("utf-8")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")     # a warning is not a refusal, nor for the log
+            compile(data, path, "exec", dont_inherit=True)
+        encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+    except SyntaxError as exc:
+        return {"syntax_error": {"line": exc.lineno, "message": str(exc.msg)},
+                "warning": ("The script is saved, but it is not valid Python"
+                            + (f" (line {exc.lineno}: {exc.msg})" if exc.lineno
+                               else f" ({exc.msg})")
+                            + ", so it cannot run until that is put right.")}
+    except Exception as exc:                    # noqa: BLE001 - too deep, too large
+        return {"warning": f"The script is saved, but Python could not check it "
+                           f"({exception_text(exc)[:200]})."}
+    if not encoding.startswith("utf-8") and not content.isascii():
+        return {"warning": (f"The script is saved as UTF-8, but its first lines tell Python to "
+                            f"read it as {encoding}, so its accented letters will be read "
+                            f"wrongly. Change that line to utf-8.")}
+    return {}
+
+
+def _read_source(path: str) -> Tuple[str, Dict[str, Any]]:
+    """(text, extra reply fields) of a script, read as Python reads it: a byte
+    order mark is dropped and a declared encoding followed. A file that is not
+    what it says it is comes back read as UTF-8, with a warning, and with
+    replacement characters if it is not that either."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    extra: Dict[str, Any] = {}
+    try:
+        encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+        text = data.decode(encoding)
+        if not encoding.startswith("utf-8"):
+            extra = {"encoding": encoding,
+                     "warning": (f"This file is saved as {encoding}. write_script saves UTF-8, "
+                                 f"so if you write this text back, change the coding line to "
+                                 f"utf-8 as well.")}
+    except (SyntaxError, UnicodeDecodeError, LookupError):
+        text = data.decode("utf-8", errors="replace")
+        if "\ufffd" in text:
+            extra = {"warning": ("This file could not be read in the encoding it is meant to be "
+                                 "in, so some characters are shown as U+FFFD. Do not write this "
+                                 "text back: it would save the damage.")}
+        else:
+            extra = {"warning": ("Python cannot read this file in the encoding its coding line "
+                                 "names, so it will not run. It was read here as UTF-8 and is "
+                                 "shown whole. Change that line to utf-8.")}
+    return text.replace("\r\n", "\n").replace("\r", "\n"), extra
+
+
 def _holds_already(path: str, content: str) -> bool:
     """Whether the file is byte for byte what `content` would be written as.
     A file that cannot be read counts as different, so the write goes on."""
@@ -403,7 +382,7 @@ def _backup_time(stamp: str) -> Optional[datetime]:
 
 def _make_backup(script_path: str) -> Optional[str]:
     """
-    Copy script_path to _backups/<name>.YYYYMMDD_HHMMSS.py.
+    Copy script_path to _backups/<name>.YYYYMMDD_HHMMSS_ffffff.<folder>.py.
     Then removes backups that are both past the newest MAX_BACKUPS_PER_SCRIPT
     and more than KEEP_BACKUP_DAYS old.
     Returns backup path or None on failure.
@@ -416,7 +395,8 @@ def _make_backup(script_path: str) -> Optional[str]:
     # Microsecond precision so two writes in the same second cannot collide and
     # silently overwrite the earlier backup.
     ts   = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dest = os.path.join(backup_dir, f"{stem}.{ts}.py")
+    tag  = _FOLDER_TAGS.get(os.path.basename(os.path.dirname(script_path)))
+    dest = os.path.join(backup_dir, f"{stem}.{ts}.{tag}.py" if tag else f"{stem}.{ts}.py")
 
     try:
         shutil.copy2(script_path, dest)
@@ -427,12 +407,19 @@ def _make_backup(script_path: str) -> Optional[str]:
     # plain startswith("<stem>.") also matches a SIBLING script whose name starts
     # with this one plus a dot (e.g. pruning 'foo' would sweep 'foo.bar' backups,
     # or delete the backup just created). Requiring a timestamp after the dot
-    # confines the prune to this script's own backups.
+    # confines the prune to this script's own backups. The other folder's script
+    # of the same name keeps its own; a backup with no folder in its name is
+    # taken for the script the bare name means.
     try:
+        ours = {tag}
+        first = next((d for d in _all_scripts_dirs() if os.path.isfile(os.path.join(d, base))),
+                     None)
+        if first is None or _same_folder(first, os.path.dirname(script_path)):
+            ours.add(None)
         ts_re = _backup_name_re(stem)
-        backups = sorted(
-            ((ts_re.match(e.name).group(1), e.path) for e in os.scandir(backup_dir)
-             if ts_re.match(e.name)), reverse=True)
+        found = ((ts_re.match(e.name), e.path) for e in os.scandir(backup_dir))
+        backups = sorted(((m.group(1), path) for m, path in found
+                          if m and (m.group(2) and m.group(2).lower()) in ours), reverse=True)
         oldest_kept = datetime.now() - timedelta(days=KEEP_BACKUP_DAYS)
         for stamp, path in backups[MAX_BACKUPS_PER_SCRIPT:]:
             taken = _backup_time(stamp)
@@ -451,6 +438,12 @@ _LOG_MESSAGE_LEVELS = ("INFO", "WARNING", "ERROR", "DEBUG", "CRITICAL")
 # Other spellings read as one of those, in any case: "WARN" and an empty level
 # were honoured before 3.12.4 and still are.
 _LOG_MESSAGE_ALIASES = {"WARN": "WARNING", "": "INFO"}
+
+
+def _refused(why: str) -> Dict[str, Any]:
+    """An ordinary refusal: fixed words about what the caller sent, marked so
+    that the dispatcher's error scrub lets the caller see them."""
+    return {"success": False, "argument_refused": True, "error": why}
 
 
 class ScriptToolsHandler(BaseToolHandler):
@@ -488,8 +481,7 @@ class ScriptToolsHandler(BaseToolHandler):
             if not os.path.isfile(path):
                 return {"success": False,
                         "error": f"Script '{name}' not found at {path}"}
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                content = fh.read()
+            content, extra = _read_source(path)
             stat = os.stat(path)
             result = {
                 "success":      True,
@@ -500,6 +492,7 @@ class ScriptToolsHandler(BaseToolHandler):
                 "modified":     datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
                 "lines":        content.count("\n") + 1,
                 "content":      content,
+                **extra, **_also_in(name, path),
             }
             self.log_tool_outcome("read_script", True,
                                   f"Read {result['lines']} lines from '{name}'")
@@ -521,13 +514,12 @@ class ScriptToolsHandler(BaseToolHandler):
         self.log_incoming_request("write_script", {"name": name})
         problem = _content_problem(content)
         if problem:
-            return {"success": False, "error": f"Script '{name}' not written: {problem}."}
+            return _refused(f"Script '{name}' not written: {problem}.")
         try:
             path = _resolve(name)
             if not os.path.isfile(path):
-                return {"success": False,
-                        "error": (f"Script '{name}' does not exist. To create a new "
-                                  f"script, call write_script with create=true.")}
+                return _refused(f"Script '{name}' does not exist. To create a new "
+                                f"script, call write_script with create=true.")
 
             if _holds_already(path, content):
                 message = (f"'{path}' already holds exactly this text, so nothing was "
@@ -535,7 +527,8 @@ class ScriptToolsHandler(BaseToolHandler):
                 self.log_tool_outcome("write_script", True, message)
                 return {"success": True, "name": os.path.basename(path), "path": path,
                         "lines": content.count("\n") + 1, "unchanged": True,
-                        "message": message}
+                        "message": message, **_python_problem(content, path),
+                        **_also_in(name, path)}
 
             # Refuse to overwrite a live script if the pre-write backup failed —
             # the whole point of the auto-backup is to make this reversible. A
@@ -546,7 +539,7 @@ class ScriptToolsHandler(BaseToolHandler):
                 msg = (f"Refusing to overwrite '{name}' — the pre-write backup "
                        f"failed (disk full or permissions?). No changes made.")
                 self.log_tool_outcome("write_script", False, msg)
-                return {"success": False, "error": msg}
+                return _refused(msg)
 
             # Atomic write: stage to a temp file in the SAME directory, then
             # os.replace() so an interrupted write can never leave the live
@@ -582,6 +575,7 @@ class ScriptToolsHandler(BaseToolHandler):
                 "lines":   lines,
                 "backup":  backup,
                 "message": f"Script '{name}' updated ({lines} lines). Backup: {backup}",
+                **_python_problem(content, path), **_also_in(name, path),
             }
             self.log_tool_outcome("write_script", True, result["message"])
             return result
@@ -600,13 +594,13 @@ class ScriptToolsHandler(BaseToolHandler):
         self.log_incoming_request("create_script", {"name": name})
         problem = _content_problem(content)
         if problem:
-            return {"success": False, "error": f"Script '{name}' not created: {problem}."}
+            return _refused(f"Script '{name}' not created: {problem}.")
         try:
             path = _resolve(name)
+            exists = (f"Script '{name}' already exists. To update it, call write_script "
+                      f"without create (a backup is kept).")
             if os.path.isfile(path):
-                return {"success": False,
-                        "error": (f"Script '{name}' already exists. To update it, "
-                                  f"call write_script without create (a backup is kept).")}
+                return _refused(exists)
 
             os.makedirs(os.path.dirname(path), exist_ok=True)
             # "x" fails if the file appeared since the check above, rather than
@@ -614,9 +608,7 @@ class ScriptToolsHandler(BaseToolHandler):
             try:
                 fh = open(path, "x", encoding="utf-8")
             except FileExistsError:
-                return {"success": False,
-                        "error": (f"Script '{name}' already exists. To update it, "
-                                  f"call write_script without create (a backup is kept).")}
+                return _refused(exists)
             try:
                 with fh:
                     os.fchmod(fh.fileno(), NEW_SCRIPT_MODE)
@@ -637,6 +629,7 @@ class ScriptToolsHandler(BaseToolHandler):
                 "path":    path,
                 "lines":   lines,
                 "message": f"Script '{name}' created ({lines} lines)",
+                **_python_problem(content, path),
             }
             self.log_tool_outcome("create_script", True, result["message"])
             return result
@@ -673,12 +666,13 @@ class ScriptToolsHandler(BaseToolHandler):
                     dest = os.path.join(archive_dir, f"{stem}.{ts}_{n}.py")
                     n += 1
 
+            also = _also_in(name, path)
             shutil.move(path, dest)
             result = {
                 "success":  True,
                 "name":     os.path.basename(path),
                 "archived": dest,
-                "message":  f"Script '{name}' archived to {dest}",
+                "message":  f"Script '{name}' archived to {dest}", **also,
             }
             self.log_tool_outcome("delete_script", True, result["message"])
             return result
@@ -720,56 +714,33 @@ class ScriptToolsHandler(BaseToolHandler):
                 return {"success": False,
                         "error": f"Script '{name}' not found at {path}"}
 
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            # The bytes, so that Python itself reads the byte order mark and
+            # the coding line, and refuses a wrong one aloud.
+            with open(path, "rb") as fh:
                 source = fh.read()
 
-            def _work() -> Dict[str, Any]:
-                error_msg = tb_text = None
-                # The script runs inside Claude Bridge's own plugin host, not
-                # in a process of its own as Indigo runs a script file. Put
-                # back the search path and the working folder it changed, so
-                # a script that inserts into sys.path on every run does not
-                # grow it for ever and a chdir does not move the plugin.
-                saved_path, saved_cwd = list(sys.path), os.getcwd()
-                saved_timeout = socket.getdefaulttimeout()
-                with exec_lock.captured_output() as (captured_out, captured_err):
-                    route = exec_lock.current_route()
-                    path_watch = _watch_path(lambda: exec_lock.current_route() is route)
-                    try:
-                        code = compile(source, path, "exec")
-                        ns = {"__file__": path, "__name__": "__main__", "indigo": indigo}
-                        try:
-                            exec(code, ns)  # noqa: S102
-                        except SystemExit as exc:
-                            # sys.exit() / sys.exit(0) is a clean finish; any
-                            # other code is the script saying it failed.
-                            error_msg = _exit_failure(exc)
-                        except Exception as exc:
-                            # Type included: a KeyError used to arrive as 'foo'.
-                            error_msg = f"{type(exc).__name__}: {exc}"
-                            tb_text = _traceback.format_exc()
-                    except SyntaxError as exc:
-                        error_msg = f"{type(exc).__name__}: {exc}"
-                        tb_text = _traceback.format_exc()
-                    finally:
-                        _restore_host(saved_path, saved_cwd, saved_timeout, path_watch)
+            def _body(ns: Dict[str, Any]) -> None:
+                exec(compile(source, path, "exec", dont_inherit=True), ns)  # noqa: S102
 
-                failed = error_msg is not None
-                result = {"success": not failed,
-                          "name": os.path.basename(path), "path": path}
-                clip_into(result, "stdout", captured_out.getvalue(), 4000,
-                          failed=failed, total=captured_out.total)
-                clip_into(result, "stderr", captured_err.getvalue(), 2000,
-                          failed=failed, total=captured_err.total)
-                if error_msg:
-                    result["error"] = error_msg
-                    clip_into(result, "traceback", tb_text, 4000, keep="tail", failed=True)
+            also = _also_in(name, path)
+
+            def _work() -> Dict[str, Any]:
+                # The script runs inside Claude Bridge's own plugin host, not
+                # in a process of its own as Indigo runs a script file.
+                # run_host puts back what it changes there.
+                outcome = run_host.run("__main__", _body, __file__=path, indigo=indigo)
+                result = {"success": False,
+                          "name": os.path.basename(path), "path": path, **also}
+                outcome.add_to(result, 4000, 2000)
+                if result["success"] and outcome.printed_nothing:
+                    result["note"] = run_host.NOTHING_PRINTED
                 # A failure here is the SCRIPT's, reported to the caller in the
                 # reply — not a fault in Claude Bridge — so it logs at DEBUG and
                 # never reaches the event log as a red error.
                 self.log_tool_outcome(
                     "run_script", result["success"],
-                    f"Ran '{name}'" + (f" — ERROR: {error_msg}" if error_msg else ""),
+                    f"Ran '{name}'" + (f" — ERROR: {result['error']}" if "error" in result
+                                       else ""),
                     level=logging.DEBUG)
                 return result
 
@@ -836,26 +807,32 @@ class ScriptToolsHandler(BaseToolHandler):
         """List auto-backups available for a given script name."""
         self.log_incoming_request("list_script_backups", {"name": name})
         try:
-            if is_protected_script(_script_stem(name) + ".py"):
+            folder, base = _checked_name(name)
+            if is_protected_script(base):
                 raise ProtectedScriptError(name)
-            folder, _base = _split_name(name)
-            if folder:
-                _folder_for(folder, name)       # refuses any but a script folder
+            wanted = None
+            if folder:                          # refuses any but a script folder
+                wanted = os.path.basename(_folder_for(folder, name))
             backup_dir = _backup_dir()
-            ts_re      = _backup_name_re(_script_stem(name))
+            ts_re      = _backup_name_re(_script_stem(base))
+            folders    = {tag: folder for folder, tag in _FOLDER_TAGS.items()}
 
             backups = []
             if os.path.isdir(backup_dir):
-                for entry in sorted(os.scandir(backup_dir), key=lambda e: e.name):
-                    if ts_re.match(entry.name):
-                        stat = entry.stat()
-                        backups.append({
-                            "filename": entry.name,
-                            "path":     entry.path,
-                            "size_kb":  round(stat.st_size / 1024, 1),
-                            "created":  datetime.fromtimestamp(
-                                stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                        })
+                found = [(m, e) for e in os.scandir(backup_dir) if (m := ts_re.match(e.name))]
+                for match, entry in sorted(found, key=lambda pair: pair[0].group(1)):
+                    # None for a backup made before the name said so.
+                    origin = folders.get((match.group(2) or "").lower())
+                    if wanted and origin and origin != wanted:
+                        continue
+                    taken = _backup_time(match.group(1))
+                    backups.append({
+                        "filename":    entry.name,
+                        "path":        entry.path,
+                        "from_folder": origin,
+                        "size_kb":     round(entry.stat().st_size / 1024, 1),
+                        "created":     taken and taken.strftime("%Y-%m-%d %H:%M"),
+                    })
 
             result = {
                 "success": True,

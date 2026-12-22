@@ -2,7 +2,10 @@
 State filtering utilities for Indigo entities.
 """
 
-from typing import Dict, List, Any, Optional
+from collections import Counter
+from datetime import datetime, timedelta
+from difflib import SequenceMatcher
+from typing import Dict, Iterable, List, Any, Optional, Tuple
 import functools
 import re
 
@@ -406,6 +409,181 @@ def check_conditions(conditions: Any) -> None:
                 raise ValueError(f"state_filter '{key}': {why}")
 
 
+_ORDERING  = ("gt", "gte", "lt", "lte")
+_OPERATORS = ("eq", "ne", *_ORDERING, "contains", "regex")
+_AGO       = re.compile(r"-\s*([0-9]{1,6})\s*([smhdw])", re.IGNORECASE)
+_AGO_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+
+
+def _moment(value: Any, relative: bool = False) -> Optional[datetime]:
+    """`value` as a time by this Mac's clock, or None: a datetime, ISO text,
+    or with `relative` a while ago ("-10m", "-1h", "-2d")."""
+    try:
+        if isinstance(value, str):
+            ago = _AGO.fullmatch(value.strip()) if relative else None
+            if ago:
+                return datetime.now() - timedelta(**{_AGO_UNITS[ago[2].lower()]: int(ago[1])})
+            value = datetime.fromisoformat(value.strip())
+        if not isinstance(value, datetime):
+            return None
+        return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
+    except (ValueError, OverflowError):
+        return None
+
+
+def _in_order(value: Any, expected: Any) -> Optional[Tuple[Any, Any]]:
+    """The two as numbers, or else as times, ready to compare; None when they
+    are neither. Indigo holds many figures as text ("72.5"), so numbers first."""
+    try:
+        return float(value), float(expected)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    when, limit = _moment(value), _moment(expected, relative=True)
+    return None if when is None or limit is None else (when, limit)
+
+
+def held(entity: Dict[str, Any], key: str) -> Tuple[bool, Any]:
+    """(whether the device has it, its value): a property of that name, or
+    else a state. An empty property does not hide a state of the same name.
+    A filter and a list's `fields` both read through here."""
+    states = entity["states"] if "states" in entity and entity["states"] else {}
+    if key in entity and (entity[key] is not None or key not in states):
+        return True, entity[key]
+    return (True, states[key]) if key in states else (False, None)
+
+
+def filter_problem(conditions: Any) -> Optional[str]:
+    """Why a state_filter cannot be used, by name, or None. For the tools, which
+    refuse it. A stored webhook goes through check_conditions alone: a
+    condition that was accepted once must not switch a subscription off."""
+    if not isinstance(conditions, dict):
+        return 'state_filter must be an object, such as {"onState": true}'
+    for key, condition in conditions.items():
+        if not isinstance(condition, dict):
+            continue
+        for operator, expected in condition.items():
+            if operator not in _OPERATORS:
+                return (f"state_filter '{key}': '{operator}' is not an operator. Use "
+                        f"{', '.join(_OPERATORS)}.")
+            if operator in _ORDERING and _in_order(expected, expected) is None \
+                    and _moment(expected, relative=True) is None:
+                return (f"state_filter '{key}': {operator} needs a number or a time (an ISO "
+                        f"date-time, or a while ago such as -10m, -1h or -2d), got "
+                        f"{expected!r}.")
+    try:
+        check_conditions(conditions)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def not_comparable(entity: Dict[str, Any], key: str, condition: Any) -> str:
+    """The operator of this condition that cannot be judged on this device's
+    value, or "". A device without the value has nothing to compare."""
+    if not isinstance(condition, dict):
+        return ""
+    value = held(entity, key)[1]
+    if value is None:
+        return ""
+    return next((op for op, expected in condition.items()
+                 if op in _ORDERING and _in_order(value, expected) is None), "")
+
+
+def _tests_for_null(condition: Any) -> bool:
+    """Whether a condition asks about null itself, so that an empty value is
+    judged by it and is not one it could say nothing about."""
+    if isinstance(condition, dict):
+        return any(op in ("eq", "ne") and expected is None for op, expected in condition.items())
+    return condition is None
+
+
+def _name_words(name: str) -> set:
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    return {w for w in re.findall(r"[a-z]{3,}", split.lower())} - _PLAIN_WORDS
+
+
+# Words so common in state names that sharing one says nothing.
+_PLAIN_WORDS = frozenset(("state", "status", "level", "value", "mode", "input", "off", "last",
+                          "current", "display", "sensor", "device"))
+_LIKELY_SHOWN = 5
+# How many of the names in one filter are looked up so. Each is compared with
+# every state name there is, and a caller may send hundreds.
+_LIKELY_FOR = 5
+
+
+def _likely_names(key: str, devices: Iterable[Dict[str, Any]]) -> List[str]:
+    """Up to five state names, of these devices, that may be what `key` meant."""
+    counts: Counter = Counter()
+    same = set()
+    want = key.lower()
+    for device in devices:
+        states = [str(name) for name in (device.get("states") or {})]
+        counts.update(name for name in states if "." not in name)
+        same.update(name for name in (*states, *device)
+                    if str(name).lower() == want and name != key)
+    near = []
+    for name, count in counts.items():
+        low = name.lower()
+        if name == key or name in same:
+            continue
+        if min(len(low), len(want)) >= 4 and (want in low or low in want):
+            rank = 1
+        elif _name_words(name) & _name_words(key):
+            rank = 2
+        elif SequenceMatcher(None, low, want).ratio() >= 0.85:
+            rank = 3
+        else:
+            continue
+        near.append((rank, -count, name))
+    return [*sorted(same), *(name for _, _, name in sorted(near))][:_LIKELY_SHOWN]
+
+
+def filter_report(devices: List[Dict[str, Any]], conditions: Dict[str, Any]) -> Dict[str, Any]:
+    """What a state_filter could and could not judge on the devices it was put
+    to, for the reply: {"state_filter_note": ...} and, when no device has a
+    state that was named, {"state_not_found": [...]}. A device without the state
+    is left out of the answer, and saying nothing made "nobody has it" read as
+    "none are"."""
+    if not devices or not conditions:
+        return {}
+    said, missing, looked_up = [], [], 0
+    total = len(devices)
+    for key, condition in conditions.items():
+        # A name with nothing in it gives no reading, unless the condition is
+        # about that: every device has a batteryLevel, and most have none.
+        reads = [held(d, key) for d in devices]
+        for_null = _tests_for_null(condition)
+        without = [d for d, (there, value) in zip(devices, reads)
+                   if not there or (value is None and not for_null)]
+        have = total - len(without)
+        empty = sum(1 for there, _ in reads if there) - have
+        text = (f"{have} of {total} device{'' if total == 1 else 's'} "
+                f"{'has' if total == 1 else 'have'} '{key}'")
+        if without:
+            text += ", and nothing was judged" if not have else "; the others were not judged"
+            if empty and not have:
+                text += f": it is there with no value on {empty}"
+            likely = _likely_names(key, without) if looked_up < _LIKELY_FOR else []
+            looked_up += 1
+            if likely:
+                text += f" (names like it there: {', '.join(likely)})"
+        if not have and not empty:
+            missing.append(key)
+        unread = [op for op in (not_comparable(d, key, condition) for d in devices) if op]
+        if unread:
+            text += (f". On {len(unread)} of them it is neither a number nor a time that "
+                     f"{unread[0]} can compare, so those were not judged")
+        said.append(text + ".")
+        if key == "lastChanged":
+            said.append("lastChanged moves on any state write, not only a change that matters.")
+    if looked_up > _LIKELY_FOR:
+        said.append(f"Names like it were looked for only for the first {_LIKELY_FOR} of these.")
+    out: Dict[str, Any] = {"state_filter_note": " ".join(said)}
+    if missing:
+        out["state_not_found"] = missing
+    return out
+
+
 class StateFilter:
     """Shared state filtering logic for Indigo entities."""
     
@@ -460,16 +638,8 @@ class StateFilter:
             else:
                 # Simple equality check (numeric-aware — Indigo serialises many
                 # states as strings like '72.5', so a raw == to a number misses).
-                # First check direct property
-                if key in entity:
-                    if not StateFilter._loose_eq(entity[key], expected_value):
-                        return False
-                # Then check in states dictionary if present
-                elif "states" in entity and key in entity["states"]:
-                    if not StateFilter._loose_eq(entity["states"][key], expected_value):
-                        return False
-                else:
-                    # State not found, condition fails
+                found, value = held(entity, key)
+                if not found or not StateFilter._loose_eq(value, expected_value):
                     return False
                     
         return True
@@ -520,15 +690,15 @@ class StateFilter:
         Returns:
             True if condition is met
         """
-        # Get the value from entity or states
-        value = None
-        if key in entity:
-            value = entity[key]
-        elif "states" in entity and key in entity["states"]:
-            value = entity["states"][key]
-        else:
+        found, value = held(entity, key)
+        if not found:
             return False
-            
+        if value is None:
+            # Nothing is there to compare: str(None) once made "contains on"
+            # match an empty state. Only a test for null itself is met.
+            return all(operator == "eq" and expected is None
+                       for operator, expected in condition.items())
+
         # Handle different operators.
         #
         # Each branch decides ONLY whether its own operator passed. Operator
@@ -536,17 +706,14 @@ class StateFilter:
         # and not matched` style chain sends a PASSING eq to the final else,
         # which is how a fail-closed default breaks the happy path.
         for operator, expected in condition.items():
-            if operator in ("gt", "gte", "lt", "lte"):
-                # Ordering operators: coerce both operands to float. Indigo
-                # serialises many states as strings (e.g. '72.5') and some are
-                # None — a raw str/None compared to a number raises TypeError in
-                # Python 3.13. Treat a non-numeric operand as 'does not match'
-                # (return False) rather than aborting the whole filter.
-                try:
-                    v = float(value)
-                    e = float(expected)
-                except (TypeError, ValueError):
+            if operator in _ORDERING:
+                # As numbers, or as times. What is neither does not match,
+                # rather than aborting the whole filter; the tools say so
+                # (filter_report) and a webhook logs it.
+                pair = _in_order(value, expected)
+                if pair is None:
                     return False
+                v, e = pair
                 if operator == "gt" and not (v > e):
                     return False
                 if operator == "gte" and not (v >= e):

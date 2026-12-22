@@ -3,76 +3,12 @@ Base handler class for MCP server tools with standardized logging and common fun
 """
 
 import logging
-import re
-import sqlite3
-from typing import Optional
+from typing import Any, Callable, Optional
 
+from ..common.refusals import CallerError, failure_reply, interface_refusal
+from ..common.text_safety import MAX_FAULT_CHARS, MAX_LINE_CHARS, short_label
 
-class CallerError(ValueError):
-    """A request that cannot be carried out as asked (an ambiguous name, an
-    argument out of range). handle_exception reports it to the caller and logs
-    a WARNING, not an ERROR: nothing is wrong with the plugin."""
-
-
-# The whole message Indigo 2025.2 gave, and nothing wider (measured 19-11-2026).
-_NOT_ENABLED = re.compile(r"interface (.+?) is not enabled\.?", re.I)
-
-# DB-API 2.0 drivers name a class InterfaceError too: sqlite3.InterfaceError is
-# one, and the SQL Logger's PostgreSQL driver has its own. A class from one of
-# these modules is a database fault, never Indigo refusing a command.
-_DB_MODULES = frozenset({"sqlite3", "_sqlite3", "postgresql", "psycopg", "psycopg2",
-                         "pg8000", "asyncpg", "pymysql", "MySQLdb", "mysql"})
-
-
-def _from_a_database(e: Exception) -> bool:
-    if isinstance(e, sqlite3.Error):
-        return True
-    return any(set((cls.__module__ or "").split(".")) & _DB_MODULES
-               for cls in type(e).__mro__)
-
-
-def interface_refusal(e: Exception, sent_nothing: bool = False) -> Optional[dict]:
-    """Plain words for Indigo refusing a command because an interface is
-    turned off, or None for anything else.
-
-    Measured on Indigo 2025.2 (19-11-2026): with Interfaces > Z-Wave turned
-    off, sendRaw (device= form), sendConfigParm (nodeId= form),
-    exitInclusionExclusionMode and stopNetworkOptimize each raised
-    InterfaceError "interface Z-Wave is not enabled" within a millisecond, and
-    sent and logged nothing. That is the house's state, not a fault in the
-    plugin, so it is a refusal (a WARNING), never a red Error.
-
-    Only that measured case is a refusal: the class must be named
-    InterfaceError somewhere in its MRO (the record names the class only, and
-    Indigo offers it as indigo.PluginBase.InterfaceError, which this module
-    does not import), must not come from a database driver, and its message
-    must be "interface <name> is not enabled" and nothing else. Every other
-    InterfaceError stays an Error.
-
-    sent_nothing: the caller's command is one of those measured to send
-    nothing; only then does the reply say "Nothing was sent". For any other
-    command (a ping, starting a heal, entering inclusion or exclusion) Indigo
-    refusing it is fact, and whether it sent nothing is not measured."""
-    if not any(cls.__name__ == "InterfaceError" for cls in type(e).__mro__):
-        return None
-    if _from_a_database(e):
-        return None
-    said = str(e).strip()
-    match = _NOT_ENABLED.fullmatch(said)
-    if not match:
-        return None
-    name = match.group(1).strip()
-    what = (f"Nothing was sent: {name} is turned off in Indigo." if sent_nothing
-            else f"{name} is turned off in Indigo.")
-    return {
-        "success": False,
-        "refused": "interface_not_enabled",
-        "interface": name,
-        "indigo_error": f"InterfaceError: {said}",
-        "error": (f"Indigo refused it ({said}). {what} Interfaces > {name} > Enable in "
-                  f"the Indigo client turns it back on, but leave it off if it was turned "
-                  f"off on purpose, for example while a controller backup runs."),
-    }
+__all__ = ["BaseToolHandler", "CallerError", "interface_refusal"]
 
 
 class BaseToolHandler:
@@ -108,6 +44,10 @@ class BaseToolHandler:
                 f"'Plugin' logger (timestamp formatting may differ)"
             )
     
+    def _line(self, message: str, limit: int = MAX_LINE_CHARS) -> str:
+        """One log line, however long the names and values a caller sent."""
+        return f"[{self.tool_name}]: {short_label(message, limit)}"
+
     def info_log(self, message: str) -> None:
         """
         Log an info message with standardized format.
@@ -115,7 +55,7 @@ class BaseToolHandler:
         Args:
             message: The message to log
         """
-        self.logger.info(f"[{self.tool_name}]: {message}")
+        self.logger.info(self._line(message))
     
     def debug_log(self, message: str) -> None:
         """
@@ -124,7 +64,7 @@ class BaseToolHandler:
         Args:
             message: The message to log
         """
-        self.logger.debug(f"[{self.tool_name}]: {message}")
+        self.logger.debug(self._line(message))
     
     def warning_log(self, message: str) -> None:
         """
@@ -133,7 +73,7 @@ class BaseToolHandler:
         Args:
             message: The message to log
         """
-        self.logger.warning(f"[{self.tool_name}]: {message}")
+        self.logger.warning(self._line(message))
     
     def error_log(self, message: str) -> None:
         """
@@ -142,8 +82,19 @@ class BaseToolHandler:
         Args:
             message: The message to log
         """
-        self.logger.error(f"[{self.tool_name}]: {message}")
+        self.logger.error(self._line(message, MAX_FAULT_CHARS))
     
+    @staticmethod
+    def name_for_log(read: Callable[[Any], Optional[dict]], object_id: Any) -> str:
+        """The name of what a command acts on, for its log line and its reply,
+        by `read` (the data provider's get_device and its fellows), or "ID n".
+        A name that cannot be read is no reason to leave a lamp on or a group
+        not run: the command itself says what went wrong."""
+        try:
+            return (read(object_id) or {}).get("name") or f"ID {object_id}"
+        except Exception:                                          # noqa: BLE001
+            return f"ID {object_id}"
+
     def handle_exception(self, e: Exception, context: str = "") -> dict:
         """
         Handle exceptions with standardized error reporting.
@@ -155,28 +106,10 @@ class BaseToolHandler:
         Returns:
             Dictionary with error information
         """
-        refusal = interface_refusal(e, sent_nothing=context in self.SENT_NOTHING_MEASURED)
-        if refusal is not None:
-            where = f"{self.tool_name} ({context})" if context else self.tool_name
-            self.logger.warning(f"[{where}]: {refusal['error']}")
-            return {**refusal, "tool": self.tool_name, "context": context}
-
-        error_message = f"Error in {self.tool_name}"
-        if context:
-            error_message += f" ({context})"
-        error_message += f": {str(e)}"
-
-        if isinstance(e, CallerError):
-            self.warning_log(error_message)
-        else:
-            self.error_log(error_message)
-        
-        return {
-            "error": str(e),
-            "tool": self.tool_name,
-            "context": context,
-            "success": False
-        }
+        where = f"{self.tool_name} ({context})" if context else self.tool_name
+        reply = failure_reply(e, self.logger, where,
+                              sent_nothing=context in self.SENT_NOTHING_MEASURED)
+        return {**reply, "tool": self.tool_name, "context": context}
     
     def log_incoming_request(self, operation: str, params: dict = None) -> None:
         """
@@ -237,7 +170,7 @@ class BaseToolHandler:
         
         if level is None:
             level = logging.DEBUG if success else logging.WARNING
-        self.logger.log(level, f"[{self.tool_name}]: {message}")
+        self.logger.log(level, self._line(message))
     
     def _get_operation_emoji(self, operation: str) -> str:
         """

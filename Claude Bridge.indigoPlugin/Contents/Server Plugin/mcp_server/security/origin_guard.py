@@ -94,27 +94,63 @@ def discover_own_hosts() -> Set[str]:
 
 
 class OriginGuard:
-    """origin_allowed() against this server's own hosts, looked up once and
-    refreshed every REFRESH_SECONDS (an address can change under DHCP)."""
+    """origin_allowed() against this server's own hosts. They are looked up on
+    a thread of their own and remembered, because a name server that does not
+    answer can hold a look-up for half a minute and the request with it. They
+    are looked up again after REFRESH_SECONDS (an address can change under
+    DHCP) when next needed, and until then the remembered ones are used."""
 
     REFRESH_SECONDS = 300.0
+    FIRST_WAIT_SECONDS = 1.0
 
     def __init__(self, discover: Callable[[], Set[str]] = discover_own_hosts):
         self._discover = discover
-        self._hosts: Set[str] = set()
-        self._at = 0.0
+        self._hosts: Set[str] = set(LOOPBACK_NAMES)
+        self._at: Optional[float] = None
+        self._running = False
         self._lock = threading.Lock()
 
-    def own_hosts(self) -> Set[str]:
+    @staticmethod
+    def _clock() -> float:
+        return time.monotonic()
+
+    @staticmethod
+    def _wait(done: threading.Event) -> None:
+        done.wait(OriginGuard.FIRST_WAIT_SECONDS)
+
+    def _look_up_if_due(self) -> Optional[threading.Event]:
+        """Start a look-up when none is running and the last is old. The event
+        set at its end, or None when this call started nothing."""
         with self._lock:
-            now = time.monotonic()
-            if not self._hosts or now - self._at > self.REFRESH_SECONDS:
-                try:
-                    self._hosts = set(self._discover())
-                except Exception:
-                    self._hosts = set(LOOPBACK_NAMES)
-                self._at = now
-            return self._hosts
+            if self._running or (self._at is not None
+                                 and self._clock() - self._at <= self.REFRESH_SECONDS):
+                return None
+            self._running = True
+        done = threading.Event()
+        try:
+            threading.Thread(target=self._look_up, args=(done,), name="own-host-names",
+                             daemon=True).start()
+        except RuntimeError:          # no more threads: the next request tries again
+            with self._lock:
+                self._running = False
+            return None
+        return done
+
+    def look_up_now(self) -> None:
+        """Start the first look-up before a request needs it. Waits for nothing."""
+        self._look_up_if_due()
+
+    def _look_up(self, done: threading.Event) -> None:
+        try:
+            found = set(self._discover())
+        except Exception:
+            found = None          # keep what is known
+        with self._lock:
+            if found is not None:
+                self._hosts = found
+            self._at = self._clock()
+            self._running = False
+        done.set()
 
     def allowed(self, origin: Optional[str]) -> bool:
         if origin is None or not str(origin).strip():
@@ -122,4 +158,12 @@ class OriginGuard:
         host = _host_of(origin)
         if host and (host in LOOPBACK_NAMES or _is_loopback(host)):
             return True       # no lookup needed for the common case
-        return origin_allowed(origin, self.own_hosts())
+        started = self._look_up_if_due()
+        if origin_allowed(origin, self._hosts):
+            return True
+        if started is None:
+            return False
+        # Not among the names remembered, which may be out of date. Only the
+        # request that started the look-up waits for it, and not for long.
+        self._wait(started)
+        return origin_allowed(origin, self._hosts)

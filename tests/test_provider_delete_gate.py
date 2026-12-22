@@ -104,5 +104,5 @@ def test_a_provider_tool_that_does_not_declare_it_is_not_gated(tmp_path):
     runtime_config.configure(allow_destructive_delete=False)
     resp = h._handle_tools_call(2, {"name": "widgets_set_mode", "arguments": {"mode": "auto"}},
                                 headers={"authorization": "Bearer t"})
-    assert "error" not in resp
+    assert resp["result"]["isError"] is False
     assert not delete_gate.is_gated("widgets_set_mode")

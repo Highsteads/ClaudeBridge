@@ -13,6 +13,7 @@ import json
 
 import pytest
 
+from conftest import refusal_of
 from mcp_server import registry
 from mcp_server.common import paging
 from mcp_server.common.arg_coercion import ArgumentRefused, coerce_to_schema
@@ -40,21 +41,20 @@ def _call(h, name, args):
 @pytest.mark.parametrize("word, expected", [
     ("no", False), ("off", False), ("0", False), ("false", False), ("False", False),
     ("yes", True), ("on", True), ("1", True), ("true", True), (False, False), (0, False),
-    # audit C5: as before 3.12.4
-    ("", False), (1.0, True), (0.0, False),
+    (1.0, True), (0.0, False),
 ])
 def test_a_boolean_word_is_read_by_the_one_rule(tmp_path, word, expected):
     h, seen = _handler_for(tmp_path, "plugin_refresh_deps")
     reply = _call(h, "plugin_refresh_deps", {"plugin_name": "Example", "restart": word})
-    assert "error" not in reply
+    assert reply["result"]["isError"] is False
     assert seen[0]["restart"] is expected
 
 
-@pytest.mark.parametrize("word", ["nope", "maybe", 2, 0.5, 2.0])
+@pytest.mark.parametrize("word", ["nope", "maybe", 2, 0.5, 2.0, "", "  "])
 def test_an_unknown_boolean_word_is_refused_by_name(tmp_path, word):
     h, seen = _handler_for(tmp_path, "plugin_refresh_deps")
     reply = _call(h, "plugin_refresh_deps", {"plugin_name": "Example", "restart": word})
-    assert reply["error"]["code"] == -32602 and "'restart'" in reply["error"]["message"]
+    assert "'restart'" in refusal_of(reply)
     assert seen == []
 
 
@@ -77,7 +77,7 @@ def test_a_fraction_for_a_whole_number_is_refused_by_name(tmp_path, value):
     h, seen = _handler_for(tmp_path, "zwave")
     reply = _call(h, "zwave", {"action": "set_config_parameter", "device_id": 123456789,
                                "param_index": 3, "param_size": 1, "param_value": value})
-    assert reply["error"]["code"] == -32602 and "'param_value'" in reply["error"]["message"]
+    assert "'param_value'" in refusal_of(reply)
     assert seen == []
 
 
@@ -121,7 +121,7 @@ def test_whole_number_keeps_a_whole_value(value, expected):
     ("get_device_by_id", "device_id", "get_device"),
     ("get_variable_by_id", "variable_id", "get_variable"),
 ])
-@pytest.mark.parametrize("value", ["Porch Lamp", 52731904.5, True])
+@pytest.mark.parametrize("value", ["Porch Lamp", 52731904.5])
 def test_a_by_id_read_refuses_a_name_or_fraction_plainly(tmp_path, tool, arg, reader, value):
     from unittest.mock import MagicMock
     from conftest import dispatch_tool

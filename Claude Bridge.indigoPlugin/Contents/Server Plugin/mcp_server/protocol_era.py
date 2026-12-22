@@ -35,6 +35,7 @@ META_SERVER_INFO         = "io.modelcontextprotocol/serverInfo"
 # Codes the specification defines. -32020 to -32099 is reserved for it, and a
 # modern server MUST NOT send anything else from that range.
 HEADER_MISMATCH              = -32020
+MISSING_CLIENT_CAPABILITY    = -32021
 UNSUPPORTED_PROTOCOL_VERSION = -32022
 _SPEC_RESERVED               = range(-32099, -32019)      # -32099 .. -32020
 _SPEC_DEFINED                = {-32020, -32021, -32022}
@@ -53,8 +54,16 @@ MODERN_METHODS = (
     "prompts/list", "prompts/get",
 )
 
+# The tasks extension (modelcontextprotocol.io/extensions/tasks, SEP-2663, read
+# 22-12-2026). A client says it knows it on every request, and only that client
+# may be given a task in place of a tool's result.
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+TASK_METHODS    = ("tasks/get", "tasks/update", "tasks/cancel")
+TASK_POLL_MS    = 2000
+
 # Mcp-Name mirrors this body field, and is required, for these methods.
-NAME_FIELD = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+NAME_FIELD = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri",
+              **{method: "taskId" for method in TASK_METHODS}}
 
 # Cacheable results MUST carry ttlMs and cacheScope. The lists change only
 # when a plugin adds or drops tools, so five minutes; nothing here pushes a
@@ -88,6 +97,13 @@ def request_meta(params: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def names_extension(meta: Dict[str, Any], extension: str) -> bool:
+    """Whether this request's own client capabilities name the extension."""
+    capabilities = meta.get(META_CLIENT_CAPABILITIES)
+    extensions = capabilities.get("extensions") if isinstance(capabilities, dict) else None
+    return isinstance(extensions, dict) and isinstance(extensions.get(extension), dict)
+
+
 def decode_header_value(value: str) -> Tuple[bool, Optional[str]]:
     """(ok, text) for an Mcp-Name or Mcp-Param-* header. A value between
     =?base64? and ?= is the UTF-8 text Base64-encoded; anything else must be
@@ -108,8 +124,8 @@ def header_problem(method: str, params: Dict[str, Any], version: str,
                    headers: Dict[str, str]) -> Optional[str]:
     """Why the HTTP headers of a modern request fail validation, or None.
     `headers` has lower-case names. MCP-Protocol-Version and Mcp-Method are
-    required on every request, Mcp-Name on tools/call, resources/read and
-    prompts/get, and each must match the body."""
+    required on every request, Mcp-Name on the methods in NAME_FIELD, and each
+    must match the body. The caller logs the answer, so it never holds a task id."""
     pv = headers.get("mcp-protocol-version")
     if pv is None:
         return "the MCP-Protocol-Version header is missing"
@@ -132,6 +148,8 @@ def header_problem(method: str, params: Dict[str, Any], version: str,
         ok, decoded = decode_header_value(hn)
         if not ok:
             return "the Mcp-Name header holds characters a header cannot carry"
+        if field == "taskId" and decoded != str(body_value):
+            return "the Mcp-Name header does not match the body's taskId"
         if body_value is None or decoded != str(body_value):
             return (f"the Mcp-Name header value {decoded!r} does not match the "
                     f"body's {field} {body_value!r}")

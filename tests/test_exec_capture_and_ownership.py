@@ -239,7 +239,7 @@ def test_a_real_handler_installs_its_redactor_for_failed_output(tmp_path):
     before = output_clip._failure_redactor
     h = MCPHandler(data_provider=MagicMock(), scopes_file=str(tmp_path / "scopes.json"))
     try:
-        assert output_clip._failure_redactor == h._redact_error_text
+        assert output_clip._failure_redactor == h._blank_secrets
     finally:
         h.stop()
         output_clip.set_failure_redactor(before)

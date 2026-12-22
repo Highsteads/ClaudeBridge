@@ -9,20 +9,38 @@
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..common import device_capabilities, names
+from ..common import device_capabilities, device_fields, names
+from ..common.outcome import succeeded
 from ..common.paging import paged_reply, paging_args
-from ..common.state_filter import (REGEX_MAX_COUNT, REGEX_MAX_PATTERN, REGEX_MAX_VALUE,
-                                  check_conditions)
+from ..common.device_roles import lock_state
+from ..common.refusals import no_such
+from ..common.state_filter import REGEX_MAX_PATTERN, filter_problem
+from ..common.walk import ReadFailed
 from ..common.indigo_device_types import DeviceTypeResolver, IndigoDeviceType, IndigoEntityType
 from ..common.arg_coercion import whole_number, whole_seconds
+from ..common.text_safety import short_label
 from ..registry import tool
 from ..tools.device_control.color_names import parse_color
 from ._schema import (DELAY, DEVICE, DURATION, bad_choice, boolean, coerce_bool, enum,
-                      id_or_name, integer, number, numeric_id, refuse, string, unused_args)
+                      id_or_name, integer, number, numbers, numeric_id, refuse, string, unused_args)
 
 _DEVICE_TYPES_HELP = ("Valid types: dimmer, relay, sensor, multiio, speedcontrol, sprinkler, "
-                      "thermostat, device. Aliases supported: light→dimmer, switch→relay, "
-                      "motion→sensor, fan→speedcontrol, etc.")
+                      "thermostat, device. Aliases: light→dimmer (dimmers only; a light on a "
+                      "relay or plug is under relay), switch→relay, motion→sensor, "
+                      "fan→speedcontrol, etc.")
+# The words an asker uses for a lamp, all of which mean dimmer here.
+LIGHT_WORDS = frozenset(alias for alias, kind in DeviceTypeResolver.DEVICE_TYPE_ALIASES.items()
+                        if kind == IndigoDeviceType.DIMMER)
+_LIGHT_NOTE = ("'{asked}' lists dimmers only. A light on a relay or a plug is a relay: ask for "
+               "device_type relay as well before saying which lights there are or are on.")
+
+
+def _light_note(reply: Any, asked: Any) -> Any:
+    """Say in a reply that "light" left out the lights that are relays."""
+    if isinstance(reply, dict) and reply.get("success") is not False and "error" not in reply \
+            and str(asked).strip().lower() in LIGHT_WORDS:
+        reply["type_note"] = _LIGHT_NOTE.format(asked=str(asked).strip())
+    return reply
 
 
 # ── Shared helpers ───────────────────────────────────────────────────────────
@@ -123,12 +141,16 @@ def present_device(device: Any, detail: Optional[str]) -> Any:
 _CONTROL_MIN_SCORE = 0.95
 
 
-def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
+def resolve_device_for_control(name: str, devices: List[Dict[str, Any]],
+                               candidates: Optional[List[Dict[str, Any]]] = None):
     """Pick the ONE device a spoken name means, or refuse.
 
     Acts on a single exact-name match, or else on a single candidate scoring
     0.5 or more — and then only when that candidate contains every word of the
-    name (score 0.95 or more). A lone looser match is refused with the
+    name (score 0.95 or more). `candidates` are the devices of the kind the
+    tool drives, when it drives only one; a device called exactly the name is
+    looked for among them all, so another kind's is never passed over in
+    silence. A lone looser match is refused with the
     candidate named, never acted on. Until 2.27.3 it took the top hit whenever
     that scored 0.5, and any name merely containing the words scores 1.0 — so
     with two "Hall Lamp..." devices it could switch whichever the search listed
@@ -158,6 +180,7 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
                       "error": f"{names.shared_name(exact, name, 'device')}. Nothing was "
                                f"switched; use the device id instead.",
                       "candidates": _cands(exact)}
+    devices = candidates or devices
     confident = [d for d in devices if (d.get("relevance_score") or 0) >= 0.5]
     if len(confident) == 1:
         only = confident[0]
@@ -182,18 +205,21 @@ def resolve_device_for_control(name: str, devices: List[Dict[str, Any]]):
                                f"switched. The nearest: {_named(devices)}.",
                       "suggestions": [d.get("name") for d in devices[:3]],
                       "candidates": _cands(devices)}
+    # Only a device with every word in its name fits. The rest are here for
+    # being alike, and counting them said a house had twelve hall lamps.
     full = [d for d in confident if (d.get("relevance_score") or 0) >= _CONTROL_MIN_SCORE
             and not d.get("partial_match")]
+    then = "Use the full name or the device id."
     if len(full) == 1:
         others = [d for d in confident if d is not full[0]]
         why = (f"No device is called '{name}'. {_named(full)} has every word of it, but "
                f"{_named(others)} {'is' if len(others) == 1 else 'are'} close")
+        then = "If the first is the one you mean, repeat with its id."
     elif full:
         why = f"'{name}' fits {len(full)} devices: {_named(full)}"
     else:
         why = f"No device is called '{name}'. The nearest are {_named(confident)}"
-    return None, {"success": False,
-                  "error": f"{why}. Nothing was switched. Use the full name or the device id.",
+    return None, {"success": False, "error": f"{why}. Nothing was switched. {then}",
                   "candidates": _cands(confident)}
 
 
@@ -209,33 +235,73 @@ def _fold_name(value: Any) -> str:
 _RESOLVE_TOP_K = 50
 
 
-_REGEX_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. A regex runs on "
-               "Indigo's web server thread, so it must be at most "
-               f"{REGEX_MAX_PATTERN} characters and use only plain characters, classes, "
-               "the dot, anchors (^ $ \\A \\Z \\b \\B), groups (flag groups such as "
-               "(?i:...) included), | and greedy or lazy repeats with counts up to "
-               f"{REGEX_MAX_COUNT}. Back-references, lookahead and lookbehind, atomic groups, "
-               "possessive repeats, conditionals and a repeat of something that can match "
-               "nothing are refused. The check also bounds how many ways the pattern can "
-               "match: one .* in the middle is allowed and two are refused, and a repeat of "
-               "varying length inside another repeat is allowed only when each round ends in "
-               "a character the inner repeat cannot match, as in (\\d+\\.){3}\\d+ (never under (?i) or inside a "
-               "group that sets a flag). It searches the first "
-               f"{REGEX_MAX_VALUE} characters of each value. A pattern that breaks these "
-               "rules is refused.")
+_FILTER_HELP = ("Operators: eq, ne, gt, gte, lt, lte, contains, regex. gt to lte also take "
+                "times: an ISO date-time, or -10m, -1h, -2d for a while ago, as in "
+                "{\"lastChanged\": {\"gt\": \"-1h\"}}. A regex is at most "
+                f"{REGEX_MAX_PATTERN} characters, and one that could run long is refused with "
+                "the reason.")
 
 
 def _state_filter_refusal(state_filter) -> Optional[Dict[str, Any]]:
-    """A refusal when a state_filter's regex is refused (see state_filter.py)."""
+    """A refusal when a state_filter cannot be judged (see state_filter.py)."""
+    problem = filter_problem(state_filter) if state_filter is not None else None
+    return refuse(problem) if problem else None
+
+
+# The class of device each of these tools drives. lock_control's is judged by
+# device_roles, a lock being a relay with a lock's settings.
+_DRIVES = {"thermostat_control": "ThermostatDevice", "speed_control": "SpeedControlDevice",
+           "sprinkler_control": "SprinklerDevice", "lock_control": "RelayDevice"}
+_DEVICE_CLASSES = frozenset(("DimmerDevice", "RelayDevice", "SensorDevice", "ThermostatDevice",
+                             "SpeedControlDevice", "SprinklerDevice", "MultiIODevice"))
+
+
+def _may_drive(tool_name: Optional[str], device_id: Any) -> bool:
+    """False only for a device this tool plainly cannot drive. One that cannot
+    be read, or of a class not known here, stays a rival for the name."""
+    wanted = _DRIVES.get(tool_name or "")
+    if wanted is None:
+        return True
     try:
-        check_conditions(state_filter)
-    except ValueError as exc:
-        return refuse(str(exc))
-    return None
+        import indigo
+        dev = indigo.devices[device_id]
+    except Exception:                                              # noqa: BLE001
+        return True
+    kind = type(dev).__name__
+    if kind in _DEVICE_CLASSES and kind != wanted:
+        return False
+    return tool_name != "lock_control" or lock_state(dev) is not False
 
 
-def resolve_device(ctx, device) -> Tuple[Optional[int], Dict[str, Any], Optional[Dict[str, Any]]]:
-    """Turn a `device` argument (id or name) into a device id.
+def _numbered(device_id: int, text: str) -> Tuple[Optional[int], Dict[str, Any],
+                                                   Optional[Dict[str, Any]]]:
+    """A whole number: the id of a device, or else the exact name of one. A
+    number that is neither goes on as the id it looks like, for the tool to
+    say there is no such device."""
+    try:
+        import indigo
+        if device_id in indigo.devices:
+            return device_id, {}, None
+    except Exception:                                              # noqa: BLE001
+        return device_id, {}, None              # the tool reads it again, and says why
+    try:
+        hits = names.called(names.objects_of(indigo.devices), text)
+    except Exception as exc:                                       # noqa: BLE001
+        return None, {}, refuse(f"No device has id {device_id}, and Indigo's devices could not "
+                                f"be read to see whether one is called that "
+                                f"({type(exc).__name__}). Nothing was done.")
+    if len(hits) == 1:
+        return hits[0].id, {"matched_device": hits[0].name, "match_score": 1.0}, None
+    if hits:
+        return None, {}, refuse(f"No device has id {device_id}, and "
+                                f"{names.shared_name(hits, text, 'device')}. Nothing was done.")
+    return device_id, {}, None
+
+
+def resolve_device(ctx, device, tool_name=None) -> Tuple[Optional[int], Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Turn a `device` argument (id or name) into a device id. `tool_name` is
+    the control tool asking, which may drive only one kind of device; the
+    confirm step passes the same one, so both find the same device.
 
     Returns (device_id, match_info, refusal). match_info is non-empty only when
     a name was resolved, and names what was matched so the reply can say so.
@@ -244,23 +310,24 @@ def resolve_device(ctx, device) -> Tuple[Optional[int], Dict[str, Any], Optional
         return None, {}, refuse("device is required: a device id or its name")
     if isinstance(device, (int, float)):
         if float(device).is_integer():
-            return int(device), {}, None
+            return _numbered(int(device), str(int(device)))
         return None, {}, refuse(f"device id must be a whole number, got {device!r}")
     text = str(device).strip()
-    device_id = names.as_id(text, signed=True)
+    device_id = names.whole_id(text, signed=True)
     if device_id is not None:
-        return device_id, {}, None
+        return _numbered(device_id, text)
     # A fixed top_k: without it, words in the NAME ("one", "all", "list"...)
     # set the result count, and "Landing One" came back as one hit that could
     # be "Landing One Nightlight" instead of the device called exactly that.
     found = ctx.search_handler.search(query=text, entity_types=["devices"], detail="slim",
                                       top_k=_RESOLVE_TOP_K)
-    if isinstance(found, dict) and found.get("success") is False:
+    if not succeeded(found):
         return None, {}, refuse(str(found.get("error") or "Device search failed"))
     devices = (found.get("results") or {}).get("devices") or []
     if not devices:
         return None, {}, refuse(f"No device found matching '{text}'")
-    top, refusal = resolve_device_for_control(text, devices)
+    top, refusal = resolve_device_for_control(
+        text, devices, [d for d in devices if _may_drive(tool_name, d.get("id"))])
     if refusal:
         return None, {}, refusal
     return top["id"], {"matched_device": top.get("name"),
@@ -318,7 +385,7 @@ def _resolve_types(device_types) -> Tuple[Optional[List[str]], Optional[Dict[str
                                            "variables and action groups.")},
           "state_filter": {"type": "object",
                            "description": "Optional state conditions to filter results. " +
-                                          _REGEX_HELP},
+                                          _FILTER_HELP},
           "detail": enum(["slim", "full"],
                          "Result detail level. 'slim' (default) returns id/name/state/lastChanged "
                          "only — fast. 'full' returns complete device objects including all "
@@ -330,6 +397,8 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
     # A bare string ("light") iterated letter by letter into "l", "i", "g"...
     if isinstance(device_types, str):
         device_types = [device_types]
+    asked_light = next((t for t in device_types or ()
+                        if str(t).strip().lower() in LIGHT_WORDS), None)
     if device_types:
         device_types, refusal = _resolve_types(device_types)
         if refusal:
@@ -347,58 +416,59 @@ def search_entities(ctx, query, device_types=None, entity_types=None,
         if invalid:
             return refuse(f"Invalid entity types: {invalid} | "
                           f"Valid types: {IndigoEntityType.get_all_types()}", query=query)
-    # The search refuses a very long query; the log need not carry it either.
-    ctx.logger.info(f"[search_entities]: query: '{str(query)[:names.MAX_QUERY]}', device_types: {device_types}, "
-                    f"entity_types: {entity_types}, state_filter: {state_filter}")
-    return ctx.search_handler.search(query, device_types, entity_types, state_filter,
-                                     detail=detail)
+    # What the caller sent, on one line and cut short.
+    ctx.logger.info(f"[search_entities]: query: '{short_label(query)}', "
+                    f"device_types: {short_label(device_types)}, "
+                    f"entity_types: {short_label(entity_types)}, "
+                    f"state_filter: {short_label(state_filter)}")
+    found = ctx.search_handler.search(query, device_types, entity_types, state_filter,
+                                      detail=detail)
+    return _light_note(found, asked_light) if asked_light else found
 
 
 @tool("list_devices", scope="read", cacheable=True, reads={"device"},
       description=("List devices, a page at a time, sorted by name. With no filter the "
-                   "page is 50 full device rows — prefer a filter or `fields`. device_type "
-                   "narrows to one type (aliases accepted), plugin_id to one plugin's devices, "
-                   "folder to one device folder (id or name), and state_filter to devices "
-                   "whose states match, e.g. {\"onState\": true} or {\"hvacHeaterIsOn\": true}. "
-                   "fields returns just id, name and the properties or states named, e.g. "
-                   "[\"address\", \"batteryLevel\"]. Every reply says total, offset, count "
-                   "and next_offset: call again with offset=next_offset for the next page, "
-                   "until next_offset is null. limit sets the page size (default 50 with no "
-                   "filter or 200 with one, and at most 1000)."),
+                   "page is 50 full device rows - prefer a filter or `fields`. Filters "
+                   "combine: ids, name_contains, device_type, plugin_id, folder, and "
+                   "state_filter for devices whose states match, e.g. {\"onState\": true} or "
+                   "{\"hvacHeaterIsOn\": true}. fields returns just id, name and what it "
+                   "names. Every reply says total, offset, count and next_offset: call again "
+                   "with offset=next_offset until it is null."),
       properties={
-          "device_type": string("Optional device type. " + _DEVICE_TYPES_HELP),
-          "plugin_id": string("Optional: only devices owned by this plugin bundle id"),
-          "folder": id_or_name("Optional: only devices in this device folder (id or name; "
-                               "0 is the top level)"),
+          "ids": {"type": "array", "items": {"type": "integer"},
+                  "description": ("Only these device ids; any that do not exist come back in "
+                                  "not_found")},
+          "name_contains": string("Only names containing this plain text, case ignored"),
+          "device_type": string("One type. " + _DEVICE_TYPES_HELP),
+          "plugin_id": string("Only this plugin's devices (bundle id or name)"),
+          "folder": id_or_name("Only this device folder (id or name; 0 is the top level)"),
           "fields": {"type": "array", "items": {"type": "string"},
-                     "description": ("Optional: return id, name and only these. Each is a "
-                                     "device property (address, pluginId, folderId, enabled, "
-                                     "lastChanged...) or a state name (case-sensitive).")},
+                     "description": f"Each is {device_fields.FIELDS_HELP}. Case-sensitive"},
           "state_filter": {"type": "object",
-                           "description": ("Optional state conditions using Indigo state names, "
-                                           "e.g. {\"onState\": true}, "
-                                           "{\"temperature\": {\"gt\": 21}}. " + _REGEX_HELP)},
+                           "description": ("Conditions on device properties or states, e.g. "
+                                           "{\"temperature\": {\"gt\": 21}}. " + _FILTER_HELP)},
           "limit": integer("Page size (default 50 with no filter, 200 with one; most 1000)"),
-          "offset": integer("Where the page starts: 0 for the first, then the next_offset "
-                            "the previous page gave (default 0)"),
+          "offset": integer("Where the page starts: the next_offset of the page before "
+                            "(default 0)"),
           "detail": enum(["slim", "full"],
-                         "device_type only: 'slim' (default) short rows, 'full' every "
+                         "device_type alone: 'slim' (default) short rows, 'full' every "
                          "property"),
       })
 def list_devices(ctx, device_type=None, state_filter=None, limit=None, detail=None,
-                 plugin_id=None, folder=None, fields=None, offset=None):
+                 plugin_id=None, folder=None, fields=None, offset=None, ids=None,
+                 name_contains=None):
     bad_filter = _state_filter_refusal(state_filter)
     if bad_filter:
         return bad_filter
-    unfiltered = not (device_type or state_filter or plugin_id is not None
-                      or folder is not None or fields is not None)
+    picked = any(arg is not None for arg in (plugin_id, folder, fields, ids, name_contains))
+    unfiltered = not (device_type or state_filter or picked)
     off, lim, problem = paging_args(offset, limit, 50 if unfiltered else 200)
     if problem:
         return refuse(problem)
-    if plugin_id is not None or folder is not None or fields is not None:
+    if picked:
         result = _list_devices_filtered(ctx, device_type, state_filter, detail,
-                                        plugin_id, folder, fields)
-        return _page_devices(result, off, lim)
+                                        plugin_id, folder, fields, ids, name_contains)
+        return _light_note(_page_devices(result, off, lim), device_type)
     if detail is not None and not (device_type and not state_filter):
         return refuse("list_devices: detail applies only with device_type alone")
     if unfiltered:
@@ -409,15 +479,15 @@ def list_devices(ctx, device_type=None, state_filter=None, limit=None, detail=No
         kwargs = {"limit": _EVERY}
         if detail is not None:
             kwargs["detail"] = detail
-        return _page_devices(ctx.get_devices_by_type_handler.get_devices(device_type, **kwargs),
-                             off, lim)
+        result = ctx.get_devices_by_type_handler.get_devices(device_type, **kwargs)
+        return _light_note(_page_devices(result, off, lim), device_type)
     types = None
     if device_type:
         types, refusal = _resolve_types([device_type])
         if refusal:
             return refusal
     result = ctx.list_handlers.get_devices_by_state(state_filter, types)
-    return _page_devices(result, off, lim)
+    return _light_note(_page_devices(result, off, lim), device_type)
 
 
 # The handlers underneath cap their own lists; they are asked for everything
@@ -429,25 +499,52 @@ def _page_devices(result, offset, limit):
     """Page a handler's {"devices": [...]} reply; pass a refusal through."""
     if not isinstance(result, dict) or not isinstance(result.get("devices"), list):
         return result
-    if result.get("success") is False or "error" in result:
+    if not succeeded(result):
         return result
     reply = paged_reply(result["devices"], "devices", offset, limit, base=result)
     reply["total_matched"] = reply["total"]
     return reply
 
 
+_MOST_IDS = 1000
+
+
+def _id_list(ids) -> Tuple[Optional[List[int]], Optional[Dict[str, Any]]]:
+    """The `ids` argument as whole numbers, each once, or a refusal."""
+    if isinstance(ids, (int, float, str)):
+        ids = [ids]
+    if not isinstance(ids, list) or not ids:
+        return None, refuse("ids must be a list of device ids, with at least one in it")
+    if len(ids) > _MOST_IDS:
+        return None, refuse(f"ids can name at most {_MOST_IDS} devices, got {len(ids)}")
+    wanted = []
+    for value in ids:
+        number_ = numeric_id(value, "each of ids", "name_contains")
+        if isinstance(number_, dict):
+            return None, number_
+        wanted.append(number_)
+    return list(dict.fromkeys(wanted)), None
+
+
 def _list_devices_filtered(ctx, device_type, state_filter, detail,
-                           plugin_id, folder, fields):
+                           plugin_id, folder, fields, ids, name_contains):
     if detail is not None:
-        return refuse("list_devices: detail does not combine with plugin_id, folder or "
-                      "fields — fields chooses what each row carries")
+        return refuse("list_devices: detail applies only with device_type alone. Use fields "
+                      "to choose what each row carries")
     if isinstance(fields, str):
         fields = [fields]
-    if fields is not None and (not isinstance(fields, list)
-                               or not all(isinstance(f, str) and f.strip() for f in fields)):
-        return refuse("fields must be a list of property or state names")
-    if fields is not None and not fields:
-        return refuse("fields is empty — leave it out for the standard rows")
+    problem = device_fields.problem_with(fields) if fields is not None else None
+    if problem:
+        return refuse(problem)
+    if ids is not None:
+        ids, refusal = _id_list(ids)
+        if refusal:
+            return refusal
+    if name_contains is not None:
+        name_contains = str(name_contains).strip()
+        problem = "name_contains is empty" if not name_contains else names.too_long(name_contains)
+        if problem:
+            return refuse(problem)
     if plugin_id is not None and not str(plugin_id).strip():
         return refuse("plugin_id is empty")
     types = None
@@ -464,7 +561,8 @@ def _list_devices_filtered(ctx, device_type, state_filter, detail,
         device_types=types, state_filter=state_filter,
         plugin_id=None if plugin_id is None else str(plugin_id).strip(),
         folder_id=folder_id, fields=[f.strip() for f in fields] if fields else None,
-        limit=_EVERY)
+        limit=_EVERY, ids=ids, name_contains=name_contains,
+        installed=lambda: ctx.plugin_control_handler.installed_plugins())
 
 
 _ONE_DEVICE_DETAIL = enum(
@@ -485,19 +583,42 @@ def _check_one_device_detail(detail):
                    "capabilities, plus `group` (the devices Indigo groups it with, root "
                    "first) when it is part of one."),
       properties={"device_id": id_or_name("The device ID"),
-                  "detail": _ONE_DEVICE_DETAIL},
+                  "detail": _ONE_DEVICE_DETAIL,
+                  "fields": {"type": "array", "items": {"type": "string"},
+                             "description": "Only id, name and these, as in list_devices"}},
       required=["device_id"])
-def get_device_by_id(ctx, device_id, detail=None):
+def get_device_by_id(ctx, device_id, detail=None, fields=None):
     refusal = _check_one_device_detail(detail)
+    if isinstance(fields, str):
+        fields = [fields]
+    if fields is not None and not refusal:
+        problem = ("get_device_by_id: give detail or fields, not both" if detail is not None
+                   else device_fields.problem_with(fields))
+        refusal = refuse(problem) if problem else None
     if refusal:
         return refusal
     device_id = numeric_id(device_id, "device_id", "get_device_by_name")
     if isinstance(device_id, dict):
         return device_id
-    device = ctx.data_provider.get_device(device_id)
+    try:
+        device = ctx.data_provider.get_device(device_id)
+    except ReadFailed as exc:
+        ctx.logger.error(f"[get_device_by_id]: device {device_id} could not be read: "
+                         f"{exc.__cause__!r}")
+        return refuse(str(exc))
     if device is None:
-        return {"error": f"Device {device_id} not found"}
-    return present_device(device, detail)
+        return {"error": no_such("device", device_id)}
+    if fields is None:
+        return present_device(device, detail)
+    wanted = [f.strip() for f in fields]
+    rows, missing = device_fields.pick(
+        [present_device(device, "full")], wanted,
+        ctx.list_handlers.folder_names() if "folder" in wanted else None)
+    row = rows[0]
+    if missing:
+        row["fields_not_found"] = missing
+        row["fields_note"] = device_fields.not_found_note(missing, "This device does not have")
+    return row
 
 
 @tool("get_device_by_name", scope="read",
@@ -515,7 +636,7 @@ def get_device_by_name(ctx, name, detail=None):
     result = ctx.data_provider.get_device_by_name(name)
     if result is None:
         return refuse(f"No device found matching '{name}'")
-    if isinstance(result, dict) and "error" in result:
+    if not succeeded(result):
         # An ambiguous name is a refusal with candidates, not a device.
         return {"success": False, **result}
     return {"success": True, "device": present_device(result, detail)}
@@ -535,16 +656,16 @@ def get_device_by_name(ctx, name, detail=None):
           "after": string("Start of the window, local: 'HH:MM' for today, or 'YYYY-MM-DD "
                           "HH:MM'. hours is then not used"),
           "before": string("End of the window, same form (default now)"),
-          "limit": number("Most rows (default 500, most 5000)"),
+          "limit": integer("Most rows (default 500, most 5000)"),
           "columns": {"type": "array", "items": {"type": "string"},
                       "description": "Column names to return"},
           "summary": boolean("Instead of rows: rows per day, and per column how often it was "
                              "written with its min and max, busiest first"),
-          "bucket_minutes": number("Instead of rows, for up to 6 named columns: time buckets of "
-                                   "5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440 "
-                                   "minutes by the local clock, each with the mean over time (for "
-                                   "on/off, the share of time on), min, max, last and writes. "
-                                   "At most 500 buckets, and 1,500 buckets times columns"),
+          "bucket_minutes": integer("Instead of rows, for up to 6 named columns: time buckets of "
+                                    "5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440 "
+                                    "minutes by the local clock, each with the mean over time (for "
+                                    "on/off, the share of time on), min, max, last and writes. "
+                                    "At most 500 buckets, and 1,500 buckets times columns"),
           "list_columns": boolean("Instead of rows: the logged columns and their kinds"),
       },
       required=["device_id"])
@@ -580,14 +701,15 @@ _ACTION_ARGS = {
           "remove_delayed_actions does), "
           "toggle, brightness (value 0-100), brighten / dim (value = percentage points, "
           "more than 0), "
-          "color (a 'color' hex code or CSS name such as 'dodgerblue', or red/green/blue "
-          "0-255, plus optional white 0-100 and white_temperature in Kelvin), status_request (poll the "
-          "device), beep (to find it physically), ping (reachability), reset_energy (zero "
+          "color (any of: 'color', a hex code or CSS name such as 'dodgerblue', or all three "
+          "of red/green/blue 0-255; white 0-100; white_temperature in Kelvin), "
+          "status_request (poll the device), beep (to find it physically), ping (reachability), reset_energy (zero "
           "the kWh total — the old total is returned but cannot be restored). A name must "
           "match exactly or match one device confidently, otherwise nothing is switched and "
           "the candidates come back. Switching a lock this way is locking or unlocking it, so "
           "it needs the admin scope, as lock_control does. A disabled device, one whose "
-          "plugin is stopped, or on/off for a sensor is refused and nothing is sent."),
+          "plugin is stopped, or on/off for a sensor is refused and nothing is sent. "
+          "confirmed says whether the device was seen to change."),
       properties={
           "device": DEVICE,
           "action": enum(_DEVICE_ACTIONS, "What to do"),
@@ -597,9 +719,9 @@ _ACTION_ARGS = {
           "red": number("Red channel 0-255"),
           "green": number("Green channel 0-255"),
           "blue": number("Blue channel 0-255"),
-          "white": number("White level 0-100 (RGBW only)"),
-          "white_temperature": number("Colour temperature in Kelvin, 1200-15000 (e.g. "
-                                      "2700 warm, 6500 cool)"),
+          "white": number("White level 0-100, on a lamp with a white channel"),
+          "white_temperature": number("Colour temperature in Kelvin, within the lamp's own "
+                                      "range (e.g. 2700 warm, 6500 cool)"),
           "delay": DELAY,
           "duration": DURATION,
       },
@@ -644,8 +766,8 @@ def device_control(ctx, device, action, value=None, color=None, red=None, green=
     elif action == "off":
         result = dc.turn_off(device_id, delay=delay, duration=duration)
     elif action == "toggle":
-        # Indigo decides the direction. The search snapshot is rebuilt on a 300 s
-        # interval, so deciding here could invert the command for five minutes.
+        # Indigo decides the direction: deciding here, on a state read a moment
+        # ago, could invert the command.
         result = ext.device_toggle(device_id)
     elif action == "brightness":
         result = dc.set_brightness(device_id, value)
@@ -659,9 +781,10 @@ def device_control(ctx, device, action, value=None, color=None, red=None, green=
                 red, green, blue = parse_color(color)
             except ValueError as ce:
                 return refuse(str(ce))
-        if red is None or green is None or blue is None:
-            return refuse("Provide either a 'color' string (hex or CSS name) "
-                          "or all three of red/green/blue (0-255).")
+        if all(v is None for v in (red, green, blue, white, white_temperature)):
+            return refuse("device_control: color needs a 'color' (hex or CSS name), all three "
+                          "of red/green/blue (0-255), white (0-100) or white_temperature "
+                          "(Kelvin)")
         result = dc.set_color(device_id, red, green, blue,
                               white=white, white_temperature=white_temperature)
     elif action == "status_request":
@@ -678,8 +801,9 @@ def device_control(ctx, device, action, value=None, color=None, red=None, green=
     return result
 
 
-_HVAC_MODES = ["heat", "cool", "auto", "off", "programHeat", "programCool", "programHeatCool",
-               "programAuto"]
+# Each mode a reply names must be taken back: "auto" reads as HeatCool.
+_HVAC_MODES = ["heat", "cool", "auto", "heatCool", "off", "programHeat", "programCool",
+               "programHeatCool", "programAuto"]
 
 
 @tool("thermostat_control", scope="write", invalidates={"device"}, actuates="device",
@@ -713,10 +837,11 @@ def thermostat_control(ctx, device, heat_setpoint=None, cool_setpoint=None, heat
                       "heat_delta, cool_delta, hvac_mode, fan_mode")
     for key in ("heat_delta", "cool_delta"):
         val = dict(steps).get(key)
-        if val is not None and not val:
-            return refuse(f"thermostat_control: {key} must not be 0")
+        if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))
+                                or not val):
+            return refuse(f"thermostat_control: {key} must be a number other than 0, got {val!r}")
 
-    device_id, match, refusal = resolve_device(ctx, device)
+    device_id, match, refusal = resolve_device(ctx, device, "thermostat_control")
     if refusal:
         return refusal
 
@@ -737,8 +862,7 @@ def thermostat_control(ctx, device, heat_setpoint=None, cool_setpoint=None, heat
             result = dc.set_hvac_mode(device_id, val)
         else:
             result = ctx.extended_tools_handler.set_fan_mode(device_id, val)
-        ok = (isinstance(result, dict) and result.get("success") is not False
-              and "error" not in result)
+        ok = isinstance(result, dict) and succeeded(result)
         done.append({"step": key, "value": val, "result": result})
         if not ok:
             return _with_match({"success": False, "device_id": device_id,
@@ -777,7 +901,7 @@ def speed_control(ctx, device, level=None, index=None, step=None):
         return refuse(f"speed_control: {bad}")
     if step is not None and step not in (1, -1):
         return refuse(f"speed_control: step must be +1 or -1, got {step!r}")
-    device_id, match, refusal = resolve_device(ctx, device)
+    device_id, match, refusal = resolve_device(ctx, device, "speed_control")
     if refusal:
         return refusal
     ext = ctx.extended_tools_handler
@@ -796,21 +920,24 @@ _SPRINKLER_ACTIONS = ("run", "stop", "pause", "resume", "next_zone", "previous_z
 
 
 @tool("sprinkler_control", scope="write", invalidates={"device"}, actuates="device",
-      description=("Drive a sprinkler device: run the programme, stop, pause, resume, "
+      description=("Drive a sprinkler device: run (schedule gives the minutes for each zone; "
+                   "without it Indigo repeats the last one it was given), stop, pause, resume, "
                    "next_zone, previous_zone, or set_zone with zone (1-based). confirmed says "
-                   "whether the device read back as asked; it is left out where the device "
-                   "does not show it, and the note says so."),
+                   "whether the device was seen to do it, and the note says why not. pause with "
+                   "no zone running, and resume with nothing paused, are refused."),
       properties={
           "device": DEVICE,
           "action": enum(_SPRINKLER_ACTIONS, "What to do"),
           "zone": integer("Zone number, 1 up to the device's zone count (set_zone only)"),
+          "schedule": numbers("run only: MINUTES for each zone in order, one number per zone, "
+                              "0 to leave a zone out, e.g. [10, 0, 5, 0]"),
       },
       required=["device", "action"])
-def sprinkler_control(ctx, device, action, zone=None):
+def sprinkler_control(ctx, device, action, zone=None, schedule=None):
     if action not in _SPRINKLER_ACTIONS:
         return bad_choice("action", action, _SPRINKLER_ACTIONS)
-    stray = unused_args("sprinkler_control", action, {"zone": zone},
-                        ("zone",) if action == "set_zone" else ())
+    stray = unused_args("sprinkler_control", action, {"zone": zone, "schedule": schedule},
+                        {"set_zone": ("zone",), "run": ("schedule",)}.get(action, ()))
     if stray:
         return stray
     if action == "set_zone" and zone is None:
@@ -819,12 +946,14 @@ def sprinkler_control(ctx, device, action, zone=None):
         zone = None if zone is None else whole_number(zone, "zone")
     except ValueError as bad:
         return refuse(f"sprinkler_control: {bad}")
-    device_id, match, refusal = resolve_device(ctx, device)
+    device_id, match, refusal = resolve_device(ctx, device, "sprinkler_control")
     if refusal:
         return refusal
     ext = ctx.extended_tools_handler
     if action == "set_zone":
         result = ext.sprinkler_set_zone(device_id, zone)
+    elif action == "run":
+        result = ext.sprinkler_run(device_id, schedule)
     else:
         result = getattr(ext, f"sprinkler_{action}")(device_id)
     return _with_match(result, match)
@@ -849,8 +978,9 @@ def all_devices(ctx, action):
 
 @tool("lock_control", scope="admin", invalidates={"device"}, actuates="device",
       description=("Lock or unlock a Z-Wave or other lock device. Indigo's lock and unlock "
-                   "commands take no PIN. The reply says whether the lock has reported the "
-                   "new state yet (confirmed). ADMIN scope: this is physical security."),
+                   "commands take no PIN. In the reply to a command that was sent, "
+                   "`confirmed` is true once the lock has reported the new state. ADMIN "
+                   "scope: this is physical security."),
       properties={
           "device": DEVICE,
           "action": enum(["lock", "unlock"], "lock or unlock"),
@@ -862,7 +992,7 @@ def lock_control(ctx, device, action):
     # dispatcher refuses a `code` argument as unknown, naming the valid ones.
     if action not in ("lock", "unlock"):
         return bad_choice("action", action, ("lock", "unlock"))
-    device_id, match, refusal = resolve_device(ctx, device)
+    device_id, match, refusal = resolve_device(ctx, device, "lock_control")
     if refusal:
         return refusal
     dc = ctx.device_control_handler

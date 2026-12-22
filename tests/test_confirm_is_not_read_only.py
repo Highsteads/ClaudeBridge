@@ -41,11 +41,11 @@ def test_only_read_scope_tools_that_carry_out_nothing_are_read_only(tmp_path):
 
 def test_the_tool_counts_are_unchanged():
     reg = registry.load()
-    assert len(reg) == 75
-    assert Counter(s.scope for s in reg.values()) == {"read": 34, "write": 20, "admin": 21}
+    assert len(reg) == 74
+    assert Counter(s.scope for s in reg.values()) == {"read": 33, "write": 20, "admin": 21}
     read_only = [n for n, s in reg.items()
                  if s.scope == "read" and n not in registry.CARRIES_OUT_OTHER_CALLS]
-    assert len(read_only) == 33
+    assert len(read_only) == 32
 
 
 def _proxy():

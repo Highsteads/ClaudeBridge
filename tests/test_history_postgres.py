@@ -115,6 +115,20 @@ def _same(via_sqlite, via_pg):
     assert via_pg == via_sqlite
 
 
+@pytest.mark.parametrize("bent", [9.9, True, "9_0", "+9", "9.0", float("inf"), None])
+@pytest.mark.parametrize("tool, arg", [("device_history", "device_id"),
+                                       ("variable_history", "variable_id")])
+def test_a_mangled_id_reads_no_objects_history(world, tool, arg, bent):
+    for reply in _both(world, lambda h: getattr(h, tool)(bent)):
+        assert reply == {"success": False, "error": f"Bad {arg} {bent!r}"}
+
+
+@pytest.mark.parametrize("form", [9, 9.0, "9", " 9 "])
+def test_every_way_of_writing_an_id_reads_the_same_history(world, form):
+    for reply in _both(world, lambda h: h.device_history(form)):
+        assert reply["success"] is True and reply["device_id"] == 9
+
+
 @pytest.mark.parametrize("call", [
     lambda h: h.device_history(9),
     lambda h: h.device_history(9, hours=1),

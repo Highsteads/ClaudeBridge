@@ -67,7 +67,7 @@ def test_handlers_refuse_a_bool_as_an_id(bad):
 
     act = ActionControlHandler(data_provider=provider, logger=logging.getLogger("t"))
     result = act.execute(bad)
-    assert result["success"] is False and "integer" in result["error"]
+    assert result["success"] is False and "id or its exact name is required" in result["error"]
 
     # Nothing reached Indigo: no variable written, no action group run.
     assert provider.method_calls == [], provider.method_calls

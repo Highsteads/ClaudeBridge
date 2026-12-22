@@ -9,7 +9,7 @@
 
 from ..common.state_filter import check_conditions
 from ..registry import tool
-from ._schema import boolean, enum, id_or_name, number, refuse, string
+from ._schema import boolean, enum, id_or_name, integer, refuse, string
 
 
 def _webhooks(ctx, method: str, **kwargs):
@@ -38,10 +38,10 @@ def _webhooks(ctx, method: str, **kwargs):
                                   "accepted); omit to watch all of the type"),
           "auth_token": string("Optional extra bearer token sent to the receiver"),
           "verify_ssl": boolean("Verify the receiver's TLS cert (default true)"),
-          "duration_seconds": number("Optional dwell: condition must hold this long before "
+          "duration_seconds": integer("Optional dwell: condition must hold this long before "
                                      "firing"),
-          "max_fires": number("Optional auto-delete after this many deliveries"),
-          "max_body_bytes": number("Optional per-event body cap (default 65536, max 1048576)"),
+          "max_fires": integer("Optional auto-delete after this many deliveries"),
+          "max_body_bytes": integer("Optional per-event body cap (default 65536, max 1048576)"),
           "description": string("Optional human label"),
       },
       required=["webhook_url", "entity_type", "conditions"])

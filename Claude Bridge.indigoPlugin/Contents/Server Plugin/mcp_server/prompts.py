@@ -93,7 +93,11 @@ def list_prompts() -> List[Dict[str, Any]]:
     return out
 
 
-class MissingPromptArguments(ValueError):
+class PromptArgumentRefused(ValueError):
+    """A prompt was given an argument it cannot use. The text is for the caller."""
+
+
+class MissingPromptArguments(PromptArgumentRefused):
     """A prompt was asked for without an argument it declares as required."""
 
     def __init__(self, prompt: str, missing: List[str]):
@@ -106,16 +110,23 @@ class MissingPromptArguments(ValueError):
 def get_prompt(name: str, arguments: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Return the prompts/get payload for *name*, or None if unknown.
 
-    Raises MissingPromptArguments when a required argument is absent or blank.
+    Raises MissingPromptArguments when a required argument is absent or blank,
+    and PromptArgumentRefused when one is neither text nor a number.
     It used to be filled with a "<device>" placeholder, which sent Claude off
     to look for a device literally called "<device>"."""
     p = _PROMPTS.get(name)
     if not p:
         return None
-    args = dict(arguments or {})
+    # A client that shows a form sends "" or null for a box left empty, so a
+    # blank argument is one that was not given.
+    args = {k: v for k, v in (arguments or {}).items() if v is not None and str(v).strip()}
+    for a in p.get("arguments", []):
+        value = args.get(a["name"], "")
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)) \
+                or value in (float("inf"), float("-inf")) or value != value:
+            raise PromptArgumentRefused(f"Invalid params: '{a['name']}' must be text or a number.")
     missing = [a["name"] for a in p.get("arguments", [])
-               if a.get("required") and (args.get(a["name"]) is None
-                                         or not str(args.get(a["name"])).strip())]
+               if a.get("required") and a["name"] not in args]
     if missing:
         raise MissingPromptArguments(name, missing)
     # Fill declared arguments, defaulting the optional ones sensibly.

@@ -51,12 +51,12 @@ def test_device_change_invalidates_device_reads():
 
 def test_variable_change_invalidates_variable_reads():
     c = _cache()
-    c.get_or_compute("list_variables", {}, lambda: ["a"])
-    _v, hit = c.get_or_compute("list_variables", {}, lambda: ["a"])
+    c.get_or_compute("get_variable_by_id", {}, lambda: ["a"])
+    _v, hit = c.get_or_compute("get_variable_by_id", {}, lambda: ["a"])
     assert hit is True
 
     c.note_external_change("variable")
-    _v, hit = c.get_or_compute("list_variables", {}, lambda: ["a", "b"])
+    _v, hit = c.get_or_compute("get_variable_by_id", {}, lambda: ["a", "b"])
     assert hit is False
 
 
@@ -71,14 +71,14 @@ def test_device_change_does_not_evict_unrelated_domains():
     assert hit is True, "a device change wrongly invalidated an unrelated tool"
 
 
-def test_home_status_depends_on_both_domains():
+def test_a_search_depends_on_both_domains():
     for domain in ("device", "variable"):
         c = _cache()
-        c.get_or_compute("home_status", {}, lambda: {"n": 1})
-        assert c.get_or_compute("home_status", {}, lambda: {"n": 1})[1] is True
+        c.get_or_compute("search_entities", {}, lambda: {"n": 1})
+        assert c.get_or_compute("search_entities", {}, lambda: {"n": 1})[1] is True
         c.note_external_change(domain)
-        assert c.get_or_compute("home_status", {}, lambda: {"n": 2})[1] is False, \
-            f"home_status ignored a {domain} change"
+        assert c.get_or_compute("search_entities", {}, lambda: {"n": 2})[1] is False, \
+            f"the search ignored a {domain} change"
 
 
 def test_change_during_compute_is_not_stored():

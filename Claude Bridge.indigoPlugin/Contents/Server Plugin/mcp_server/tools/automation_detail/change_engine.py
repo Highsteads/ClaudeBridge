@@ -1,8 +1,7 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    change_engine.py
-# Description: The one engine behind explain_device_changes and
-#              investigate_event: what changed a device, and what most likely
+# Description: The one engine behind explain_device_changes: what changed a device, and what most likely
 #              made it change.
 # Author:      CliveS & Claude Opus 5.6
 # Date:        22-12-2026
@@ -24,6 +23,12 @@ Where a cause comes from, best first:
   5. A script's own line naming the device, when something hidden from the log
      runs a script that names it.
 
+Before 1 to 5 comes the device's own report. Indigo logs every command that its
+Z-Wave, INSTEON and X10 interfaces send, so a change that begins with "received"
+and has no "sent" before it was made at the device. Measured on a real house
+over a week: 134 of 135 such changes had no command on record, and 364 of the
+365 that were commanded began with "sent".
+
 A wrong cause is worse than none. So each is held to the direction of the
 change (an off step did not switch a lamp on) and to the order of events (what
 ran after a change did not cause it), and one log line explains one change.
@@ -44,7 +49,7 @@ from ...common.id_text import holds_id, ids_in
 from ...common.indigo_plain import to_plain
 from ...common.script_refs import iter_script_files, unread_note
 from ..log_query.log_query_handler import scan_problem
-from ..plugin_dev_tools.history_masking import is_secret_column
+from ..plugin_dev_tools.history_masking import is_secret_column, may_hold_a_code
 from . import change_words as words
 from . import detail_renderer
 from .history_reads import HistoryReads
@@ -77,6 +82,7 @@ RAMP_SECONDS = 15.0
 # in the stored history follows it.
 REPORT_SECONDS = 60.0
 MAX_PLUGIN_LINES = 50000
+MAX_COMMAND_LINES = 100000
 MAX_WATCHED_SOURCES = 12
 MAX_POSSIBLE_CAUSES = 10
 
@@ -95,6 +101,7 @@ RULED_OUT_SHARE = 0.1
 SOURCE_KINDS = {"Trigger": "trigger", "Schedule": "schedule", "Action Group": "action_group"}
 # Lines Indigo's own interfaces write, for a device no plugin owns.
 _PROTOCOL_SOURCES = {"Z-Wave", "INSTEON", "Insteon", "X10"}
+_INDIGOS = "com.perceptiveautomation."      # its Z-Wave devices belong to a plugin of its own
 
 _ROLES = {"action step": "acts_on", "embedded script": "script_reference",
           "plugin action setting": "plugin_config_reference", "linked script": "linked_script"}
@@ -118,6 +125,7 @@ _BRIDGE_TOOLS = ("device_control", "thermostat_control", "speed_control", "sprin
                  "lock_control", "execute_device_action", "all_devices",
                  *_BRIDGE_RUNS, *_BRIDGE_CODE)
 
+DEVICE_ITSELF = "device_itself"
 UNSEEN = ("the switch itself, an app, a voice assistant, the device's own timer or a plugin "
           "acting on its own")
 _ASK_AGAIN = "Ask again in a moment, or for fewer days."
@@ -312,6 +320,9 @@ class DeviceInquiry:
         self._own_words: List[str] = []
         self._steps_read: Dict[int, List[Step]] = {}
         self._plugin_lines: List[Tuple[Any, ...]] = []
+        # What Indigo's own interfaces sent, newest first: the time as logged,
+        # the interface, and the line where it names this device.
+        self._sent: List[Tuple[str, str, Optional[str]]] = []
 
         self.freshness = control_map.store.freshness() or {}
         self.checked = bool(self.freshness.get("available"))
@@ -347,6 +358,7 @@ class DeviceInquiry:
         """The device's own plugin, its state names, and the longer names of
         other devices that contain its name ("Hall Lamp Plug")."""
         self.device, longer, lower = None, set(), self.name.lower()
+        self._device_names = set()
         try:
             devices = list(self.map.devices_provider() or [])
         except Exception as exc:
@@ -355,6 +367,7 @@ class DeviceInquiry:
         for dev in devices:
             try:
                 other = str(getattr(dev, "name", "") or "").lower()
+                self._device_names.add(other)
                 if self.device_id is not None and dev.id == self.device_id:
                     self.device = dev
                 elif lower in other and other != lower:
@@ -420,6 +433,8 @@ class DeviceInquiry:
             return True
         if self.device_id is None:
             return text_filter.holds(message, self.search_text, self._hide)
+        if source in _PROTOCOL_SOURCES and words.is_command(message):
+            self._keep_command(entry, source, message)
         if self._names_it_quoted(message) or (
                 (self._is_script(source) or source == self.own_source)
                 and self._names_it(message)):
@@ -432,6 +447,39 @@ class DeviceInquiry:
             if ts is not None and len(self._plugin_lines) < MAX_PLUGIN_LINES:
                 self._plugin_lines.append((ts, source, message[:200]))
         return False
+
+    def _keep_command(self, entry: Dict[str, Any], source: str, message: str) -> None:
+        """A command to this device, or to a scene, a group or the whole house,
+        which may hold it. One to another device says nothing about this one."""
+        mine = self._names_it_quoted(message)
+        named = re.findall(r'"([^"]+)"', message.lower())
+        if mine or not named or any(name not in self._device_names for name in named):
+            if len(self._sent) < MAX_COMMAND_LINES:
+                self._sent.append((str(entry.get("TimeStamp")), source, message if mine else None))
+
+    def _made_at_the_device(self, change: Change) -> bool:
+        """Did the device report this with no command from Indigo before it?"""
+        if (change.source not in _PROTOCOL_SOURCES or not words.is_report(change.line)
+                or self.device is None or self.log_unread
+                or not (self.own_plugin or _INDIGOS).startswith(_INDIGOS)):
+            return False
+        since = change.ts - datetime.timedelta(seconds=REPORT_SECONDS)
+        if since < self.start - datetime.timedelta(seconds=self.lookback):
+            return False                    # the log was not read that far back
+        if len(self._sent) >= MAX_COMMAND_LINES and change.stamp < self._sent[-1][0]:
+            return False
+        first, soon = (str(t) for t in (since, change.ts - datetime.timedelta(
+            seconds=PROMPT_SECONDS)))
+        for stamp, source, mine in self._sent:
+            if not first <= stamp <= change.stamp:
+                continue
+            if mine is None:
+                if source == change.source and stamp >= soon:
+                    return False            # a scene or a house-wide command
+            elif words.compare_directions(words.change_direction(words.change_text(
+                    mine, self._needle)), change.direction) != "opposite":
+                return False
+        return True
 
     def _is_notice(self, entry: Dict[str, Any]) -> bool:
         """Another plugin's line about this device."""
@@ -619,7 +667,8 @@ class DeviceInquiry:
             listed = self.map.history_columns(self.device_id)
             chosen = [c for c in words.telling_columns(
                           listed, display if isinstance(display, str) else None)
-                      if not is_secret_column(c, self._states)]
+                      if not (is_secret_column(c, self._states)
+                              or may_hold_a_code(c, self._states))]
             if chosen:
                 labels = {c: self._states.get(c.lower(), c) for c in chosen}
                 reply = self._read_history(self.device_id, chosen)
@@ -1391,14 +1440,23 @@ class DeviceInquiry:
     def explain(self, change: Change) -> Dict[str, Any]:
         """The likely cause of one change (or None), and everything else worth
         saying about it. Ask oldest first: a line used once is spent."""
-        ranked = self.rank(change)
+        ranked, bridge = self.rank(change), self._bridge_cause(change)
+        at_device = self._made_at_the_device(change) and not (bridge and bridge["_sure"])
+        if at_device:
+            for c in ranked:
+                # A step can keep its own command out of the log, so one that
+                # fits and ran a moment before stays.
+                if c["_linked"] and "not_the_cause" not in c and not (
+                        c["_sure"] and c["seconds_before_event"] <= PROMPT_SECONDS):
+                    c["not_the_cause"] = ("Indigo's log has no command to the device before this, "
+                                          "only the device's own report")
         linked = [c for c in ranked if c["_linked"] and "not_the_cause" not in c]
         logged = next((c for c in linked if not c["_long_ago"]), None)
-        cause, script = None, self._script_line(change)
-        bridge = self._bridge_cause(change)
-        if bridge is not None:
-            if not self._goes_before(logged, bridge, change):
-                cause = {k: v for k, v in bridge.items() if not k.startswith("_")}
+        script = self._script_line(change)
+        cause = self._device_itself(change) if at_device and logged is None else None
+        if cause is None and bridge is not None \
+                and not self._goes_before(logged, bridge, change):
+            cause = {k: v for k, v in bridge.items() if not k.startswith("_")}
         out: Dict[str, Any] = {}
         if cause is None and logged is not None:
             cause = {k: logged[k] for k in ("entity_type", "id", "name", "score",
@@ -1449,6 +1507,17 @@ class DeviceInquiry:
                              for c in ranked]
         return out
 
+    @staticmethod
+    def _device_itself(change: Change) -> Dict[str, Any]:
+        evidence = [f"{change.source} logged the device's own report, and no command to the "
+                    f"device in the {REPORT_SECONDS:.0f} seconds before it"]
+        how = words.how_it_says(change.line)
+        if how:
+            evidence.append(f"its report says: {how}")
+        return {"entity_type": DEVICE_ITSELF, "name": "the device itself",
+                "seconds_before_event": 0.0, "evidence": evidence, "confidence": "heuristic",
+                "means": "its own switch or timer, or another controller it listens to"}
+
     def _script_cause(self, change, script, possible, out) -> Optional[Dict[str, Any]]:
         """A script line is a cause only where a hidden automation runs a
         script that names the device: alone, it may only read it."""
@@ -1485,7 +1554,7 @@ class DeviceInquiry:
         elif self.log_meta.get("truncated"):
             notes.append(f"The log window held more relevant lines than this tool keeps "
                          f"({self.max_entries}); only the newest were searched, from "
-                         f"{self.log_meta.get('oldest_entry')}. investigate_event with "
+                         f"{self.log_meta.get('oldest_entry')}. explain_device_changes with "
                          f"around_time looks at an earlier time.")
         return [note for note in notes if note]
 

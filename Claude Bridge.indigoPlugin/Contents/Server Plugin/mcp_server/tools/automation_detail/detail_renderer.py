@@ -11,8 +11,8 @@ import re
 from typing import Any, Callable, Dict, List, Optional
 
 from ...adapters.indidb import schema
-from ...common.device_props import (MASK, is_secret_state_name, is_token_count, mask_tree,
-                                    redact_action_props)
+from ...common.device_props import (redact_action_props, shown_state_value,
+                                    shown_variable_value)
 
 NameLookup = Callable[[str, int], Optional[str]]
 
@@ -40,15 +40,6 @@ def _plugin_config(meta: Dict[str, Any], plugin_id: Any, xml_name: str) -> Any:
         return redact_action_props(meta[plugin_id], str(plugin_id), xml_name)
     return {key: redact_action_props(props, str(key), xml_name) if isinstance(props, dict)
             else redact_action_props({key: props})[key] for key, props in meta.items()}
-
-
-def _value_of(name: Any, value: Any) -> Any:
-    """The value a device state or a variable is compared with, or a variable
-    is set to; for a credential that is the credential itself. A count of
-    tokens is shown. It is the rule device_history and variable_history use."""
-    if value and is_secret_state_name(name) and not is_token_count(name, value):
-        return MASK
-    return mask_tree(value, is_secret=is_secret_state_name)
 
 
 def decode_script_link(link_b64: Any) -> Optional[str]:
@@ -176,7 +167,7 @@ def render_condition(
         rendered["comparison"] = schema.label(schema.VAR_STATE_CODES,
                                               condition.get("VarState"))
         if condition.get("VarValue"):
-            rendered["value"] = _value_of(rendered["variable"].get("name"),
+            rendered["value"] = shown_variable_value(rendered["variable"].get("name"),
                                           condition["VarValue"])
         var2 = condition.get("VarID2")
         if isinstance(var2, int) and var2 > 0:
@@ -196,7 +187,8 @@ def render_condition(
         rendered["comparison"] = schema.label(schema.DEV_COMP_CODES,
                                               condition.get("DevComp"))
         if condition.get("DevValue"):
-            rendered["value"] = _value_of(condition.get("DevState"), condition["DevValue"])
+            rendered["value"] = shown_state_value(condition.get("DevState"),
+                                                  condition["DevValue"])
     elif cond_type == 100:
         condition_list = condition.get("ConditionList") or {}
         rendered["logic"] = schema.label(schema.CONDITION_LOGIC,
@@ -278,7 +270,7 @@ def render_action_steps(
             entry["variable"] = _named(name_lookup, "variable", step.get("VarID"))
             entry["action"] = schema.label(schema.VAR_ACTION_CODES,
                                            step.get("VarAction"))
-            entry["value"] = _value_of(entry["variable"].get("name"), step.get("VarValue"))
+            entry["value"] = shown_variable_value(entry["variable"].get("name"), step.get("VarValue"))
 
         elif step_class == schema.ACTION_CLASS_PLUGIN:
             entry["plugin_id"] = step.get("PluginID")
@@ -331,14 +323,14 @@ def render_trigger_details(
         event["change"] = schema.label(schema.DEVICE_STATE_CHANGE_CODES,
                                        record.get("DeviceStateChange"))
         if record.get("DeviceStateValue"):
-            event["value"] = _value_of(record.get("DeviceStateSelector"),
-                                       record["DeviceStateValue"])
+            event["value"] = shown_state_value(record.get("DeviceStateSelector"),
+                                               record["DeviceStateValue"])
     elif trigger_class == 502:
         event["variable"] = _named(name_lookup, "variable", record.get("VarID"))
         event["change"] = schema.label(schema.VAR_CHANGE_CODES,
                                        record.get("VarChange"))
         if record.get("VarValue"):
-            event["value"] = _value_of(event["variable"].get("name"), record["VarValue"])
+            event["value"] = shown_variable_value(event["variable"].get("name"), record["VarValue"])
     elif trigger_class == 598:
         event["plugin_id"] = record.get("PluginID")
         if record.get("TypeLabelPlugin"):

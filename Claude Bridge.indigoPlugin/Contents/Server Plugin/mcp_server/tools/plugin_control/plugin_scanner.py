@@ -12,6 +12,8 @@ import plistlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from ...common.text_safety import short_label
+
 try:
     import indigo
 except ImportError:
@@ -135,7 +137,7 @@ def find_plugin(plugins: List[Dict[str, Any]], wanted: Any,
     near = list(dict.fromkeys(
         str(known[n].get("name"))
         for n in difflib.get_close_matches(low, list(known), n=5, cutoff=0.5)))[:3]
-    return None, (f"Plugin '{text}' not found among the installed plugins."
+    return None, (f"Plugin '{short_label(text)}' not found among the installed plugins."
                   + (f" The nearest names are: {', '.join(near)}." if near else ""))
 
 

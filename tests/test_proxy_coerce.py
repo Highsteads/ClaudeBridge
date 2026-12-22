@@ -95,9 +95,12 @@ def test_undeclared_words_and_codes_left_as_strings(val):
     assert coerce_value(val, allowed_types(ANY)) == val
 
 
-def test_non_strings_pass_through():
-    assert coerce_to_schema({"a": 5, "b": [1], "c": None}, {"a": STR, "b": STR, "c": STR}) \
-        == {"a": 5, "b": [1], "c": None}
+def test_a_property_that_takes_anything_gets_exactly_what_was_sent():
+    anything = {"anyOf": [{"type": t} for t in ("string", "number", "boolean", "object",
+                                                "array")]}
+    for value in ("5", "", "true", '{"a": 1}', "[1]", 5, 2.5, True, [1], {"a": 1}):
+        out = coerce_to_schema({"v": value}, {"v": anything}, ["v"])["v"]
+        assert out == value and type(out) is type(value)
 
 
 # ── The proxy no longer touches arguments ────────────────────────────────────

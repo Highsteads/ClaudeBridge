@@ -2,9 +2,9 @@
 Result formatter for search results.
 """
 
-from typing import Dict, Any, List, Optional
-from ...common.json_encoder import filter_json, KEYS_TO_KEEP_MINIMAL_DEVICES
-
+from typing import Dict, Any, Iterable, List, Optional, Sequence
+from ...common.device_props import MASK, VARIABLE_HIDDEN
+from ...common.device_rows import search_row
 
 
 # A score at or above this means the name, description or device type matches
@@ -19,6 +19,33 @@ def is_full_match(hit: Dict[str, Any]) -> bool:
             and hit.get("_match_kind") != "fuzzy")
 
 
+# For each kind a search can look among: the tool that lists them all, and the
+# one that takes an id.
+_KINDS = {"devices": ("list_devices", "get_device_by_id"),
+          "variables": ("list_variables", "get_variable_by_id"),
+          "actions": ("list_action_groups", "get_automation"),
+          "triggers": ("list_triggers", "get_automation"),
+          "schedules": ("list_schedules", "get_automation"),
+          "control_pages": ("control_pages", "control_pages")}
+_BY_DEFAULT = ("devices", "variables", "actions")
+
+
+def _where_searched(query: str, kinds: Sequence[str]) -> str:
+    """What a search of these kinds looked at, and where to look for what it
+    does not."""
+    tools = [_KINDS[kind] for kind in kinds if kind in _KINDS]
+    if "devices" in kinds:
+        text = ("Names, descriptions, kinds of device and device folders were searched. "
+                "list_devices takes a folder, a plugin, part of a name or a state.")
+    else:
+        text = (f"Only names and descriptions were searched. To see them all: "
+                f"{', '.join(lists for lists, _ in tools)}.")
+    if query.strip().lstrip("-").isdigit():
+        by_id = dict.fromkeys(takes_id for _, takes_id in tools)
+        text += f" An id is not searched for: use {' or '.join(by_id)}."
+    return text
+
+
 class ResultFormatter:
     """Formats search results for different output requirements."""
     
@@ -29,7 +56,10 @@ class ResultFormatter:
         minimal_fields: bool = False,
         search_metadata: Optional[Dict[str, Any]] = None,
         state_detected: bool = False,
-        state_filtered: bool = False
+        state_filtered: bool = False,
+        folders: Optional[Dict[Any, str]] = None,
+        states: Iterable[str] = (),
+        searched: Sequence[str] = _BY_DEFAULT
     ) -> Dict[str, Any]:
         """
         Format search results for output.
@@ -39,6 +69,10 @@ class ResultFormatter:
             query: Original search query
             minimal_fields: Whether to use minimal fields for devices
             search_metadata: Metadata from the entity index search
+            state_filtered: Whether the devices here passed a state filter
+            folders: {device folder id: name}, for the short rows
+            states: State names a filter used, shown in the short rows
+            searched: The kinds that were looked among, as the index names them
             
         Returns:
             Formatted results dictionary
@@ -63,39 +97,39 @@ class ResultFormatter:
         
         # Add results for each entity type
         for entity_type, entities in results.items():
-            formatted["results"][entity_type] = self._format_entity_list(entity_type, entities, minimal_fields)
+            formatted["results"][entity_type] = self._format_entity_list(
+                entity_type, entities, minimal_fields, folders or {}, states)
 
         # Honest "not found" (3.12.0). A hit scoring under STRONG_MATCH shares
         # only some of the query's words: "kitchen lamp" finds every kitchen
         # device at 0.25. A name that only looks like the query ('Bedroom 3
         # Lamp' for 'Bedroom 2 Lamp' scores 0.93) is a near miss too, whatever
         # its score. When near misses are all there is, say so rather than
-        # present the best of them as the answer. Left alone only when a state
-        # filter was given and applied: its hits are justified by that filter.
+        # present the best of them as the answer. A state filter changes the
+        # wording only: what passed it still shares no more than a word.
         # A state WORD in the query applies no filter, so it changes nothing.
-        fuzzy = set()
+        strong = 0
         for entries in formatted["results"].values():
             for entry in entries:
-                if entry.pop("_fuzzy", False):
-                    fuzzy.add(id(entry))
-        if not state_filtered:
-            strong = 0
-            for entries in formatted["results"].values():
-                for entry in entries:
-                    if (entry.get("relevance_score") or 0) < STRONG_MATCH \
-                            or id(entry) in fuzzy:
-                        entry["partial_match"] = True
-                    else:
-                        strong += 1
-            if strong == 0:
-                formatted["no_match"] = True
-                if total_count:
-                    formatted["note"] = (
-                        f"Nothing is named or described as '{query}'. These share only some "
+                if entry.pop("_fuzzy", False) \
+                        or (entry.get("relevance_score") or 0) < STRONG_MATCH:
+                    entry["partial_match"] = True
+                else:
+                    strong += 1
+        if strong == 0:
+            formatted["no_match"] = True
+            if not total_count:
+                said = f"Nothing matched '{query}'" + (
+                    " and met the state filter." if state_filtered else ".")
+            elif state_filtered:
+                said = (f"Nothing that met the state filter is named or described as "
+                        f"'{query}'. These share only some of its words, so they are near "
+                        f"misses, not answers. Check with the user before acting on one.")
+            else:
+                said = (f"Nothing is named or described as '{query}'. These share only some "
                         f"of its words, so they are near misses, not answers. Check with the "
                         f"user before acting on one.")
-                else:
-                    formatted["note"] = f"Nothing matched '{query}'."
+            formatted["note"] = f"{said} {_where_searched(query, searched)}"
 
         return formatted
     
@@ -132,7 +166,10 @@ class ResultFormatter:
 
         return summary_text
     
-    def _format_entity_list(self, entity_type: str, entities: List[Dict], minimal_fields: bool = False) -> List[Dict[str, Any]]:
+    def _format_entity_list(self, entity_type: str, entities: List[Dict],
+                            minimal_fields: bool = False,
+                            folders: Optional[Dict[Any, str]] = None,
+                            states: Iterable[str] = ()) -> List[Dict[str, Any]]:
         """Format a list of entities for a specific type."""
         formatted_entities = []
         
@@ -140,6 +177,8 @@ class ResultFormatter:
             # Extract similarity score
             score = entity.pop("_similarity_score", 0.0)
             kind = entity.pop("_match_kind", None)
+            how = entity.pop("_matched_as", None)
+            stale = entity.pop("_not_read_now", False)
             
             # Create base formatted entry
             formatted_entry = {
@@ -150,7 +189,8 @@ class ResultFormatter:
             
             # Add type-specific fields
             if entity_type == "devices":
-                formatted_entry.update(self._format_device_fields(entity, minimal_fields))
+                formatted_entry.update(self._format_device_fields(
+                    entity, minimal_fields, folders or {}, states))
             elif entity_type == "variables":
                 formatted_entry.update(self._format_variable_fields(entity))
             elif entity_type == "actions":
@@ -158,31 +198,38 @@ class ResultFormatter:
             elif entity_type in ("triggers", "schedules", "control_pages"):
                 formatted_entry.update(self._format_automation_fields(entity))
             
+            if how:
+                formatted_entry["matched_as"] = how
+            if stale:
+                formatted_entry["out_of_date"] = True
             if kind == "fuzzy":
                 formatted_entry["_fuzzy"] = True
             formatted_entities.append(formatted_entry)
         
         return formatted_entities
     
-    def _format_device_fields(self, device: Dict[str, Any], minimal_fields: bool = False) -> Dict[str, Any]:
+    def _format_device_fields(self, device: Dict[str, Any], minimal_fields: bool,
+                              folders: Dict[Any, str],
+                              states: Iterable[str]) -> Dict[str, Any]:
         """Format device-specific fields - return all or minimal properties except internal ones."""
         if minimal_fields:
-            # Use minimal fields + states for large result sets
-            minimal_keys = KEYS_TO_KEEP_MINIMAL_DEVICES + ["states"]
-            filtered_device = filter_json(device, minimal_keys)
-            # Remove internal fields
-            return {k: v for k, v in filtered_device.items() if not k.startswith('_')}
+            return search_row(device, folders.get(device.get("folderId")), states)
         else:
             # Return all device properties except internal ones (starting with _)
             return {k: v for k, v in device.items() if not k.startswith('_')}
     
     def _format_variable_fields(self, variable: Dict[str, Any]) -> Dict[str, Any]:
-        """Format variable-specific fields."""
-        return {
-            "value": variable.get("value", ""),
+        """Format variable-specific fields. A hidden value says how to see it:
+        an empty-looking answer would be taken for the variable's own."""
+        value = variable.get("value", "")
+        out = {
+            "value": value,
             "folder_id": variable.get("folderId", 0),
             "read_only": variable.get("readOnly", False)
         }
+        if MASK in str(value):
+            out["masked_note"] = VARIABLE_HIDDEN
+        return out
     
     @staticmethod
     def _format_automation_fields(row: Dict[str, Any]) -> Dict[str, Any]:

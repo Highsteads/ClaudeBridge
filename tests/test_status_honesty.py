@@ -167,13 +167,14 @@ def test_security_section_lists_unread(tmp_path, monkeypatch):
     assert [e["name"] for e in reply["unread"]] == ["Back Door Lock"]
 
 
-# ── 130: a trigger or schedule change flushes a cached home_status ──────────
+# ── 130: a trigger or schedule change is seen by the next home_status ───────
 
-def test_home_status_reads_automations_for_the_cache():
+def test_home_status_is_read_afresh_each_time():
+    """It counts triggers and schedules, and Indigo does not say when one
+    changes, so a kept answer could be wrong for as long as it was kept."""
     from mcp_server import registry
     registry.load()
-    for mutator in ("set_enabled", "update_automation", "delete_automation"):
-        assert "home_status" in registry.invalidation_map()[mutator], mutator
+    assert "home_status" not in registry.cacheable_names()
 
 
 # ── 180: one low-battery rule, named in each reply ──────────────────────────

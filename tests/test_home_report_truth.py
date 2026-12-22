@@ -316,11 +316,12 @@ def test_a_save_reaches_the_running_plugin_and_clears_the_cache(monkeypatch):
                  "_reconfigure_webhooks", "_configure_claude_code", "_claude_code_setting"):
         monkeypatch.setattr(p, name, MagicMock(), raising=False)
     try:
-        p._apply_prefs({"contacts_on_when_shut": "731600901"})
+        p._apply_prefs({"contacts_on_when_shut": "731600901", "notification_sound": " bike "})
         assert runtime_config.get("contacts_on_when_shut") == "731600901"
+        assert runtime_config.get("notification_sound") == "bike"
         p.mcp_handler.tool_cache.clear.assert_called()
     finally:
-        runtime_config.configure(contacts_on_when_shut="", confirm_devices="",
+        runtime_config.configure(contacts_on_when_shut="", notification_sound="", confirm_devices="",
                                  confirm_step_enabled=True, allow_destructive_delete=False)
 
 
@@ -544,6 +545,12 @@ def _big_house():
     devices += [_inverter(**{f"state{n}": n for n in range(60)}), _manager(
         tariffActive="flux", currentAction="Self Consumption", currentReason="Because " * 60)]
     return devices, [_var(n, f"battery_mode_{n:03d}", "x" * 500) for n in range(100)]
+
+
+def test_a_key_variable_named_as_a_credential_is_hidden(home):
+    reply = home([], [_var(1, "octopus_api_key", "Made-Up-19"), _var(2, "battery_soc", "71")])
+    assert {v["name"]: v["value"] for v in reply["key_variables"]} \
+        == {"octopus_api_key": "********", "battery_soc": "71"}
 
 
 def test_the_default_reply_stays_short_and_says_what_it_cut(home):

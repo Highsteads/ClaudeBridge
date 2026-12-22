@@ -37,6 +37,7 @@ except ImportError:
     pass
 
 from ..base_handler import BaseToolHandler, CallerError
+from ...common.names import whole_id
 from . import bundle_checks as _bc
 from . import history_buckets as _hb
 from . import history_masking as _hm
@@ -392,10 +393,9 @@ def _columns_listing(table: str, did: int, typed: List[Tuple[str, str]]) -> Dict
     """The logged columns of a device's table, each with its kind. Reads the
     table's definition only, no rows."""
     live, old = _hb.split_old_copies(name for name, _ in typed if name not in ("id", "ts"))
-    kinds = dict(typed)
+    kinds = {name: _hb.declared_kind(kind) for name, kind in typed}
     reply = {"success": True, "table": table, "device_id": did, "column_count": len(live),
-             "columns": [{"name": name, "kind": _hb.declared_kind(kinds[name])}
-                         for name in live],
+             "columns": [{"name": name, "kind": kinds[name]} for name in live],
              "note": ("Each column is one device state, named in lower case (batterysoc, not "
                       "batterySoc). Pass names from here as columns.")}
     if old:
@@ -403,7 +403,8 @@ def _columns_listing(table: str, did: int, typed: List[Tuple[str, str]]) -> Dict
         reply["old_copies_note"] = ("The SQL Logger keeps a column under a name like these when "
                                     "a state's type changes. They hold only values from before "
                                     "the change; name one to read it.")
-    return reply
+    return _hm.note_columns_to_be_hidden(
+        reply, [(name, kinds[name]) for name in [*live, *old]], _own_state_names(did))
 
 
 def _bucket_columns_refusal(table: str, columns: Optional[List[str]], all_cols: List[str],
@@ -601,6 +602,7 @@ def _device_rows_reply(table: str, did: int, hours: float, hours_capped: bool, l
         result["note"] = (f"Time ran out before the whole window was searched: rows up to and "
                           f"including {searched_to} were not looked at. For those ask again with "
                           f"before='{_hw.just_after(searched_to)}'.")
+    _hb.note_not_numbers(result, *rows, last_row or {}, _hb.held_values(carried))
     return _hm.note_hidden(result, hidden)
 
 
@@ -614,13 +616,13 @@ def _summary_columns(kinds: Dict[str, str], counted: Dict[str, Tuple[Any, ...]],
         if not written:
             continue
         kind = kinds.get(name, "text")
-        entry = {"rows_with_value": written, "min": _hb.shown(low), "max": _hb.shown(high)}
+        entry = {"rows_with_value": written, "min": low, "max": high}
         got = figures.get(name)
         if got:
             numbers, empty, least, most = got
             other = written - numbers - empty
             if numbers and (kind == "number" or not other):
-                entry["min"], entry["max"] = _hb.shown(least), _hb.shown(most)
+                entry["min"], entry["max"] = least, most
                 if other + empty:
                     entry["not_counted"] = other + empty
                 out[name] = entry
@@ -657,7 +659,7 @@ def _device_summary_reply(table: str, did: int, hours: float, hours_capped: bool
     (low, high), carried, _, hidden = _hm.mask_read(
         dict.fromkeys([*per_column, *(carried or {})]), ends, carried,
         own_names=_own_state_names(did))
-    per_column = {c: {**entry, "min": low[c], "max": high[c]}
+    per_column = {c: {**entry, "min": _hb.shown(low[c]), "max": _hb.shown(high[c])}
                   for c, entry in per_column.items()}
     busiest = sorted(per_column.items(), key=lambda kv: -kv[1]["rows_with_value"])
     # Old copies of a column are not states; they are listed only when named.
@@ -708,6 +710,7 @@ def _device_summary_reply(table: str, did: int, hours: float, hours_capped: bool
             f"Summarised about the newest {_SUMMARY_ROW_CAP} rows only, covering "
             f"{result['ts_oldest']} to {result['ts_newest']}. For the rest ask again with "
             f"before='{_hw.just_after(ts_oldest)}', or for a shorter window.")
+    _hb.note_not_numbers(result, low, high, _hb.held_values(carried))
     return _hm.note_hidden(result, hidden)
 
 
@@ -1461,9 +1464,8 @@ class PluginDevToolsHandler(BaseToolHandler):
             refusal = _history_mode_refusal(summary, bucket_minutes, list_columns)
             if refusal:
                 return refusal
-            try:
-                did = int(device_id)
-            except (TypeError, ValueError):
+            did = whole_id(device_id)
+            if did is None:
                 return {"success": False, "error": f"Bad device_id {device_id!r}"}
             window, why = _hw.read_window(hours, after, before, _now_utc(), _HISTORY_MAX_HOURS)
             if why:
@@ -1626,9 +1628,8 @@ class PluginDevToolsHandler(BaseToolHandler):
         self.log_incoming_request("variable_history",
                                   {"variable_id": variable_id, "hours": hours, "limit": limit})
         try:
-            try:
-                vid = int(variable_id)
-            except (TypeError, ValueError):
+            vid = whole_id(variable_id)
+            if vid is None:
                 return {"success": False, "error": f"Bad variable_id {variable_id!r}"}
             window, why = _hw.read_window(hours, after, before, _now_utc(), _HISTORY_MAX_HOURS)
             if why:

@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from conftest import refusal_of
 from mcp_server import registry
 from mcp_server.security import change_log as cl
 from test_change_log import SECRET, _entries, _handler, _log, _tool
@@ -36,7 +37,7 @@ def _call(h, name, args, key=ADMIN):
 
 def test_an_unknown_argument_on_a_write_tool_is_recorded(tmp_path):
     h = _handler(tmp_path, {"variable_update": _tool(lambda **kw: "{}", {"variable": {}})}, SCOPES)
-    assert _call(h, "variable_update", {"variable": "v", "valeu": "1"})["error"]["code"] == -32602
+    assert "valeu" in refusal_of(_call(h, "variable_update", {"variable": "v", "valeu": "1"}))
     (e,) = _entries(h.change_log)
     assert e["outcome"] == "refused" and "valeu" in e["error"] and e["key"] == "desk"
     h.change_log.stop()
@@ -47,7 +48,7 @@ def test_a_missing_argument_on_a_read_tool_is_not_recorded(tmp_path):
                                                 "required": ["q"]},
             "function": lambda **kw: "[]"}
     h = _handler(tmp_path, {"search_entities": spec}, SCOPES)
-    assert _call(h, "search_entities", {})["error"]["code"] == -32602
+    assert "q" in refusal_of(_call(h, "search_entities", {}))
     assert _entries(h.change_log) == []
     h.change_log.stop()
 

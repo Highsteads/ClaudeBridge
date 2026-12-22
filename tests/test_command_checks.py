@@ -77,6 +77,8 @@ def _make(kind):
                                             speedIndex=1, speedIndexCount=4),
         "sprinkler": lambda: SprinklerDevice(onState=False, activeZone=1, zoneCount=4,
                                              pausedScheduleZone=None),
+        "paused": lambda: SprinklerDevice(onState=False, activeZone=None, zoneCount=4,
+                                          pausedScheduleZone=2),
     }[kind]()
 
 
@@ -167,10 +169,11 @@ ROWS = [
     ("speed_control", "speed", {"index": 2}),
     ("speed_control", "speed", {"step": 1}),
     ("speed_control", "speed", {"step": -1}),
+    ("sprinkler_control", "sprinkler", {"action": "run", "schedule": [0, 5, 0, 0]}),
     ("sprinkler_control", "sprinkler", {"action": "run"}),
     ("sprinkler_control", "sprinkler", {"action": "stop"}),
     ("sprinkler_control", "sprinkler", {"action": "pause"}),
-    ("sprinkler_control", "sprinkler", {"action": "resume"}),
+    ("sprinkler_control", "paused", {"action": "resume"}),
     ("sprinkler_control", "sprinkler", {"action": "next_zone"}),
     ("sprinkler_control", "sprinkler", {"action": "previous_zone"}),
     ("sprinkler_control", "sprinkler", {"action": "set_zone", "zone": 3}),
@@ -344,7 +347,7 @@ def test_a_refusal_before_the_confirm_step_names_the_device_a_name_was_taken_for
     house.holds(_make("lock")).enabled = False
     match = {"device_id": DEV_ID, "matched_name": "Test Thing"}
     house.patch.setattr("mcp_server.toolsets.devices.resolve_device",
-                        lambda ctx, value: (DEV_ID, match, None))
+                        lambda ctx, value, tool_name=None: (DEV_ID, match, None))
     target = confirm_gate.resolve_target(
         SimpleNamespace(), "lock_control", {"device": "test thin", "action": "lock"})
     assert "disabled" in target.refusal["error"]

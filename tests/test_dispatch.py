@@ -3,7 +3,7 @@
 # Filename:    test_dispatch.py
 # Description: Behavioural tests for the tool-call dispatch chokepoint
 #              (MCPHandler._handle_tools_call): scope enforcement on a live
-#              dispatch, required-argument validation (-32602), sensitive-tool
+#              dispatch, required-argument validation, sensitive-tool
 #              error scrubbing, rate limiting, and the happy-path response
 #              shape. The handler is built skeletally (object.__new__) so no
 #              entity index, runtime_config or Indigo server is needed.
@@ -16,6 +16,7 @@ import logging
 import threading
 from collections import deque
 
+from conftest import refusal_of
 from mcp_server.common.tool_cache import ToolCache
 from mcp_server.mcp_handler import MCPHandler
 from mcp_server.security import RateLimiter, ScopeManager
@@ -68,13 +69,12 @@ def test_unknown_tool_returns_32602(tmp_path):
     assert "Unknown tool" in resp["error"]["message"]
 
 
-def test_missing_required_argument_returns_32602_naming_the_field(tmp_path):
+def test_a_missing_required_argument_is_refused_by_name(tmp_path):
     h = _make_handler(tmp_path, tools={
         "device_control": _tool(lambda **kw: "ok", required=["device"]),
     })
     resp = h._handle_tools_call(2, {"name": "device_control", "arguments": {}})
-    assert resp["error"]["code"] == -32602
-    assert "device" in resp["error"]["message"]
+    assert refusal_of(resp) == "Missing required argument(s) for device_control: device"
 
 
 # ── Scope enforcement through the live dispatch path ──────────────────────────
@@ -184,7 +184,7 @@ _ADMIN_SCOPES = {"tokens": {"admin-key": {"name": "admin-tests",
 
 
 def test_unknown_argument_rejected_loudly(tmp_path):
-    """A misnamed argument must return -32602 naming it — never be silently
+    """A misnamed argument must be refused by name — never silently
     dropped so a parameter default inverts the caller's intent (live-hit
     17-Jul-2026: enable_device called with enable=false re-ENABLED the device)."""
     calls = []
@@ -193,9 +193,8 @@ def test_unknown_argument_rejected_loudly(tmp_path):
     h = _make_handler(tmp_path, scopes_data=_ADMIN_SCOPES, tools=tools)
     resp = h._handle_tools_call(1, {"name": "demo", "arguments": {"enable": False}},
                                 {"authorization": "Bearer admin-key"})
-    assert resp["error"]["code"] == -32602
-    assert "enable" in resp["error"]["message"]
-    assert "value" in resp["error"]["message"], "error must list the valid names"
+    assert "enable" in refusal_of(resp)
+    assert "value" in refusal_of(resp), "the refusal must list the valid names"
     assert calls == [], "the tool must NOT have run"
 
 
@@ -206,7 +205,7 @@ def test_known_arguments_still_dispatch(tmp_path):
     h = _make_handler(tmp_path, scopes_data=_ADMIN_SCOPES, tools=tools)
     resp = h._handle_tools_call(2, {"name": "demo", "arguments": {"value": False}},
                                 {"authorization": "Bearer admin-key"})
-    assert "error" not in resp
+    assert resp["result"]["isError"] is False
     assert calls == [False]
 
 

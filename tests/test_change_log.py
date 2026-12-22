@@ -131,9 +131,10 @@ def test_when_the_secrets_cannot_be_read_the_arguments_are_withheld(tmp_path):
         raise OSError("IndigoSecrets.py unreadable")
     log = cl.ChangeLog(str(tmp_path / "cl"), secret_values=broken, logger=_LOGGER)
     log.record(key="k", tool="execute_indigo_python", args={"code": f"x='{SECRET}'"},
-               outcome="failed", error=f"boom {SECRET}")
+               outcome="failed", error=f"boom {SECRET}",
+               about={"kind": "variable", "id": 1, "name": "note", "was": {"value": SECRET}})
     (e,) = _entries(log)
-    assert "args" not in e and "args_withheld" in e
+    assert "args" not in e and "object" not in e and "args_withheld" in e
     assert SECRET not in json.dumps(e)
     log.stop()
 
@@ -211,6 +212,24 @@ def test_a_job_that_came_back_running_gets_a_finished_entry(tmp_path):
     assert finished["outcome"] == "failed" and finished["duration_ms"] == 31500
     assert SECRET not in finished["error"]
     log.stop()
+
+
+def test_whatever_is_still_going_when_the_log_stops_gets_an_end(tmp_path):
+    """A plugin's own tool, or a plugin action, can outlast Claude Bridge."""
+    log = _log(tmp_path)
+    for tool, job in (("lamps_scan", "ext-1"), ("execute_device_action", "act-2"),
+                      ("run_script", "cd34")):
+        log.record(key="desk", tool=tool, args={}, outcome="running", job_id=job)
+    log.record_job_finished(tool="run_script", job_id="cd34", ok=True)
+    log.stop()
+    log.record_job_finished(tool="lamps_scan", job_id="ext-1", ok=True)     # too late to be kept
+    *_, ended, first, second = [json.loads(line) for line in
+                                open(log.files()[0], encoding="utf-8")]
+    assert (ended["job_id"], ended["outcome"]) == ("cd34", "ok")
+    assert [(e["tool"], e["job_id"], e["key"], e["event"]) for e in (first, second)] == [
+        ("lamps_scan", "ext-1", "desk", "job finished"),
+        ("execute_device_action", "act-2", "desk", "job finished")]
+    assert all(e["outcome"] == "failed" and "not known" in e["error"] for e in (first, second))
 
 
 def test_a_job_that_finished_inside_its_call_gets_no_second_entry(tmp_path):
@@ -349,7 +368,7 @@ def test_a_handler_without_a_change_log_still_answers(tmp_path):
     h.change_log.stop()
     del h.change_log
     resp = _call(h, "set_enabled", {"trigger_id": "X"})
-    assert "error" not in resp
+    assert resp["result"]["isError"] is False
 
 
 def test_the_writer_is_off_the_request_thread(tmp_path):

@@ -34,8 +34,11 @@ What goes in an entry, and what never does:
     uses (IndigoSecrets.py, Indigo's API keys, the plugin's credential prefs);
   - the outcome: ok, failed, refused or running, and for a failure or refusal
     its first 500 characters, redacted the same way;
+  - what the call was about to change, looked up just before it (`object`):
+    its kind, id and name, and under `was` a variable's old value or the state
+    the call sets (change_record.py), redacted the same way;
   - never the tool's reply. A reply can hold anything, and what changed is in
-    the arguments.
+    the arguments and the object.
 
 If the secret values cannot be read, the arguments are withheld from that entry
 rather than written unredacted.
@@ -49,7 +52,7 @@ WARNING once per run of failures, the count in the next entry that is written,
 and the running totals in /health for an admin key.
 
 A key without admin scope reading the log through the change_log tool gets
-admin calls without their arguments or error text (withhold_admin_args).
+admin calls without their arguments, object or error text (withhold_admin_args).
 """
 
 import json
@@ -59,9 +62,10 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..common.device_props import is_token_count, mask_text
+from ..common.json_encoder import finite_only
 from ..common.text_safety import whole_text
 from .egress_guard import display_url
 from .secret_redactor import SecretRedactor, is_credential_name
@@ -113,9 +117,10 @@ _NOT_CREDENTIALS = {"execute_indigo_python": frozenset({"code"})}
 def redact_args(args: Any, values: Dict[str, str], name: str = "", tool: str = "") -> Any:
     """Arguments as they are kept: a credential-named argument replaced (a lock
     code included), every other string with the credentials inside it and the
-    known secret values blanked, long strings capped. Names are judged by the
-    wide rule, because nothing ever deletes the log. `tool` is given for a
-    call's own arguments, so that the Python it ran is kept."""
+    known secret values blanked, a number that is one of those as well, long
+    strings capped. Names are judged by the wide rule, because nothing ever
+    deletes the log. `tool` is given for a call's own arguments, so that the
+    Python it ran is kept."""
     if name and is_credential_name(name) and not is_token_count(name, args) \
             and args not in (None, "", [], {}):
         return REDACTED_ARG
@@ -127,12 +132,15 @@ def redact_args(args: Any, values: Dict[str, str], name: str = "", tool: str = "
         return _cap(SecretRedactor.redact_text(args, values), MAX_STRING_CHARS)
     if isinstance(args, dict):
         kept = _NOT_CREDENTIALS.get(tool, frozenset())
-        return {str(k): redact_args(v, values, "" if k in kept else str(k))
+        return {SecretRedactor.redact_text(str(k), values):
+                redact_args(v, values, "" if k in kept else str(k))
                 for k, v in args.items()}
     if isinstance(args, (list, tuple)):
         return [redact_args(v, values) for v in args]
-    if isinstance(args, (int, float, bool)) or args is None:
+    if isinstance(args, bool) or args is None:
         return args
+    if isinstance(args, (int, float)):
+        return SecretRedactor.redact_number(args, values)
     return _cap(SecretRedactor.redact_text(str(args), values), MAX_STRING_CHARS)
 
 
@@ -155,7 +163,8 @@ class ChangeLog:
         self._last_write_error: Optional[str] = None
         self._last_write_failure: Optional[float] = None
         self._lock = threading.Lock()
-        self._job_keys: Dict[str, str] = {}          # job_id -> key name, for "job finished"
+        # What came back "running" and has not ended: job_id -> (key name, tool).
+        self._job_keys: Dict[str, Tuple[str, str]] = {}
         # A job that finished before its "running" entry was recorded (the
         # finish listener fires on the job's thread, which can win the race).
         self._early_finish: Dict[str, Dict[str, Any]] = {}
@@ -166,9 +175,11 @@ class ChangeLog:
     def record(self, *, key: str, tool: str, args: Optional[Dict[str, Any]],
                outcome: str, duration_ms: Optional[int] = None,
                error: Optional[str] = None, job_id: Optional[str] = None,
-               scope: Optional[str] = None) -> None:
+               scope: Optional[str] = None,
+               about: Optional[Dict[str, Any]] = None) -> None:
         """Queue one entry. The arguments are copied now (the caller's dict
-        may change) and redacted on the writer thread."""
+        may change) and redacted on the writer thread. `about` is what the
+        call changed, as it was before (change_record.before_call)."""
         entry: Dict[str, Any] = {
             "ts":      self._clock(),
             "key":     key or "anonymous",
@@ -182,6 +193,8 @@ class ChangeLog:
                 entry["args"] = json.loads(json.dumps(args, default=str))
             except Exception:
                 entry["args"] = {"unreadable": str(type(args).__name__)}
+        if about:
+            entry["object"] = dict(about)
         if duration_ms is not None:
             entry["duration_ms"] = int(duration_ms)
         if error:
@@ -192,7 +205,7 @@ class ChangeLog:
             with self._lock:
                 early = self._early_finish.pop(str(job_id), None)
                 if early is None:
-                    self._job_keys[str(job_id)] = entry["key"]
+                    self._job_keys[str(job_id)] = (entry["key"], tool)
                     _trim(self._job_keys)
         self._put(entry)
         if early is not None:
@@ -214,13 +227,24 @@ class ChangeLog:
         if error:
             entry["error"] = str(error)
         with self._lock:
-            key = self._job_keys.pop(str(job_id), None)
-            if key is None:
+            going = self._job_keys.pop(str(job_id), None)
+            if going is None:
                 self._early_finish[str(job_id)] = entry
                 _trim(self._early_finish)
                 return
-        entry["key"] = key
+        entry["key"] = going[0]
         self._put(entry)
+
+    def _end_what_is_still_going(self) -> None:
+        """The last entry for each call that outlasts Claude Bridge, such as
+        another plugin's action: its end can no longer be seen from here."""
+        with self._lock:
+            going, self._job_keys = self._job_keys, {}
+        for job_id, (key, tool) in going.items():
+            self._put({"ts": self._clock(), "key": key, "tool": tool, "outcome": "failed",
+                       "job_id": job_id, "event": "job finished",
+                       "error": "Claude Bridge stopped before this ended, so how it ended is "
+                                "not known; it may have been carried out"})
 
     def _put(self, entry: Dict[str, Any]) -> None:
         try:
@@ -291,11 +315,14 @@ class ChangeLog:
             if "args" in entry:
                 entry["args"] = redact_args(entry["args"], values,
                                             tool=str(entry.get("tool", "")))
+            if "object" in entry:
+                entry["object"] = redact_args(entry["object"], values)
             if "error" in entry:
                 entry["error"] = _cap(SecretRedactor.redact_text(mask_text(entry["error"]), values),
                                       MAX_ERROR_CHARS)
         except Exception as exc:                # noqa: BLE001 — fail closed
             entry.pop("args", None)
+            entry.pop("object", None)
             if "error" in entry:
                 entry["error"] = "[withheld: the secret values could not be read]"
             entry["args_withheld"] = f"the secret values could not be read ({type(exc).__name__})"
@@ -342,7 +369,9 @@ class ChangeLog:
         return True
 
     def stop(self, timeout: float = 2.0) -> None:
-        """Write what is queued, then stop the writer."""
+        """Write what is queued, and an end for whatever is still going, then
+        stop the writer."""
+        self._end_what_is_still_going()
         try:
             self._queue.put(None, timeout=timeout)
         except queue.Full:
@@ -547,8 +576,8 @@ def _is_admin_entry(entry: Dict[str, Any]) -> bool:
 def withhold_admin_args(result: Any) -> str:
     """The change_log tool's reply for a caller without admin: entries for
     admin calls keep their time, key name, tool, outcome and duration, and
-    lose their arguments and error text. Fails closed: a reply that cannot
-    be read is replaced by a refusal."""
+    lose their arguments, what they changed and error text. Fails closed: a
+    reply that cannot be read is replaced by a refusal."""
     try:
         obj = json.loads(result) if isinstance(result, str) else result
     except (TypeError, ValueError):
@@ -558,12 +587,12 @@ def withhold_admin_args(result: Any) -> str:
                                                       "checked, so it is withheld"})
     for entry in obj.get("entries") or ():
         if isinstance(entry, dict) and _is_admin_entry(entry):
-            had = [k for k in ("args", "error", "args_withheld") if k in entry]
+            had = [k for k in ("args", "object", "error", "args_withheld") if k in entry]
             for k in had:
                 entry.pop(k, None)
             if had:
                 entry["args_withheld"] = ADMIN_ARGS_WITHHELD
-    return whole_text(json.dumps(obj, ensure_ascii=False, default=str))
+    return whole_text(json.dumps(finite_only(obj), ensure_ascii=False, default=str))
 
 
 def _month_of(path: str):
@@ -631,6 +660,10 @@ def describe(entry: Dict[str, Any]) -> str:
         what += " (background job finished)"
     elif args.get("action"):
         what += f" {args['action']}"
+    about = entry.get("object") if isinstance(entry.get("object"), dict) else {}
+    if about.get("name"):
+        name = " ".join(str(about["name"]).split())
+        what += f" on {about.get('kind', 'object')} '{name[:60]}{'...' if len(name) > 60 else ''}'"
     outcome = str(entry.get("outcome", "?"))
     line = f"{when}  key '{entry.get('key', '?')}'  {what}: {_OUTCOME_WORDS.get(outcome, outcome)}"
     if entry.get("job_id"):

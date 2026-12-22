@@ -43,6 +43,9 @@ _ALIKE_FROM   = 0.6      # SequenceMatcher ratio that counts as a look-alike
 _TYPE_NOISE = frozenset(("type", "device", "custom", "plugin", "indigo"))
 
 
+# How the reply names a full match that is not by the entity's name.
+_FOUND_BY = {"alias": "type", "folder": "folder", "description": "description"}
+
 _NO_WORDS: frozenset = frozenset()
 
 
@@ -332,19 +335,24 @@ class EntityIndex:
                 continue
             for entity, text in rows:
                 score, kind = self._full_match(asked, text)
+                swapped = False
                 for variant in variants:
                     if score >= _SYNONYM_DISCOUNT:
                         break  # no synonym can beat it
                     variant_score, variant_kind = self._full_match(variant, text)
                     variant_score *= _SYNONYM_DISCOUNT
                     if variant_score > score:
-                        score, kind = variant_score, variant_kind
+                        score, kind, swapped = variant_score, variant_kind, True
                 if not score:
                     score, kind = self._near_miss(asked, text)
                 if score >= similarity_threshold:
                     item = dict(entity)
                     item["_similarity_score"] = score
                     item["_match_kind"]       = kind
+                    # Not by a word of its own that was typed: say by what.
+                    how = "synonym" if swapped else _FOUND_BY.get(kind)
+                    if how:
+                        item["_matched_as"]   = how
                     item["_entity_type"]      = et.rstrip("s")  # 'devices' -> 'device'
                     results.append(item)
 

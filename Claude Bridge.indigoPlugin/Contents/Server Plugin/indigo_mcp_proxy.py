@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 # Filename:    indigo_mcp_proxy.py
 # Description: stdio-to-HTTP proxy for Indigo MCP Server plugin (no OAuth)
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.13)
-# Date:        07-12-2026
-# Version:     1.13
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.6 - 1.13); Claude Opus 5.6 (1.14)
+# Date:        22-12-2026
+# Version:     1.14
+#
+# v1.14 (22-12-2026): the Mcp-Name header carries the task's id for the three tasks/ methods.
 #
 # v1.13 (07-12-2026, audit F): `confirm` is never sent twice, whatever a
 #   tools/list says of it (it carries out the call it confirms). A reply cut
@@ -151,7 +153,9 @@ INDIGO_PROTOCOL_VER    = "2025-06-18"
 # MCP 2026-07-28: the _meta key that makes a request modern, and the body field
 # each method's Mcp-Name header mirrors (basic/transports/streamable-http).
 META_PROTOCOL_VERSION  = "io.modelcontextprotocol/protocolVersion"
-_MCP_NAME_FIELD        = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+_MCP_NAME_FIELD        = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri",
+                          "tasks/get": "taskId", "tasks/update": "taskId",
+                          "tasks/cancel": "taskId"}
 
 # A persistent keep-alive that has sat idle longer than this is assumed dead
 # (IWS closes idle keep-alives), so we reconnect fresh before writing rather

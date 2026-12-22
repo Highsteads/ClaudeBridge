@@ -14,7 +14,7 @@ None of this is needed to use the plugin. It is here for anyone who wants to kno
 │  Claude Code        │         │  go-between script   │         │  Indigo web  │
 │  (you, chatting)    │ ───────►│  (installed for you) │ ───────►│  server +    │
 │                     │         │  adds your access    │         │  this plugin │
-│                     │         │  key automatically   │         │  (75 tools)  │
+│                     │         │  key automatically   │         │  (74 tools)  │
 └─────────────────────┘         └──────────────────────┘         └──────────────┘
 ```
 
@@ -48,8 +48,8 @@ The plugin keeps a permanent record of every request that needs a write or admin
 
 ## Keeping answers quick
 
-- **Recent answers are kept for a short while.** When Claude asks the same question twice within a minute, the plugin answers from memory. When something changes — through Claude or in Indigo — it drops the answers that change affects, so Claude does not see an out-of-date state. **Read-cache TTL** in the settings sets the minute.
-- **Search uses its own index** of every device, variable and action group. Adding, removing, renaming or moving one is picked up by the next search, and the whole index is rebuilt every five minutes. The index only decides what matches. The states a search shows are read from Indigo as it answers.
+- **Recent answers are kept for a short while.** When Claude asks the same question twice within a minute, the plugin answers from memory. When a device, a variable or an action group changes — through Claude or in Indigo — it drops the answers that change affects. Answers that show folders, triggers, schedules or plugins are never kept, because Indigo does not say when those change; an answer about devices is also dropped when a device folder has a new name. **Read-cache TTL** in the settings sets the minute.
+- **Search uses its own index** of every device, variable and action group. Adding, removing, renaming or moving one is picked up by the next search, and the whole index is rebuilt once an hour in case a change was missed. The index only decides what matches. The states a search shows are read from Indigo as it answers.
 - **Long script runs carry on in the background.** A script, or a block of Python, that takes longer than a few seconds keeps running while Claude gets a ticket to collect the result with. Claude Bridge does not wait more than a few seconds for it, though a call into another plugin can still hold Indigo's web server briefly. A finished result is kept for ten minutes.
 - **Each key has a limit** — 120 requests a minute and 5,000 a day, ten times that for a key with admin, which means every key when there is no `scopes.json`.
 

@@ -52,6 +52,9 @@ class _Provider:
         self.reads = 0
         self.during_read = None
 
+    def device_folder_names(self):
+        return {}
+
     def get_all_entities_for_index(self):
         self.reads += 1
         if self.during_read:
@@ -215,19 +218,20 @@ def test_device_state_change_does_not_mark_the_index():
 
 
 def test_own_device_stays_behind_the_loop_guard():
-    """The pluginId guard still returns before the cache and the webhooks. A
-    rename of our own device may mark the index: that writes nothing."""
+    """The pluginId guard still returns before the webhooks. The cache is told,
+    and a rename of our own device may mark the index: neither writes to
+    Indigo, so neither can loop."""
     p, manager, cache = _plugin()
     p._webhook_on_device_change = MagicMock()
     own = dict(pluginId=SELF_ID, deviceTypeId="mcpServer")
     p._handle_mcp_server_device_update = MagicMock()
     p.deviceUpdated(_dev(**own), _dev(**own, states={"serverStatus": "Running"}))
-    cache.note_external_change.assert_not_called()
+    cache.note_external_change.assert_called_once_with("device")
     p._webhook_on_device_change.assert_not_called()
     manager.mark_dirty.assert_not_called()
     p.deviceUpdated(_dev(**own), _dev(**own, name="Claude Bridge 2"))
     manager.mark_dirty.assert_called_once_with()
-    cache.note_external_change.assert_not_called()
+    p._webhook_on_device_change.assert_not_called()
 
 
 @pytest.mark.parametrize("callback,cache_domain", [

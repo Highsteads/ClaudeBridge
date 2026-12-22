@@ -45,23 +45,32 @@ a long exec froze every dashboard. 85 of 1,576 calls in ten weeks ran longer
 than 10 s.
 
 So the code runs in a worker thread and the caller waits at most wait_seconds
-(default 5, clamped to 0-20). A run that finishes in time is returned exactly
+(default 3, clamped to 0-20). A run that finishes in time is returned exactly
 as before. One that does not is left running in the background and the caller
 gets {"status": "running", "job_id": ...} at once, which frees the request
 thread. Calling the tool again with that job_id waits a little longer and then
-hands back the finished result (and forgets the job) or the running status.
+hands back the finished result or the running status.
+
+One thing it cannot bound: on Indigo, code that calls into another plugin and
+waits for it holds every thread of this one until that call ends (measured: a
+4 s action held the reply 4,022 ms with wait_seconds=0, a 4 s sleep 8 ms).
 
 The rules
 ---------
 * The slot is held from start until the worker FINISHES. A second run while it
   is held is refused at once, naming the running job and how long it has run —
   never queued, never blocking.
-* The slot is released by the worker itself, as its last act. Nothing waits on
-  a lock, so the old failure — every later call blocking its whole budget on a
-  lock an abandoned worker would never release — cannot happen.
-* A finished result is kept RESULT_TTL_SECONDS (10 minutes) for collection and
-  then dropped. It does not hold the slot: the worker's capture ended when it
-  finished, so a new run is safe as soon as the old one ends.
+* The slot is released by the worker itself, as its last act, whatever the
+  run did. Nothing waits on a lock, so the old failure — every later call
+  blocking its whole budget on a lock an abandoned worker would never release —
+  cannot happen.
+* The result of a run whose first call came back "running" is kept
+  RESULT_TTL_SECONDS (10 minutes) after it finishes, however often it is
+  collected, and then dropped. Two sessions may share one key, and the first
+  to collect must not take it from the other. It does not hold the slot: the
+  worker's capture ended when it finished, so a new run is safe at once.
+* A client that knows MCP tasks is given a task instead of the job_id
+  (offering_tasks). The task is the same job under a long random id of its own.
 * A worker still running after HARD_CEILING_SECONDS (30 minutes) is reported as
   wedged. Python cannot kill a thread, so it keeps the slot (its buffer is still
   live) and the advice is a plugin reload from the Indigo Plugins menu.
@@ -83,19 +92,25 @@ import time
 import traceback
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
-from .text_safety import whole_text
+from .output_clip import clip_into, without_secrets
+from .text_safety import exception_text, short_label, whole_text
 
 # The request thread is Indigo's web server thread too, so every second spent
 # waiting here is a second every dashboard stands still (measured live 24-09-2026:
 # a collect that waited 4 s held a /public request 3.7 s). Keep both short.
-DEFAULT_WAIT_SECONDS = 5
+DEFAULT_WAIT_SECONDS = 3
 MAX_WAIT_SECONDS = 20
+# For a client that will be given a task: it polls, so it need not be held.
+TASK_WAIT_SECONDS = 1.5
 RESULT_TTL_SECONDS = 600
 HARD_CEILING_SECONDS = 1800
 # How much of what a run prints is kept, for each of stdout and stderr. A reply
 # shows a few thousand characters, but a loop that prints for ever used to fill
 # the plugin host's memory. The rest is counted, not kept.
 MAX_KEPT_CHARS = 1024 * 1024
+# How much of an exception's own text is kept when a run dies outside the code
+# it was given (common/run_host.py cuts the rest).
+MAX_ERROR_CHARS = 2000
 
 RELOAD_ADVICE = ("Python cannot kill a running thread, so clearing this needs a plugin "
                  "reload from the Indigo Plugins menu (do NOT restart Claude Bridge from "
@@ -117,6 +132,26 @@ def set_caller(bearer: Optional[str]) -> "contextvars.Token":
 
 def reset_caller(token: "contextvars.Token") -> None:
     _CALLER.reset(token)
+
+
+class TaskOffer:
+    """Set round a tool call whose client can take a task. A call that answers
+    "running" leaves its job here."""
+    job: Optional["Job"] = None
+
+
+_OFFER: "contextvars.ContextVar[Optional[TaskOffer]]" = contextvars.ContextVar("cb_task_offer",
+                                                                               default=None)
+
+
+@contextlib.contextmanager
+def offering_tasks() -> Iterator[TaskOffer]:
+    offer = TaskOffer()
+    token = _OFFER.set(offer)
+    try:
+        yield offer
+    finally:
+        _OFFER.reset(token)
 
 
 # ── Per-thread output capture ───────────────────────────────────────────────
@@ -369,13 +404,24 @@ def captured_output() -> Iterator[Tuple[BoundedText, BoundedText]]:
 class Job:
     """One background run of execute_indigo_python or run_script."""
 
-    def __init__(self, tool: str, label: str):
+    def __init__(self, tool: str, label: str, first_line: str = ""):
         self.job_id = secrets.token_hex(4)
         self.tool = tool
         self.label = label
+        # So that a session sharing the key can tell whose run it is.
+        self.first_line = first_line
+        # The caller has been given the job_id, so the result must be kept.
+        self.handed_out = False
+        self.collected = False
+        # The id a client that knows MCP tasks has for this run (task_id_for).
+        self.task_id: Optional[str] = None
+        self.cancel_asked = False
+        # By the clock on the wall, for that client.
+        self.created_at = self.updated_at = time.time()
         self.started = _now()
         self.started_local = time.strftime("%Y-%m-%d %H:%M:%S")
         self.thread: Optional[threading.Thread] = None
+        self.began = False          # set by the worker, as its first act
         self.done = threading.Event()
         self.result: Optional[Dict[str, Any]] = None
         self.finished_at: Optional[float] = None
@@ -432,7 +478,13 @@ def clamp_wait(value: Any, default: float = DEFAULT_WAIT_SECONDS) -> float:
 
 
 def _sweep_locked() -> None:
-    """Drop finished results nobody collected within RESULT_TTL_SECONDS."""
+    """Drop results older than RESULT_TTL_SECONDS, and free the slot if its
+    worker has died without saying so."""
+    job = _running
+    # Only a worker that has begun can have died: for a moment while a thread
+    # starts it has an id and does not yet count as alive.
+    if job is not None and job.began and not job.thread.is_alive():
+        _finish_locked(job, {"success": False, "error": "the run's thread died"})
     now = _now()
     for job_id, job in list(_finished.items()):
         if job.finished_at is not None and now - job.finished_at > RESULT_TTL_SECONDS:
@@ -462,10 +514,13 @@ def _busy_locked(tool: str) -> Dict[str, Any]:
             + RELOAD_ADVICE)
     elif job.owned_by_caller():
         reply["error"] = (
-            f"{tool} did NOT run — your code was not executed. Job {job.job_id} "
-            f"({job.describe()}) has been running for {int(elapsed)}s and holds the output "
-            f"capture, which only one run can use at a time. Collect it with "
-            f"{job.tool}(job_id='{job.job_id}'), then try again.")
+            f"{tool} did NOT run — your code was not executed. Only one run can go at a "
+            f"time, and this one, started with your access key at {job.started_local}, has "
+            f"been going for {int(elapsed)}s: {job.describe()}"
+            + (f", first line: {job.first_line}" if job.first_line else "")
+            + f". If you started it, collect it with {job.tool}(job_id='{job.job_id}'), then "
+              f"try again. If you did not, another session that shares the key did: leave its "
+              f"result alone, wait for it to end, then try again.")
     else:
         reply["error"] = (
             f"{tool} did NOT run — your code was not executed. Another access key's "
@@ -478,39 +533,63 @@ def _busy_locked(tool: str) -> Dict[str, Any]:
 def busy_error(tool: str) -> Optional[Dict[str, Any]]:
     """The refusal a new run gets while another holds the slot, else None."""
     with _lock:
+        _sweep_locked()
         return _busy_locked(tool) if _running is not None else None
 
 
-def start(tool: str, label: str,
-          work: Callable[[], Dict[str, Any]]) -> Tuple[Optional[Job], Optional[Dict[str, Any]]]:
+def _finish_locked(job: Job, result: Dict[str, Any]) -> None:
+    """Record how a job ended and free the slot. Call with _lock held."""
+    global _running
+    job.result = result
+    job.output = None
+    job.finished_at = _now()
+    job.updated_at = time.time()
+    if _running is job:
+        _running = None
+    _finished[job.job_id] = job
+    job.done.set()
+
+
+def _first_line(code: str) -> str:
+    """The first line of the code that is neither blank nor a comment, short
+    enough to show. Secrets are taken out of the whole code first, since a cut
+    one would no longer be known for what it is. Empty if that cannot be done."""
+    for line in (without_secrets(code) or "").splitlines():
+        if line.strip() and not line.strip().startswith("#"):
+            return short_label(line)
+    return ""
+
+
+def start(tool: str, label: str, work: Callable[[], Dict[str, Any]],
+          code: str = "") -> Tuple[Optional[Job], Optional[Dict[str, Any]]]:
     """Claim the slot and run work() in a worker thread.
 
     Returns (job, None), or (None, refusal) when another run holds the slot.
     work() returns the tool's finished result dict; an exception it raises is
-    turned into a failure result rather than lost with the thread.
+    turned into a failure result rather than lost with the thread. The first
+    line of `code` is shown to a caller with the same key who is refused
+    meanwhile.
     """
     global _running
+    first_line = _first_line(code)
     with _lock:
         _sweep_locked()
         if _running is not None:
             return None, _busy_locked(tool)
-        job = Job(tool, label)
+        job = Job(tool, label, first_line)
         _running = job
 
     def _run():
-        global _running
+        job.began = True
+        result: Dict[str, Any] = {"success": False, "error": "the run ended without a result"}
         try:
             result = work()
         except BaseException as exc:          # noqa: BLE001 — a thread must not die silently
-            result = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
-        with _lock:
-            job.result = result
-            job.output = None
-            job.finished_at = _now()
-            if _running is job:
-                _running = None
-            _finished[job.job_id] = job
-        job.done.set()
+            clip_into(result, "error", exception_text(exc), MAX_ERROR_CHARS, failed=True)
+        finally:
+            # Whatever happened above, the slot is freed.
+            with _lock:
+                _finish_locked(job, result)
         listener = _on_finished
         if listener is not None:
             try:
@@ -530,11 +609,15 @@ def start(tool: str, label: str,
 
 
 def _report(job: Job) -> Dict[str, Any]:
-    """The finished result (forgetting the job), or where it has got to."""
+    """The finished result, or where it has got to. A run that ends inside its
+    first call is forgotten with that call: nobody was given its job_id."""
     with _lock:
         if job.done.is_set():
-            _finished.pop(job.job_id, None)
-            return job.result
+            job.collected = True
+            if not job.handed_out:
+                _finished.pop(job.job_id, None)
+            return dict(job.result)
+        job.handed_out = True
         elapsed = job.elapsed()
         if _is_wedged(job):
             return {
@@ -550,6 +633,9 @@ def _report(job: Job) -> Dict[str, Any]:
                           f"execute_indigo_python / run_script calls are refused. "
                           + RELOAD_ADVICE),
             }
+        offer = _OFFER.get()
+        if offer is not None:
+            offer.job = job
         return {
             "status": "running",
             "job_id": job.job_id,
@@ -559,13 +645,14 @@ def _report(job: Job) -> Dict[str, Any]:
         }
 
 
-def wait(job: Job, wait_seconds: Any = DEFAULT_WAIT_SECONDS) -> Dict[str, Any]:
+def wait(job: Job, wait_seconds: Any = None) -> Dict[str, Any]:
     """Wait up to wait_seconds for the job, then report it."""
-    job.done.wait(clamp_wait(wait_seconds))
+    default = DEFAULT_WAIT_SECONDS if _OFFER.get() is None else TASK_WAIT_SECONDS
+    job.done.wait(clamp_wait(wait_seconds, default))
     return _report(job)
 
 
-def collect(tool: str, job_id: str, wait_seconds: Any = DEFAULT_WAIT_SECONDS) -> Dict[str, Any]:
+def collect(tool: str, job_id: str, wait_seconds: Any = None) -> Dict[str, Any]:
     """Wait on a job started earlier and hand back its result or status."""
     with _lock:
         _sweep_locked()
@@ -573,9 +660,10 @@ def collect(tool: str, job_id: str, wait_seconds: Any = DEFAULT_WAIT_SECONDS) ->
             else _finished.get(job_id)
     if job is None:
         return {"success": False,
-                "error": (f"No job '{job_id}' — it is unknown, was already collected, or its "
-                          f"result expired (results are kept for "
-                          f"{RESULT_TTL_SECONDS // 60} minutes after the run finishes).")}
+                "error": (f"No job '{job_id}' — it is unknown, its result expired (results are "
+                          f"kept for {RESULT_TTL_SECONDS // 60} minutes after the run "
+                          f"finishes), or Claude Bridge has been restarted since. change_log "
+                          f"says how the run ended.")}
     if not job.owned_by_caller():
         return {"success": False,
                 "error": (f"Job '{job_id}' was started by another access key, and only that "
@@ -585,6 +673,73 @@ def collect(tool: str, job_id: str, wait_seconds: Any = DEFAULT_WAIT_SECONDS) ->
                 "error": (f"Job '{job_id}' was started by {job.tool}; collect it with "
                           f"{job.tool}(job_id='{job_id}').")}
     return wait(job, wait_seconds)
+
+
+def task_id_for(job: Job) -> str:
+    """The job's task id, made the first time it is asked for. Whoever knows it
+    can ask after the run, so it is long and random and never logged."""
+    with _lock:
+        if job.task_id is None:
+            job.task_id = secrets.token_urlsafe(32)
+        return job.task_id
+
+
+def job_for_task(task_id: Any) -> Optional[Job]:
+    """The job behind a task id, for the key that started it. None for an id
+    that is unknown, expired or another key's: a caller cannot tell which."""
+    if not isinstance(task_id, str):
+        return None
+    with _lock:
+        _sweep_locked()
+        jobs = list(_finished.values()) + ([_running] if _running is not None else [])
+    for job in jobs:
+        if job.task_id is not None and job.owned_by_caller() \
+                and secrets.compare_digest(job.task_id.encode(), task_id.encode("utf-8", "replace")):
+            return job
+    return None
+
+
+def ask_to_cancel(job: Job) -> None:
+    """Note that the client asked. Python cannot stop a thread, so it goes on."""
+    if not job.done.is_set() and not job.cancel_asked:
+        job.cancel_asked = True
+        job.updated_at = time.time()
+
+
+def task_fields(job: Job, finished: bool) -> Dict[str, Any]:
+    """The job as an MCP task: "completed" however it ended, as the rules have
+    it for a tool call. Its time to live counts from when the run began, and a
+    result is kept RESULT_TTL_SECONDS from when it ended, so the time the run
+    has taken is added."""
+    if finished:
+        message = "The run has ended."
+    elif _is_wedged(job):
+        message = (f"Still running after {int(job.elapsed())}s, so it is treated as stuck. "
+                   + RELOAD_ADVICE)
+    elif job.cancel_asked:
+        message = ("You asked for this run to be cancelled, but Python cannot be stopped, so it "
+                   "goes on until it ends.")
+    else:
+        message = f"{job.tool} is still running."
+    return {
+        "taskId": job.task_id,
+        "status": "completed" if finished else "working",
+        "statusMessage": message,
+        "createdAt": _iso(job.created_at),
+        "lastUpdatedAt": _iso(job.updated_at),
+        "ttlMs": (RESULT_TTL_SECONDS + int(job.elapsed())) * 1000,
+    }
+
+
+def _iso(when: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+
+
+def interrupted_by_stop() -> Optional[Job]:
+    """The job still going, for a plugin that is about to stop."""
+    with _lock:
+        _sweep_locked()
+        return _running
 
 
 def wedged_info() -> Optional[Dict[str, Any]]:
@@ -609,7 +764,8 @@ def status() -> Dict[str, Any]:
                        "detail": _running.label, "elapsed_seconds": _running.elapsed(),
                        "printed_characters": _running.printed(),
                        "wedged": _is_wedged(_running)}
-        return {"running": running, "uncollected": sorted(_finished)}
+        return {"running": running,
+                "uncollected": sorted(i for i, job in _finished.items() if not job.collected)}
 
 
 def reset_for_tests() -> None:

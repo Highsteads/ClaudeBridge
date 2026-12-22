@@ -10,9 +10,12 @@
 from typing import Any, Dict, Iterable, Optional
 
 from ..common.arg_coercion import SECONDS_RULE
-from ..common.names import as_id
+from ..common.names import whole_id
 
 ID_OR_NAME = {"anyOf": [{"type": "number"}, {"type": "string"}]}
+# The most characters a script or a piece of code may have, where other text
+# stops at arg_coercion.MAX_TEXT_CHARS.
+MAX_CODE_CHARS = 1_000_000
 
 
 def id_or_name(description: str) -> Dict[str, Any]:
@@ -35,6 +38,10 @@ def boolean(description: str) -> Dict[str, Any]:
     return {"type": "boolean", "description": description}
 
 
+def numbers(description: str) -> Dict[str, Any]:
+    return {"type": "array", "items": {"type": "number"}, "description": description}
+
+
 def string(description: str) -> Dict[str, Any]:
     return {"type": "string", "description": description}
 
@@ -46,7 +53,19 @@ DEVICE = id_or_name(
 DELAY = integer(f"Seconds to wait before acting (default 0 = now). {SECONDS_RULE}")
 DURATION = integer(f"Seconds until Indigo turns it to the opposite by itself (default 0 = this "
                    f"command sets no timer; one set earlier still runs). {SECONDS_RULE}")
-FOLDER_ID = id_or_name("Target folder id (0 = root)")
+FOLDER_ID = id_or_name("Target folder, by id or exact name (0 = top level)")
+
+
+
+def anything(description: str) -> Dict[str, Any]:
+    """Any JSON value, handed to the tool exactly as it was sent."""
+    return {"anyOf": [{"type": t} for t in ("string", "number", "boolean", "object", "array")],
+            "description": description}
+
+
+def code(description: str) -> Dict[str, Any]:
+    return {"type": "string", "maxLength": MAX_CODE_CHARS, "description": description}
+
 
 AUTOMATION_KINDS = ("trigger", "schedule", "action_group")
 AUTOMATION_KIND = enum(AUTOMATION_KINDS, "Which kind of automation")
@@ -69,8 +88,8 @@ def numeric_id(value: Any, field: str, by_name: str) -> Any:
         return value
     if isinstance(value, float) and value.is_integer():
         return int(value)
-    if isinstance(value, str) and as_id(value) is not None:
-        return as_id(value)
+    if isinstance(value, str) and whole_id(value) is not None:
+        return whole_id(value)
     return refuse(f"{field} must be a numeric id, got {value!r}. For a name use {by_name} "
                   f"or search_entities.")
 

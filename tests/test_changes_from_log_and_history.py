@@ -46,7 +46,7 @@ def _all(house, tmp_path, monkeypatch, **extra):
 
 
 def _one(house, tmp_path, monkeypatch, **extra):
-    return mh.ask(house, "investigate_event", tmp_path, monkeypatch, **extra)
+    return mh.ask(house, mh.ONE, tmp_path, monkeypatch, **extra)
 
 
 # ── Both records ─────────────────────────────────────────────────────────────
@@ -141,15 +141,16 @@ def test_two_rows_of_one_second_are_read_in_the_order_they_were_written(tmp_path
     assert [e[1] for e in events] == ["turned on", "turned off"], events
 
 
-def test_a_code_in_the_display_state_is_not_given_in_a_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize("state", ["lastUserPinUsed", "lastUserCode", "doorCode"])
+def test_a_code_in_the_display_state_is_not_given_in_a_change(state, tmp_path, monkeypatch):
     def setup(h):
         devices = h.device_control_map.devices_provider()
         gate = next(d for d in devices if d.id == mh.GATE)
-        gate.displayStateId, gate.states = "lastUserPinUsed", {"lastUserPinUsed": "9999"}
+        gate.displayStateId, gate.states = state, {state: "9999"}
         h.device_control_map.devices_provider = lambda: devices
-    rows = [(-DAY, {"lastuserpinused": "4821"}), (0, {"lastuserpinused": "9999"})]
+    rows = [(-DAY, {state.lower(): "4821"}), (0, {state.lower(): "9999"})]
     house = _house(rows=rows, device=mh.GATE, plugin=mh.DOOR_PLUGIN)
-    for tool in ("explain_device_changes", "investigate_event"):
+    for tool in ("explain_device_changes", mh.ONE):
         for extra in ({}, {"contains": "9999"} if tool == "explain_device_changes" else {}):
             text = json.dumps(mh.ask(house, tool, tmp_path, monkeypatch, setup, **extra))
             assert "4821" not in text and "9999" not in text.replace('"contains": "9999"', "")

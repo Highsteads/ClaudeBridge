@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # Filename:    test_automation_detail.py
 # Description: Tests for the automation introspection handler + renderer
-#              (get_*_details, find_automation_references, investigate_event)
+#              (get_*_details, find_automation_references, one change in depth)
 #              added in ClaudeBridge v2.12.0.
 # Author:      CliveS & Claude Fable 5
 # Date:        03-07-2026
@@ -44,14 +44,14 @@ def store(tmp_path):
 
 
 class FakeLogQuery:
-    """Stub with the _read_log_range surface investigate_event uses."""
+    """Stub with the _read_log_range surface explain_one_change uses."""
 
     def __init__(self, entries):
         self.entries = entries
 
     def _read_log_range(self, after_dt, before_dt, line_count, limit=2000, keep=None):
         # Matches the real (entries, meta) return added in v2.17.0, and the
-        # limit/keep parameters investigate_event passes since 3.0.1.
+        # limit/keep parameters explain_one_change passes since 3.0.1.
         kept = [e for e in self.entries if keep is None or keep(e)]
         return kept, {"scanned_from": "", "scanned_to": "",
                       "span_days": 1, "span_clamped": False}
@@ -165,14 +165,14 @@ def test_find_references_requires_numeric_id(handler):
     assert result["success"] is False
 
 
-# ── Handler: investigate_event ───────────────────────────────────────────────
+# ── Handler: explain_one_change ──────────────────────────────────────────────
 
 def _log_entry(ts, source, message):
     return {"TimeStamp": ts.strftime("%Y-%m-%d %H:%M:%S.000"),
             "TypeStr": source, "Message": message}
 
 
-def test_investigate_event_ranks_structural_cause_first(store):
+def test_one_change_ranks_structural_cause_first(store):
     now = datetime.datetime.now().replace(microsecond=0)
     entries = [
         _log_entry(now - datetime.timedelta(seconds=95), "Schedule",
@@ -188,7 +188,7 @@ def test_investigate_event_ranks_structural_cause_first(store):
         data_provider=None, structure_store=store,
         log_query_handler=FakeLogQuery(entries))
 
-    result = handler.investigate_event(device_id=DEV_LAMP,
+    result = handler.explain_one_change(device_id=DEV_LAMP,
                                        lookback_seconds=60)
     assert result["success"] is True
     assert result["target_event"]["device"]["name"] == "Test Lamp"
@@ -203,20 +203,20 @@ def test_investigate_event_ranks_structural_cause_first(store):
     assert unrelated and "it only ran near it" in unrelated[0]["evidence"][-1]
 
 
-def test_investigate_event_no_match(store):
+def test_one_change_no_match(store):
     handler = AutomationDetailHandler(
         data_provider=None, structure_store=store,
         log_query_handler=FakeLogQuery([]))
-    result = handler.investigate_event(search_text="never logged anywhere")
+    result = handler.explain_one_change(search_text="never logged anywhere")
     assert result["success"] is False
     assert "hint" in result
 
 
-def test_investigate_event_requires_target(store):
+def test_one_change_requires_target(store):
     handler = AutomationDetailHandler(
         data_provider=None, structure_store=store,
         log_query_handler=FakeLogQuery([]))
-    result = handler.investigate_event()
+    result = handler.explain_one_change()
     assert result["success"] is False
 
 

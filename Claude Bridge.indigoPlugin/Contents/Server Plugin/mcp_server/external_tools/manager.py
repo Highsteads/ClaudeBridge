@@ -20,6 +20,7 @@ import logging
 from typing import Callable, Dict, Iterable, List, Optional
 
 from ..common.json_encoder import safe_json_dumps
+from ..registry import with_held_note
 from .discovery import discover_manifests
 from .dispatch import invoke_provider_tool
 from .manifest import ExternalTool, ProviderManifest
@@ -110,6 +111,8 @@ class ExternalToolManager:
                         "type": "boolean",
                         "description": delete_gate.CONFIRM_ARG_DESCRIPTION}
                     description += delete_gate.CONFIRM_DESCRIPTION_SUFFIX
+                if tool.confirm:
+                    description = with_held_note(description)
                 entries[exposed] = {
                     "description":       description,
                     "inputSchema":       schema,

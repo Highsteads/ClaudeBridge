@@ -21,7 +21,7 @@ import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ..common.state_filter import StateFilter
+from ..common.state_filter import StateFilter, not_comparable
 from ..security.egress_guard import display_url
 from .blanking import REDACTED, blank, blank_conditions, fingerprint, is_hidden, marker
 from .event_model import Event
@@ -69,6 +69,9 @@ class SubscriptionManager:
         # to the set; a quarantine only ever makes it a superset, which costs a
         # wasted conversion and never a missed event.
         self._watch: Dict[str, Tuple[frozenset, bool]] = {}
+        # Subscriptions already logged as holding a condition that could not be
+        # judged: one line each, not one per change.
+        self._not_judged_said: set = set()
         self._dwell: Optional[DwellTimerQueue] = None
         if dispatch_callback:
             self.set_dispatch_callback(dispatch_callback)
@@ -320,6 +323,22 @@ class SubscriptionManager:
                     if s.listening and s.entity_type == "variable"]
         return self._evaluate(subs, orig_var, new_var, var_id, self._build_variable_event)
 
+    def _say_not_judged(self, sub: Subscription, entity: Dict[str, Any]) -> None:
+        """Log, once for each subscription, that a gt or lt of its met a value
+        that is neither a number nor a time. The subscription stays on and the
+        condition is not met, as before."""
+        if sub.subscription_id in self._not_judged_said:
+            return
+        for key, condition in sub.conditions.items():
+            operator = not_comparable(entity, key, condition)
+            if operator:
+                self._not_judged_said.add(sub.subscription_id)
+                self._logger.warning(
+                    f"Webhook {sub.subscription_id}: '{key}' could not be compared with "
+                    f"{operator}, because the two are not both numbers or both times. That "
+                    f"counts as not met; the webhook stays on")
+                return
+
     def _evaluate(self, subs, orig, new, entity_id, build_event):
         matches: List[Tuple[Subscription, Event]] = []
         for sub in subs:
@@ -341,6 +360,8 @@ class SubscriptionManager:
                                      f"not be judged ({type(exc).__name__}), so it was "
                                      f"skipped for this change")
                 continue
+            if not new_match:
+                self._say_not_judged(sub, new)
             if new_match and not old_match:
                 self._emit(sub, build_event(orig, new, sub), entity_id, matches, orig, build_event)
             elif old_match and not new_match:

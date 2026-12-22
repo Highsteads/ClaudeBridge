@@ -18,6 +18,8 @@ try:
 except ImportError:          # the test suite installs a stub
     indigo = None
 
+from ...common.walk import walk
+
 # Entity-index keys of the kinds read here.
 LIVE_KINDS = ("triggers", "schedules", "control_pages")
 
@@ -65,7 +67,8 @@ _READERS: Dict[str, Tuple[str, Callable[[Any], Dict[str, Any]]]] = {
 def read_live(kinds: List[str]) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
     """({kind: rows}, [kinds that could not be read]) for those of `kinds`
     that are read here. A collection that cannot be read is named, never
-    answered as empty: 'nothing matched' would then be untrue."""
+    answered as empty: 'nothing matched' would then be untrue. One object that
+    cannot be read is counted in its kind's Rows (common/walk.py)."""
     rows: Dict[str, List[Dict[str, Any]]] = {}
     unreadable: List[str] = []
     for kind in kinds:
@@ -74,9 +77,7 @@ def read_live(kinds: List[str]) -> Tuple[Dict[str, List[Dict[str, Any]]], List[s
         attr, build = _READERS[kind]
         try:
             collection = getattr(indigo, attr)
-            # Indigo's collections yield objects; a plain mapping yields ids.
-            rows[kind] = [build(collection[obj] if isinstance(obj, int) else obj)
-                          for obj in collection]
+            rows[kind] = walk(collection, build, kind.rstrip("s").replace("_", " "))
         except Exception:
             unreadable.append(kind)
             rows[kind] = []

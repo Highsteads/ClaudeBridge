@@ -18,8 +18,9 @@ from ._schema import enum, string
       description=("Send a Pushover push notification to the user's own devices (the Pushover "
                    "account set up in Indigo, and the caller cannot choose another recipient). Use "
                    "for important alerts, confirmations, or proactive updates. The message is "
-                   "handed to the Pushover plugin, which reports no delivery, so a success means "
-                   "handed over, not received. Refused if the Pushover plugin is not running. "
+                   "handed to the Pushover plugin without waiting for its answer, so a success "
+                   "means handed over, not accepted or received: a refusal by that plugin shows "
+                   "only in the event log. Refused if the Pushover plugin is not running. "
                    "Only the four priorities listed are accepted (Pushover's emergency priority "
                    "is not)."),
       properties={
@@ -27,10 +28,11 @@ from ._schema import enum, string
           "message": string("Notification body text"),
           "priority": enum(["-2", "-1", "0", "1"],
                            "Priority: -2=silent, -1=quiet, 0=normal (default), 1=high"),
-          "sound": string("Notification sound (default 'vibrate')"),
+          "sound": string("Notification sound, by Pushover's name for it (default: the one set in "
+                          "Claude Bridge's Configure, else the Pushover plugin's own)"),
       },
       required=["title", "message"])
-def send_notification(ctx, title, message, priority="0", sound="vibrate"):
+def send_notification(ctx, title, message, priority="0", sound=None):
     return ctx.data_provider.send_notification(title, message, priority, sound)
 
 
@@ -38,7 +40,8 @@ def send_notification(ctx, title, message, priority="0", sound="vibrate"):
       description=("Send an email via Indigo's configured SMTP device to any address. Use for "
                    "detailed reports, logs, or non-urgent notifications. ADMIN scope: it sends "
                    "data out of the house to a recipient the caller chooses. The mail is handed "
-                   "to Indigo's Email+ plugin, so a success means handed over, not delivered. "
+                   "to Indigo's Email+ plugin, so a success means handed over, not delivered, and "
+                   "status 'running' means not answered within 3 seconds: do not send it again. "
                    "Refused if Email+ is not running."),
       properties={
           "recipient": string("Recipient email address"),

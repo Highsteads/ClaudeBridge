@@ -27,6 +27,7 @@ from collections import deque
 
 import pytest
 
+from conftest import refusal_of
 from mcp_server.common.tool_cache import ToolCache
 from mcp_server.external_tools import (
     ExternalToolManager,
@@ -457,11 +458,11 @@ def test_refresh_registers_lists_dispatches_and_forgets(tmp_path):
 
         missing = h._handle_tools_call(3, {"name": "widgets_set_mode", "arguments": {}},
                                        headers={"authorization": "Bearer t"})
-        assert missing["error"]["code"] == -32602 and "mode" in missing["error"]["message"]
+        assert "mode" in refusal_of(missing)
         unknown = h._handle_tools_call(4, {"name": "widgets_set_mode",
                                            "arguments": {"mode": "auto", "speed": 1}},
                                        headers={"authorization": "Bearer t"})
-        assert unknown["error"]["code"] == -32602 and "speed" in unknown["error"]["message"]
+        assert "speed" in refusal_of(unknown)
 
         # The provider vanishes: its tools go, their scopes fail closed again.
         result = h.refresh_external_tools(plugin_list=[])

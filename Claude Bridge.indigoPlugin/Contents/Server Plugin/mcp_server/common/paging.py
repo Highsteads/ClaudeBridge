@@ -30,6 +30,8 @@ items added or removed before it; the total on each page shows that it moved.
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from .walk import note_unreadable, unreadable_in
+
 MAX_PAGE = 1000
 
 
@@ -93,12 +95,14 @@ def page(rows: List[Any], offset: int, limit: int) -> Tuple[List[Any], Dict[str,
 def paged_reply(rows: List[Any], key: str, offset: int, limit: int,
                 base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A reply carrying one page of rows under `key`, plus the paging facts.
-    `base` keeps other keys from an existing reply (success, a query echo)."""
+    `base` keeps other keys from an existing reply (success, a query echo).
+    Rows that know some objects could not be read (common/walk.py) say so."""
     chunk, meta = page(rows, offset, limit)
     out: Dict[str, Any] = {}
     if base:
         out.update({k: v for k, v in base.items() if k != key})
     out.setdefault("success", True)
     out.update(meta)
+    note_unreadable(out, unreadable_in(rows), key.rstrip("s").replace("_", " "))
     out[key] = chunk
     return out

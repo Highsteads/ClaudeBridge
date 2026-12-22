@@ -1,7 +1,7 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    test_investigate_event.py
-# Description: investigate_event searches the whole window it is given. It
+# Description: a question about one change searches the whole window it is given. It
 #              read through the query_event_log reader, whose 2000-entry cap
 #              kept only the newest ~1.5 days of this house's log whatever
 #              search_days said. Also: a delayed action is logged under
@@ -68,7 +68,7 @@ def test_an_event_behind_more_than_2000_newer_lines_is_found(rig):
     handler, logs = rig
     target = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=30)
     _write_logs(logs, _busy_day(target, "Trigger", "Motion Turns On Lamp"))
-    out = handler.investigate_event(device_id=DEV_LAMP, search_days=2)
+    out = handler.explain_one_change(device_id=DEV_LAMP, search_days=2)
     assert out["success"] is True, out
     assert out["target_event"]["timestamp"].startswith(target.strftime("%Y-%m-%d %H:%M:%S"))
     assert out["candidates"][0]["id"] == TRIG_MOTION
@@ -80,7 +80,7 @@ def test_a_delayed_action_is_credited_to_the_trigger_that_queued_it(rig):
     target = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(minutes=5)
     _write_logs(logs, _busy_day(target, "Schedule",
                                 'trigger "Motion Turns On Lamp" (delayed action)', noise=10))
-    out = handler.investigate_event(device_id=DEV_LAMP)
+    out = handler.explain_one_change(device_id=DEV_LAMP)
     top = out["candidates"][0]
     assert top["entity_type"] == "trigger" and top["id"] == TRIG_MOTION
     assert top["name"] == "Motion Turns On Lamp"
@@ -95,7 +95,7 @@ def test_a_cut_scan_says_so(rig, monkeypatch):
         ts = target - datetime.timedelta(minutes=10 + i)
         lines.append((ts, _line(ts, "Trigger", f"Other Trigger {i}")))
     _write_logs(logs, sorted(lines))
-    out = handler.investigate_event(device_id=DEV_LAMP)
+    out = handler.explain_one_change(device_id=DEV_LAMP)
     assert out["success"] is True
     assert out["log_scan"]["truncated"] is True
     assert any("only the newest were searched" in n for n in out["notes"])
@@ -131,7 +131,7 @@ def test_lines_it_cannot_use_do_not_count_against_the_cap(rig, monkeypatch):
     monkeypatch.setattr(adh, "INVESTIGATE_MAX_ENTRIES", 50)
     target = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(hours=3)
     _write_logs(logs, _busy_day(target, "Trigger", "Motion Turns On Lamp", noise=500))
-    out = handler.investigate_event(device_id=DEV_LAMP)
+    out = handler.explain_one_change(device_id=DEV_LAMP)
     assert out["success"] is True and out["log_scan"]["truncated"] is False
     assert out["log_scan"]["relevant_lines"] == 2
 
@@ -145,7 +145,7 @@ def _days_searched():
 
 def test_a_log_that_could_not_be_read_is_not_an_event_not_found(rig):
     handler, _ = rig                    # an empty Logs folder
-    out = handler.investigate_event(device_id=DEV_LAMP)
+    out = handler.explain_one_change(device_id=DEV_LAMP)
     assert out["success"] is False
     assert "no log file" in out["error"] and "No matching" not in out["error"]
     assert len(out["log_scan"]["files_missing"]) == _days_searched()
@@ -155,7 +155,7 @@ def test_an_event_not_found_names_the_days_with_no_file(rig):
     handler, logs = rig
     now = datetime.datetime.now()
     _write_logs(logs, [(now, _line(now, "Application", "nothing of use"))])
-    out = handler.investigate_event(device_id=DEV_LAMP)
+    out = handler.explain_one_change(device_id=DEV_LAMP)
     assert "No matching" in out["error"]
     assert len(out["log_scan"]["files_missing"]) == _days_searched() - 1
 
@@ -165,8 +165,8 @@ def test_around_time_takes_the_times_the_log_tools_print(rig):
     target = datetime.datetime.now().replace(microsecond=0) - datetime.timedelta(minutes=5)
     _write_logs(logs, _busy_day(target, "Trigger", "Motion Turns On Lamp", noise=0))
     stamp = target.strftime("%Y-%m-%d %H:%M:%S.000")
-    assert handler.investigate_event(device_id=DEV_LAMP, around_time=stamp)["success"] is True
-    bad = handler.investigate_event(device_id=DEV_LAMP, around_time="teatime")
+    assert handler.explain_one_change(device_id=DEV_LAMP, around_time=stamp)["success"] is True
+    bad = handler.explain_one_change(device_id=DEV_LAMP, around_time="teatime")
     assert "-10m" in bad["error"]
 
 
@@ -177,11 +177,11 @@ def test_a_right_guess_does_not_change_how_many_lines_were_relevant(rig):
     _write_logs(logs, [(now, _line(now, "Script", "sent zq7-hidden-value"))])
     token = text_filter.set_secrets(lambda: {"zq7-hidden-value": "A_KEY"})
     try:
-        out = handler.investigate_event(search_text="zq7")
+        out = handler.explain_one_change(search_text="zq7")
     finally:
         text_filter.reset_secrets(token)
     assert out["success"] is False and out["log_scan"]["relevant_lines"] == 0
-    assert handler.investigate_event(search_text="zq7")["success"] is True
+    assert handler.explain_one_change(search_text="zq7")["success"] is True
 
 
 def test_a_read_cut_off_by_time_is_said_in_the_notes(rig, monkeypatch):
@@ -195,6 +195,6 @@ def test_a_read_cut_off_by_time_is_said_in_the_notes(rig, monkeypatch):
     _write_logs(logs, lines)
     ticks = iter(range(0, 100000, 6))
     monkeypatch.setattr(lq, "_monotonic", lambda: next(ticks))
-    out = handler.investigate_event(device_id=DEV_LAMP)
+    out = handler.explain_one_change(device_id=DEV_LAMP)
     assert out["success"] is True and out["log_scan"]["stopped_early"] is True
     assert any("Stopped after" in n for n in out["notes"])

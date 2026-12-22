@@ -28,7 +28,7 @@ Tools not listed here kept their names and arguments.
 | `device_control(name, ...)` | `device_control(device, ...)`: `device` takes an id or a name |
 | `set_heat_setpoint`, `set_cool_setpoint`, `increase_/decrease_heat_setpoint`, `increase_/decrease_cool_setpoint`, `set_hvac_mode`, `set_fan_mode` | `thermostat_control(device, heat_setpoint, cool_setpoint, heat_delta, cool_delta, hvac_mode, fan_mode)` |
 | `set_fan_speed`, `speedcontrol_set_index`, `speedcontrol_increase`, `speedcontrol_decrease` | `speed_control(device, level / index / step)` |
-| `sprinkler_run`, `_stop`, `_pause`, `_resume`, `_next_zone`, `_previous_zone`, `_set_zone` | `sprinkler_control(device, action, zone)` |
+| `sprinkler_run`, `_stop`, `_pause`, `_resume`, `_next_zone`, `_previous_zone`, `_set_zone` | `sprinkler_control(device, action, zone, schedule)`; `run` takes `schedule`, the minutes for each zone, or repeats the last one without it |
 | `lock_device`, `unlock_device` | `lock_control(device, action="lock"/"unlock", code)` |
 | `all_lights_on`, `all_lights_off`, `all_devices_off` | `all_devices(action="lights_on"/"lights_off"/"all_off")` |
 | `get_devices_by_type`, `get_devices_by_state` | `list_devices(device_type, state_filter)` |
@@ -81,7 +81,7 @@ Tools not listed here kept their names and arguments.
 ## Changed behaviour
 
 - **`execute_indigo_python` and `run_script` run as background jobs.** A run that finishes
-  within `wait_seconds` (default 5) replies exactly as before. A longer one replies
+  within `wait_seconds` (5 seconds unless you say, 3 in later versions) replies exactly as before. A longer one replies
   `{"status": "running", "job_id": ...}` straight away. Call the same tool again with that
   `job_id` to collect the result. This stops a long run freezing Indigo's web server, and every
   dashboard with it, for as long as it takes.

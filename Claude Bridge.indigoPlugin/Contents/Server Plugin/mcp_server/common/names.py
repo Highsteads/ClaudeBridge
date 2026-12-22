@@ -15,6 +15,9 @@
 import re
 from typing import Any, Callable, Iterable, List, NamedTuple, Optional, Tuple
 
+from .refusals import CallerError, FIND_IT
+from .text_safety import short_label
+
 _IDS_SHOWN = 5
 
 # No name in a real house comes near this. Comparing a long text with every
@@ -22,11 +25,13 @@ _IDS_SHOWN = 5
 MAX_QUERY = 200
 
 
-def as_id(value: Any, signed: bool = False) -> Optional[int]:
+def whole_id(value: Any, *, signed: bool = False) -> Optional[int]:
     """The object id `value` is, or None: an integer, a whole-number float
     (which JSON clients send) or a string of plain digits, with `signed` a
-    minus sign in front too. int() and str.isdigit() are too generous: "+12",
-    "1_2" and digits of other alphabets would pass, and a superscript 2 raises."""
+    minus sign in front too. int() and str.isdigit() are too generous: int()
+    cuts 12.7 down to 12 and reads true as 1, "+12", "1_2" and digits of other
+    alphabets would pass, and a superscript 2 raises. So does a text of some
+    thousands of digits; an id has ten at most, so a long one is no id."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -34,7 +39,17 @@ def as_id(value: Any, signed: bool = False) -> Optional[int]:
     if isinstance(value, float):
         return int(value) if value.is_integer() else None
     text = str(value).strip()
-    return int(text) if re.fullmatch(r"-?[0-9]+" if signed else r"[0-9]+", text) else None
+    return int(text) if re.fullmatch(r"-?[0-9]{1,15}" if signed else r"[0-9]{1,15}", text) else None
+
+
+def must_be_id(value: Any, arg: str = "id") -> int:
+    """whole_id, or a CallerError that names the argument. true and false are
+    refused: they would act as the ids 1 and 0, and 0 is a real folder (the
+    top level)."""
+    found = whole_id(value) if isinstance(value, (int, float, str)) else None
+    if found is None:
+        raise CallerError(f"{arg} must be a numeric id, got {short_label(repr(value))}. {FIND_IT}")
+    return found
 
 
 def too_long(text: Any) -> str:
@@ -91,11 +106,11 @@ class Found(NamedTuple):
 
 
 def _find(value: Any, noun: str, by_id: Callable[[int], Any],
-          items: Callable[[], List[Any]]) -> Found:
+          items: Callable[[], List[Any]], hint: str = "") -> Found:
     article = "an" if noun[:1] in "aeiou" else "a"
     if value is None or isinstance(value, bool) or not str(value).strip():
         return Found(None, f"{article} {noun} id or its exact name is required")
-    wanted = as_id(value)
+    wanted = whole_id(value)
     if isinstance(value, float):
         if wanted is None:
             return Found(None, f"{article} {noun} id must be a whole number, got {value!r}")
@@ -111,7 +126,7 @@ def _find(value: Any, noun: str, by_id: Callable[[int], Any],
     if hits:
         return Found(None, shared_name(hits, value, noun), True)
     if wanted is not None:
-        return Found(None, f"No {noun} has id {text}, and none is called that")
+        return Found(None, f"No {noun} has id {text}, and none is called that{hint}")
     return Found(None, f"No {noun} is called '{text}'. Give its id or its exact name.")
 
 
@@ -125,7 +140,7 @@ def find(collection: Any, value: Any, noun: str) -> Found:
     it is never answered as "there is none"."""
     return _find(value, noun,
                  lambda oid: collection[oid] if oid in collection else None,
-                 lambda: objects_of(collection))
+                 lambda: objects_of(collection), hint=f". {FIND_IT}")
 
 
 def find_folder(folders: Iterable[Any], value: Any, noun: str) -> Found:

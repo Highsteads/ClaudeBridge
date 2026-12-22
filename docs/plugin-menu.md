@@ -26,8 +26,8 @@ Everything below is under **Plugins → Claude Bridge** in Indigo. Each item wri
 |---|---|
 | **Create Starter scopes.json (per-token Read/Write/Admin)** | Writes a starter `scopes.json`, the file that gives each access key its own permissions, and says where it is. If you already have one, it tells you where and leaves it alone. The [Settings](configuration.md#giving-each-key-its-own-permissions) page explains how to fill it in. |
 | **Reload scopes.json** | Reads `scopes.json` again after you have edited it, and says how many keys it names. No restart is needed. |
-| **Print Recent Changes** | The last 20 changes made through Claude, newest first — when, which key by name, what was asked for and what happened — and the folder where the whole record is kept. |
-| **Clear Read-Cache** | Forgets every answer the plugin is holding on to, so the next question is answered fresh. You rarely need it, because the plugin drops an answer as soon as something it depends on changes. |
+| **Print Recent Changes** | The last 20 changes made through Claude, newest first — when, which key by name, what was asked for, the object it was about and what happened — and the folder where the whole record is kept. |
+| **Clear Read-Cache** | Forgets every answer the plugin is holding on to, so the next question is answered fresh. You rarely need it, because the plugin drops an answer as soon as a device, a variable or an action group in it changes, and does not keep the ones it would not hear about. |
 
 ## Event webhooks
 

@@ -11,6 +11,13 @@
 
 
 import json
+import logging
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import call_tool
 
 
 # ── H10: get_dependencies deep-converts nested lists ─────────────────────────
@@ -30,3 +37,53 @@ def test_deps_to_plain_deep_converts_nested_lists():
     # Crucially, the nested lists survive a JSON round-trip as real arrays,
     # not the {} the encoder produced for a raw indigo.List.
     assert json.loads(json.dumps(out))["devices"][0]["ID"] == 1
+
+
+# ── which object is meant: the finder the other automation tools use ─────────
+
+LAMP, NUMBERED = 401000001, 401000002
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """The ids Indigo was asked about."""
+    ind, ids = sys.modules["indigo"], []
+    for namespace, collection in (("device", "devices"), ("variable", "variables"),
+                                  ("trigger", "triggers"), ("schedule", "schedules"),
+                                  ("actionGroup", "actionGroups")):
+        monkeypatch.setattr(ind, collection, {
+            LAMP: SimpleNamespace(id=LAMP, name="Hall Lamp"),
+            NUMBERED: SimpleNamespace(id=NUMBERED, name="2025")}, raising=False)
+        monkeypatch.setattr(ind, namespace, SimpleNamespace(
+            getDependencies=lambda oid: ids.append(oid) or {"triggers": []}), raising=False)
+    return ids
+
+
+def _dependencies(kind, oid):
+    from mcp_server.tools.extended_tools import ExtendedToolsHandler
+    handler = ExtendedToolsHandler(None, logging.getLogger("test-dependencies"))
+    return call_tool(SimpleNamespace(extended_tools_handler=handler), "get_dependencies",
+                     kind=kind, id=oid)
+
+
+KINDS = pytest.mark.parametrize("kind", ["device", "variable", "trigger", "schedule",
+                                         "action_group"])
+
+
+@KINDS
+@pytest.mark.parametrize("form, oid", [(LAMP, LAMP), (float(LAMP), LAMP), (str(LAMP), LAMP),
+                                       ("Hall Lamp", LAMP), ("hall lamp ", LAMP),
+                                       ("2025", NUMBERED)])
+def test_the_object_meant_is_the_one_asked_about(asked, kind, form, oid):
+    reply = _dependencies(kind, form)
+    assert reply["success"] is True and reply["id"] == oid
+    assert asked == [oid]
+
+
+@KINDS
+@pytest.mark.parametrize("bent", [LAMP + 0.9, True, f"{LAMP:_}", f"+{LAMP}", 999, None])
+def test_an_id_that_is_nothings_is_refused_and_indigo_is_not_asked(asked, kind, bent):
+    reply = _dependencies(kind, bent)
+    noun = kind.replace("_", " ")
+    assert reply["success"] is False and noun in reply["error"]
+    assert asked == []
