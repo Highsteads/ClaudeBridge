@@ -175,6 +175,10 @@ The second part of the error check: the answers that could mislead. The rule thr
 
 Still 75 tools: 34 read, 20 write, 21 admin. A client must reconnect to see the new wording.
 
+## Acknowledgements
+
+Claude Bridge started from the code and ideas in [Indigo MCP Server](https://github.com/mlamoure/indigo-mcp-server) by **mlamoure**, and I would not have got going without it, so thank you. Nearly all of it has been rebuilt since and a lot more added, but some of the original code is still here. That part is © 2025-2026 Michael Lamoureux, under the [MIT licence](https://github.com/mlamoure/indigo-mcp-server/blob/main/LICENSE).
+
 ## Authors & licence
 
 Vibed into existence by **CliveS**, who knew what he wanted, argued until he got it, and tested it on a real house. Typed at inhuman speed by **Claude** (Anthropic), who mostly did as it was told.
