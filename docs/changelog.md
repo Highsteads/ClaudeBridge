@@ -10,6 +10,10 @@ Every release, newest first. The three most recent also appear under **What's ne
 
 The entries name the tools each release changed. The [Tool reference](tools.md) says what each tool does, and [Upgrading to 3.0](upgrading-to-3.md) lists the tool names that 3.0 replaced.
 
+### 3.16.1 (2026-12-27)
+
+The licence is now inside the plugin you download, not only on the GitHub page. It carries the copyright line of Michael Lamoureux, whose Indigo MCP Server this plugin started from, as it should have from the beginning. Nothing else has changed, so there is no need to hurry over this one.
+
 ### 3.16.0 (2026-12-22)
 
 The last part of the error check: the answer to "what switched it?" now reaches through scripts, webhooks tell you when they can never fire, setting up looks after itself, and every page of the guide has been read against the plugin.
